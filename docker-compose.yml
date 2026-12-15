@@ -1,0 +1,94 @@
+services:
+  fsmp-relay:
+    build:
+      context: ./server-node
+    container_name: fsmp-relay
+    environment:
+      PORT: "7700"
+      HOST: "0.0.0.0"
+      FSMP_POW_BITS: "12"
+      FSMP_STAMP_BITS: "10"
+      FSMP_DATA_DIR: "/data"
+    ports:
+      - "127.0.0.1:7700:7700"
+    volumes:
+      - fsmp_relay_data:/data
+
+  alice-pc:
+    build:
+      context: .
+      target: runtime
+    container_name: fsmp-alice-pc
+    depends_on:
+      - fsmp-relay
+    environment:
+      FSMP_ADDRESS: "p:alice"
+      FSMP_SELF_SYNC_SEED_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
+      FSMP_RELAY_URL: "http://fsmp-relay:7700"
+      FSMP_POW_BITS: "12"
+      FSMP_STAMP_BITS: "10"
+      FSMP_ORG_POLICY: "model-a"
+      FSMP_HTTP_ADDR: "0.0.0.0:7780"
+      FSMP_IMAP_ADDR: "0.0.0.0:1143"
+      FSMP_SMTP_ADDR: "0.0.0.0:1025"
+      FSMP_COVER_SECS: "45"
+    ports:
+      - "127.0.0.1:7780:7780"
+      - "127.0.0.1:1143:1143"
+      - "127.0.0.1:1025:1025"
+    volumes:
+      - fsmp_alice_pc_data:/data
+
+  alice-phone:
+    build:
+      context: .
+      target: runtime
+    container_name: fsmp-alice-phone
+    depends_on:
+      - fsmp-relay
+    environment:
+      FSMP_ADDRESS: "p:alice"
+      FSMP_SELF_SYNC_SEED_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
+      FSMP_RELAY_URL: "http://fsmp-relay:7700"
+      FSMP_POW_BITS: "12"
+      FSMP_STAMP_BITS: "10"
+      FSMP_ORG_POLICY: "model-a"
+      FSMP_HTTP_ADDR: "0.0.0.0:7780"
+      FSMP_IMAP_ADDR: "0.0.0.0:1143"
+      FSMP_SMTP_ADDR: "0.0.0.0:1025"
+      FSMP_COVER_SECS: "45"
+    ports:
+      - "127.0.0.1:7781:7780"
+    volumes:
+      - fsmp_alice_phone_data:/data
+
+  bob-acme:
+    build:
+      context: .
+      target: runtime
+    container_name: fsmp-bob-acme
+    depends_on:
+      - fsmp-relay
+    environment:
+      FSMP_ADDRESS: "o:bob@acme"
+      FSMP_SELF_SYNC_SEED_HEX: "2222222222222222222222222222222222222222222222222222222222222222"
+      FSMP_RELAY_URL: "http://fsmp-relay:7700"
+      FSMP_POW_BITS: "12"
+      FSMP_STAMP_BITS: "10"
+      FSMP_ORG_POLICY: "model-a"
+      FSMP_HTTP_ADDR: "0.0.0.0:7780"
+      FSMP_IMAP_ADDR: "0.0.0.0:1143"
+      FSMP_SMTP_ADDR: "0.0.0.0:1025"
+      FSMP_COVER_SECS: "45"
+    ports:
+      - "127.0.0.1:7782:7780"
+      - "127.0.0.1:2143:1143"
+      - "127.0.0.1:2025:1025"
+    volumes:
+      - fsmp_bob_acme_data:/data
+
+volumes:
+  fsmp_relay_data:
+  fsmp_alice_pc_data:
+  fsmp_alice_phone_data:
+  fsmp_bob_acme_data:

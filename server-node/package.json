@@ -1,0 +1,17 @@
+{
+  "name": "fsmp-server-node",
+  "version": "0.1.0",
+  "description": "FSMP Public Seed, Zero-Coin PoW Name Ledger, and Blind Zero-Knowledge Relay",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "MIT OR Apache-2.0",
+  "dependencies": {
+    "@noble/curves": "^1.8.1",
+    "@noble/hashes": "^1.7.1",
+    "ws": "^8.18.1"
+  }
+}

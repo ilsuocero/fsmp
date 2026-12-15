@@ -1,0 +1,23 @@
+# Target artifacts & build outputs
+/target/
+**/target/
+Cargo.lock
+
+# Node.js
+node_modules/
+**/node_modules/
+npm-debug.log*
+
+# Local runtime & lab state
+data/
+**/data/
+.fsmp-data/
+.env
+*.local
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

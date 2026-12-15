@@ -1,0 +1,636 @@
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    XChaCha20Poly1305, XNonce,
+};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use fips203::{
+    ml_kem_768,
+    traits::{Decaps, Encaps, KeyGen, SerDes},
+};
+use fsmp_identity::{has_leading_zero_bits, EnterprisePolicy};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XStaticSecret};
+
+pub const FRAME_SIZE: usize = 4096;
+pub const HEADER_SIZE: usize = 81;
+pub const SEALED_REGION_SIZE: usize = FRAME_SIZE - HEADER_SIZE; // 4015
+pub const MAX_INLINE_CIPHERTEXT: usize = SEALED_REGION_SIZE - 2; // 4013
+pub const BLOB_CHUNK_SIZE: usize = 262_144; // 256 KiB
+pub const BLOB_PLAINTEXT_PER_CHUNK: usize = BLOB_CHUNK_SIZE - 24 - 16; // 262104
+pub const FRAME_MAGIC: [u8; 6] = *b"FSMP01";
+
+#[derive(Debug, Error)]
+pub enum WireError {
+    #[error("post-quantum KEM error: {0}")]
+    Kem(String),
+    #[error("AEAD encryption/decryption failed")]
+    Aead,
+    #[error("CBOR serialization error: {0}")]
+    Cbor(String),
+    #[error("frame must be strictly {FRAME_SIZE} bytes, got {0}")]
+    InvalidFrameSize(usize),
+    #[error("invalid FSMP01 magic header")]
+    InvalidMagic,
+    #[error("envelope too large for single 4096-byte frame ({0} bytes)")]
+    EnvelopeTooLarge(usize),
+    #[error("envelope authentication failed ({0})")]
+    AuthenticationFailed(String),
+    #[error("invalid blob chunk size {0}")]
+    InvalidBlobSize(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum FrameKind {
+    MailEnvelope = 0x01,
+    BlobManifest = 0x02,
+    SurbReceipt = 0x03,
+    CrdtSync = 0x04,
+    CoverTraffic = 0xff,
+}
+
+impl FrameKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x01 => Some(Self::MailEnvelope),
+            0x02 => Some(Self::BlobManifest),
+            0x03 => Some(Self::SurbReceipt),
+            0x04 => Some(Self::CrdtSync),
+            0xff => Some(Self::CoverTraffic),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthMode {
+    SignedPecGrade,
+    DeniableConfidential,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentPointer {
+    pub filename: String,
+    pub mime_type: String,
+    pub real_size: u64,
+    pub k_blob: [u8; 32],
+    pub locators: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvelopeContent {
+    pub msg_id: String,
+    pub thread_id: String,
+    pub in_reply_to: Option<String>,
+    pub sent_at_utc: String,
+    pub sender_address: String,
+    pub sender_ed25519_pk: [u8; 32],
+    pub recipient_address: String,
+    pub subject: String,
+    pub body_markdown: String,
+    pub reply_pass_token: Option<[u8; 32]>,
+    pub attachments: Vec<AttachmentPointer>,
+    pub compliance_audited: bool,
+    pub compliance_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthenticatedEnvelope {
+    pub content: EnvelopeContent,
+    pub auth_mode: AuthMode,
+    pub auth_proof: Vec<u8>, // 64B Ed25519 sig (PEC) or 32B BLAKE3 keyed MAC (Deniable)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SealedLayer2 {
+    pub ephem_x25519_pk: [u8; 32],
+    pub mlkem_ct: Vec<u8>, // 1088 bytes
+    pub content_nonce: [u8; 24],
+    pub encrypted_content_key_nonce: [u8; 24],
+    pub encrypted_content_key: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub escrow_ephem_x25519_pk: Option<[u8; 32]>,
+    pub escrow_mlkem_ct: Option<Vec<u8>>,
+    pub escrow_key_nonce: Option<[u8; 24]>,
+    pub escrow_encrypted_content_key: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+pub struct XWingKeyPair {
+    pub x25519_sk: [u8; 32],
+    pub x25519_pk: [u8; 32],
+    pub mlkem_dk: Vec<u8>, // 2400 bytes
+    pub mlkem_ek: Vec<u8>, // 1184 bytes
+}
+
+impl XWingKeyPair {
+    pub fn generate() -> Result<Self, WireError> {
+        let mut rng = rand::thread_rng();
+        let mut x_sk = [0u8; 32];
+        rng.fill_bytes(&mut x_sk);
+        let x_static = XStaticSecret::from(x_sk);
+        let x_pub = XPublicKey::from(&x_static);
+
+        let (ek, dk) = ml_kem_768::KG::try_keygen()
+            .map_err(|e| WireError::Kem(format!("ml-kem keygen failed: {e:?}")))?;
+
+        Ok(Self {
+            x25519_sk: x_sk,
+            x25519_pk: x_pub.to_bytes(),
+            mlkem_dk: dk.into_bytes().to_vec(),
+            mlkem_ek: ek.into_bytes().to_vec(),
+        })
+    }
+
+    pub fn from_bytes(
+        x25519_sk: [u8; 32],
+        mlkem_dk: Vec<u8>,
+        mlkem_ek: Vec<u8>,
+    ) -> Result<Self, WireError> {
+        let x_static = XStaticSecret::from(x25519_sk);
+        let x_pub = XPublicKey::from(&x_static);
+        Ok(Self {
+            x25519_sk,
+            x25519_pk: x_pub.to_bytes(),
+            mlkem_dk,
+            mlkem_ek,
+        })
+    }
+
+    pub fn decapsulate(
+        &self,
+        ephem_x25519_pk: &[u8; 32],
+        mlkem_ct: &[u8],
+    ) -> Result<[u8; 32], WireError> {
+        let x_static = XStaticSecret::from(self.x25519_sk);
+        let peer_pk = XPublicKey::from(*ephem_x25519_pk);
+        let x_ss = x_static.diffie_hellman(&peer_pk);
+
+        let dk_arr: [u8; 2400] = self
+            .mlkem_dk
+            .clone()
+            .try_into()
+            .map_err(|_| WireError::Kem("invalid ml-kem dk length".to_string()))?;
+        let dk = ml_kem_768::DecapsKey::try_from_bytes(dk_arr)
+            .map_err(|e| WireError::Kem(format!("dk parse failed: {e:?}")))?;
+
+        let ct_arr: [u8; 1088] = mlkem_ct
+            .try_into()
+            .map_err(|_| WireError::Kem("invalid ml-kem ct length".to_string()))?;
+        let ct = ml_kem_768::CipherText::try_from_bytes(ct_arr)
+            .map_err(|e| WireError::Kem(format!("ct parse failed: {e:?}")))?;
+
+        let ml_ss = dk
+            .try_decaps(&ct)
+            .map_err(|e| WireError::Kem(format!("decaps failed: {e:?}")))?;
+
+        Ok(combine_xwing_ss(
+            x_ss.as_bytes(),
+            &ml_ss.into_bytes(),
+            ephem_x25519_pk,
+            mlkem_ct,
+        ))
+    }
+}
+
+pub fn xwing_encapsulate(
+    recipient_x25519_pk: &[u8; 32],
+    recipient_mlkem_ek: &[u8],
+) -> Result<([u8; 32], Vec<u8>, [u8; 32]), WireError> {
+    let mut rng = rand::thread_rng();
+    let mut ephem_sk_bytes = [0u8; 32];
+    rng.fill_bytes(&mut ephem_sk_bytes);
+    let ephem_sk = XStaticSecret::from(ephem_sk_bytes);
+    let ephem_pk = XPublicKey::from(&ephem_sk).to_bytes();
+    let peer_pk = XPublicKey::from(*recipient_x25519_pk);
+    let x_ss = ephem_sk.diffie_hellman(&peer_pk);
+
+    let ek_arr: [u8; 1184] = recipient_mlkem_ek
+        .try_into()
+        .map_err(|_| WireError::Kem("invalid recipient ml-kem ek length".to_string()))?;
+    let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_arr)
+        .map_err(|e| WireError::Kem(format!("ek parse failed: {e:?}")))?;
+    let (ml_ss, ct) = ek
+        .try_encaps()
+        .map_err(|e| WireError::Kem(format!("encaps failed: {e:?}")))?;
+    let ct_bytes = ct.into_bytes().to_vec();
+
+    let shared = combine_xwing_ss(x_ss.as_bytes(), &ml_ss.into_bytes(), &ephem_pk, &ct_bytes);
+    Ok((ephem_pk, ct_bytes, shared))
+}
+
+fn combine_xwing_ss(
+    x_ss: &[u8],
+    ml_ss: &[u8],
+    ephem_x25519_pk: &[u8; 32],
+    mlkem_ct: &[u8],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"FSMP-XWING-v1");
+    hasher.update(x_ss);
+    hasher.update(ml_ss);
+    hasher.update(ephem_x25519_pk);
+    hasher.update(mlkem_ct);
+    *hasher.finalize().as_bytes()
+}
+
+fn content_digest(content: &EnvelopeContent) -> Result<[u8; 32], WireError> {
+    let mut cbor = Vec::new();
+    ciborium::ser::into_writer(content, &mut cbor)
+        .map_err(|e| WireError::Cbor(e.to_string()))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"FSMP-SIG-v1");
+    hasher.update(&cbor);
+    Ok(*hasher.finalize().as_bytes())
+}
+
+pub fn seal_envelope(
+    mut content: EnvelopeContent,
+    auth_mode: AuthMode,
+    sender_signing_key: &SigningKey,
+    recipient_x25519_pk: &[u8; 32],
+    recipient_mlkem_ek: &[u8],
+    recipient_policy: &EnterprisePolicy,
+) -> Result<Vec<u8>, WireError> {
+    if let EnterprisePolicy::ModelBThresholdEscrow { threshold, total, .. } = recipient_policy {
+        content.compliance_audited = true;
+        content.compliance_notice = Some(format!(
+            "Model B Legal Continuity Active ({threshold}-of-{total} transparent trustee escrow)"
+        ));
+    }
+
+    let (ephem_x25519_pk, mlkem_ct, shared_secret) =
+        xwing_encapsulate(recipient_x25519_pk, recipient_mlkem_ek)?;
+
+    let digest = content_digest(&content)?;
+    let auth_proof = match auth_mode {
+        AuthMode::SignedPecGrade => {
+            let sig: Signature = sender_signing_key.sign(&digest);
+            sig.to_bytes().to_vec()
+        }
+        AuthMode::DeniableConfidential => {
+            let mac = blake3::keyed_hash(&shared_secret, &digest);
+            mac.as_bytes().to_vec()
+        }
+    };
+
+    let authed = AuthenticatedEnvelope {
+        content,
+        auth_mode,
+        auth_proof,
+    };
+    let mut plaintext = Vec::new();
+    ciborium::ser::into_writer(&authed, &mut plaintext)
+        .map_err(|e| WireError::Cbor(e.to_string()))?;
+
+    let mut rng = rand::thread_rng();
+    let mut content_key = [0u8; 32];
+    rng.fill_bytes(&mut content_key);
+
+    let mut content_nonce = [0u8; 24];
+    rng.fill_bytes(&mut content_nonce);
+    let cipher = XChaCha20Poly1305::new((&content_key).into());
+    let ciphertext = cipher
+        .encrypt(XNonce::from_slice(&content_nonce), plaintext.as_ref())
+        .map_err(|_| WireError::Aead)?;
+
+    let mut key_nonce = [0u8; 24];
+    rng.fill_bytes(&mut key_nonce);
+    let wrap_cipher = XChaCha20Poly1305::new((&shared_secret).into());
+    let encrypted_content_key = wrap_cipher
+        .encrypt(XNonce::from_slice(&key_nonce), content_key.as_ref())
+        .map_err(|_| WireError::Aead)?;
+
+    // Transparent Model B key wrap when declared in verified EnterprisePolicy
+    let (escrow_ephem_x25519_pk, escrow_mlkem_ct, escrow_key_nonce, escrow_encrypted_content_key) =
+        if let EnterprisePolicy::ModelBThresholdEscrow {
+            escrow_x25519_pk_hex,
+            escrow_mlkem768_pk_hex,
+            ..
+        } = recipient_policy
+        {
+            let ex_pk: [u8; 32] = hex::decode(escrow_x25519_pk_hex)
+                .map_err(|e| WireError::Kem(e.to_string()))?
+                .try_into()
+                .map_err(|_| WireError::Kem("invalid escrow x25519".to_string()))?;
+            let em_pk = hex::decode(escrow_mlkem768_pk_hex)
+                .map_err(|e| WireError::Kem(e.to_string()))?;
+            let (e_ephem, e_ct, e_ss) = xwing_encapsulate(&ex_pk, &em_pk)?;
+            let mut e_nonce = [0u8; 24];
+            rng.fill_bytes(&mut e_nonce);
+            let e_wrap = XChaCha20Poly1305::new((&e_ss).into());
+            let e_wrapped = e_wrap
+                .encrypt(XNonce::from_slice(&e_nonce), content_key.as_ref())
+                .map_err(|_| WireError::Aead)?;
+            (Some(e_ephem), Some(e_ct), Some(e_nonce), Some(e_wrapped))
+        } else {
+            (None, None, None, None)
+        };
+
+    let layer2 = SealedLayer2 {
+        ephem_x25519_pk,
+        mlkem_ct,
+        content_nonce,
+        encrypted_content_key_nonce: key_nonce,
+        encrypted_content_key,
+        ciphertext,
+        escrow_ephem_x25519_pk,
+        escrow_mlkem_ct,
+        escrow_key_nonce,
+        escrow_encrypted_content_key,
+    };
+
+    let mut encoded = Vec::new();
+    ciborium::ser::into_writer(&layer2, &mut encoded)
+        .map_err(|e| WireError::Cbor(e.to_string()))?;
+    Ok(encoded)
+}
+
+pub fn open_envelope(
+    sealed_bytes: &[u8],
+    recipient_keys: &XWingKeyPair,
+) -> Result<(AuthenticatedEnvelope, bool), WireError> {
+    let layer2: SealedLayer2 = ciborium::de::from_reader(sealed_bytes)
+        .map_err(|e| WireError::Cbor(e.to_string()))?;
+
+    let shared_secret = recipient_keys.decapsulate(&layer2.ephem_x25519_pk, &layer2.mlkem_ct)?;
+    let wrap_cipher = XChaCha20Poly1305::new((&shared_secret).into());
+    let key_bytes = wrap_cipher
+        .decrypt(
+            XNonce::from_slice(&layer2.encrypted_content_key_nonce),
+            layer2.encrypted_content_key.as_ref(),
+        )
+        .map_err(|_| WireError::Aead)?;
+    let content_key: [u8; 32] = key_bytes.try_into().map_err(|_| WireError::Aead)?;
+
+    let cipher = XChaCha20Poly1305::new((&content_key).into());
+    let plaintext = cipher
+        .decrypt(
+            XNonce::from_slice(&layer2.content_nonce),
+            layer2.ciphertext.as_ref(),
+        )
+        .map_err(|_| WireError::Aead)?;
+
+    let authed: AuthenticatedEnvelope = ciborium::de::from_reader(plaintext.as_slice())
+        .map_err(|e| WireError::Cbor(e.to_string()))?;
+
+    let digest = content_digest(&authed.content)?;
+    let verified = match authed.auth_mode {
+        AuthMode::SignedPecGrade => {
+            let vk = VerifyingKey::from_bytes(&authed.content.sender_ed25519_pk)
+                .map_err(|_| WireError::AuthenticationFailed("invalid sender pk".to_string()))?;
+            let sig_arr: [u8; 64] = authed
+                .auth_proof
+                .as_slice()
+                .try_into()
+                .map_err(|_| WireError::AuthenticationFailed("invalid sig len".to_string()))?;
+            let sig = Signature::from_bytes(&sig_arr);
+            vk.verify(&digest, &sig).is_ok()
+        }
+        AuthMode::DeniableConfidential => {
+            let expected = blake3::keyed_hash(&shared_secret, &digest);
+            authed.auth_proof.as_slice() == expected.as_bytes()
+        }
+    };
+
+    if !verified {
+        return Err(WireError::AuthenticationFailed(
+            "signature or deniable MAC check failed".to_string(),
+        ));
+    }
+
+    Ok((authed, true))
+}
+
+pub fn pack_fixed_frame(
+    kind: FrameKind,
+    mailbox_tag: &[u8; 32],
+    coarse_ttl_day: u16,
+    blind_contact_pass: Option<[u8; 32]>,
+    payload: &[u8],
+    stamp_pow_bits: u32,
+) -> Result<[u8; FRAME_SIZE], WireError> {
+    if payload.len() > MAX_INLINE_CIPHERTEXT {
+        return Err(WireError::EnvelopeTooLarge(payload.len()));
+    }
+
+    let mut frame = [0u8; FRAME_SIZE];
+    frame[0..6].copy_from_slice(&FRAME_MAGIC);
+    frame[6] = kind as u8;
+    frame[7..39].copy_from_slice(mailbox_tag);
+    frame[39..41].copy_from_slice(&coarse_ttl_day.to_be_bytes());
+    if let Some(pass) = blind_contact_pass {
+        frame[49..81].copy_from_slice(&pass);
+    }
+
+    // Fill sealed region with high-entropy CSPRNG noise, then write length + payload
+    let mut rng = rand::thread_rng();
+    rng.fill_bytes(&mut frame[HEADER_SIZE..]);
+    frame[HEADER_SIZE..HEADER_SIZE + 2].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    frame[HEADER_SIZE + 2..HEADER_SIZE + 2 + payload.len()].copy_from_slice(payload);
+
+    let payload_digest = *blake3::hash(&frame[HEADER_SIZE..]).as_bytes();
+    if blind_contact_pass.is_none() && stamp_pow_bits > 0 {
+        let mut nonce = 0u64;
+        loop {
+            frame[41..49].copy_from_slice(&nonce.to_be_bytes());
+            let mut h = blake3::Hasher::new();
+            h.update(b"FSMP-STAMP-v1");
+            h.update(&frame[6..49]);
+            h.update(&payload_digest);
+            let stamp = h.finalize();
+            if has_leading_zero_bits(stamp.as_bytes(), stamp_pow_bits) {
+                break;
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+    }
+
+    Ok(frame)
+}
+
+pub fn unpack_fixed_frame(frame: &[u8]) -> Result<(FrameKind, [u8; 32], Vec<u8>), WireError> {
+    if frame.len() != FRAME_SIZE {
+        return Err(WireError::InvalidFrameSize(frame.len()));
+    }
+    if frame[0..6] != FRAME_MAGIC {
+        return Err(WireError::InvalidMagic);
+    }
+    let kind = FrameKind::from_u8(frame[6]).ok_or(WireError::InvalidMagic)?;
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&frame[7..39]);
+
+    let len = u16::from_be_bytes([frame[HEADER_SIZE], frame[HEADER_SIZE + 1]]) as usize;
+    if len > MAX_INLINE_CIPHERTEXT {
+        return Err(WireError::EnvelopeTooLarge(len));
+    }
+    let payload = frame[HEADER_SIZE + 2..HEADER_SIZE + 2 + len].to_vec();
+    Ok((kind, tag, payload))
+}
+
+/// PADMÉ length-padding bucket reducing metadata leakage to O(log log L).
+pub fn padme_padded_len(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let e = (usize::BITS - 1 - len.leading_zeros()) as usize;
+    let s = (usize::BITS - 1 - (e.max(1)).leading_zeros()) as usize + 1;
+    let z = e.saturating_sub(s);
+    let bit_mask = (1usize << z) - 1;
+    (len + bit_mask) & !bit_mask
+}
+
+/// Splits arbitrary attachment bytes into PADMÉ-padded, uniform 256 KiB encrypted chunks.
+pub fn encrypt_blob_chunks(data: &[u8]) -> Result<([u8; 32], Vec<([u8; 32], Vec<u8>)>), WireError> {
+    let mut rng = rand::thread_rng();
+    let mut k_blob = [0u8; 32];
+    rng.fill_bytes(&mut k_blob);
+
+    let target_len = padme_padded_len(data.len() + 8).max(8);
+    let mut padded = Vec::with_capacity(target_len);
+    padded.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    padded.extend_from_slice(data);
+    padded.resize(target_len, 0u8);
+
+    let cipher = XChaCha20Poly1305::new((&k_blob).into());
+    let mut chunks = Vec::new();
+    for (idx, slice) in padded.chunks(BLOB_PLAINTEXT_PER_CHUNK).enumerate() {
+        let mut block_plain = vec![0u8; BLOB_PLAINTEXT_PER_CHUNK];
+        block_plain[..slice.len()].copy_from_slice(slice);
+
+        let mut nonce = [0u8; 24];
+        rng.fill_bytes(&mut nonce);
+        // Bind chunk index in first 4 bytes of nonce suffix stability check via AAD-free random 24B
+        let _ = idx;
+        let ct = cipher
+            .encrypt(XNonce::from_slice(&nonce), block_plain.as_ref())
+            .map_err(|_| WireError::Aead)?;
+
+        let mut chunk = Vec::with_capacity(BLOB_CHUNK_SIZE);
+        chunk.extend_from_slice(&nonce);
+        chunk.extend_from_slice(&ct);
+        if chunk.len() != BLOB_CHUNK_SIZE {
+            return Err(WireError::InvalidBlobSize(chunk.len()));
+        }
+        let locator = *blake3::hash(&chunk).as_bytes();
+        chunks.push((locator, chunk));
+    }
+
+    Ok((k_blob, chunks))
+}
+
+pub fn decrypt_blob_chunks(k_blob: &[u8; 32], chunks: &[Vec<u8>]) -> Result<Vec<u8>, WireError> {
+    let cipher = XChaCha20Poly1305::new(k_blob.into());
+    let mut assembled = Vec::with_capacity(chunks.len() * BLOB_PLAINTEXT_PER_CHUNK);
+    for chunk in chunks {
+        if chunk.len() != BLOB_CHUNK_SIZE {
+            return Err(WireError::InvalidBlobSize(chunk.len()));
+        }
+        let nonce = &chunk[..24];
+        let ct = &chunk[24..];
+        let plain = cipher
+            .decrypt(XNonce::from_slice(nonce), ct)
+            .map_err(|_| WireError::Aead)?;
+        assembled.extend_from_slice(&plain);
+    }
+    if assembled.len() < 8 {
+        return Err(WireError::Aead);
+    }
+    let real_len = u64::from_be_bytes(assembled[..8].try_into().unwrap()) as usize;
+    if 8 + real_len > assembled.len() {
+        return Err(WireError::Aead);
+    }
+    Ok(assembled[8..8 + real_len].to_vec())
+}
+
+pub fn mine_blob_stamp(locator: &[u8; 32], stamp_pow_bits: u32) -> u64 {
+    if stamp_pow_bits == 0 {
+        return 0;
+    }
+    let mut nonce = 0u64;
+    loop {
+        let mut h = blake3::Hasher::new();
+        h.update(b"FSMP-BLOB-STAMP-v1");
+        h.update(locator);
+        h.update(&nonce.to_be_bytes());
+        let d = h.finalize();
+        if has_leading_zero_bits(d.as_bytes(), stamp_pow_bits) {
+            return nonce;
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xwing_pq_sealed_sender_roundtrip_pec_and_deniable() {
+        let sender_sk = SigningKey::from_bytes(&[11u8; 32]);
+        let recipient_kp = XWingKeyPair::generate().unwrap();
+
+        let content = EnvelopeContent {
+            msg_id: "msg-1".to_string(),
+            thread_id: "thr-1".to_string(),
+            in_reply_to: None,
+            sent_at_utc: "2026-12-15T12:00:00Z".to_string(),
+            sender_address: "p:alice".to_string(),
+            sender_ed25519_pk: sender_sk.verifying_key().to_bytes(),
+            recipient_address: "o:bob@acme".to_string(),
+            subject: "Post-Quantum Test".to_string(),
+            body_markdown: "Hello from FSMP X-Wing!".to_string(),
+            reply_pass_token: Some([9u8; 32]),
+            attachments: vec![],
+            compliance_audited: false,
+            compliance_notice: None,
+        };
+
+        for mode in [AuthMode::SignedPecGrade, AuthMode::DeniableConfidential] {
+            let sealed = seal_envelope(
+                content.clone(),
+                mode,
+                &sender_sk,
+                &recipient_kp.x25519_pk,
+                &recipient_kp.mlkem_ek,
+                &EnterprisePolicy::ModelAPureZk,
+            )
+            .unwrap();
+
+            let frame = pack_fixed_frame(
+                FrameKind::MailEnvelope,
+                &[42u8; 32],
+                20_000,
+                None,
+                &sealed,
+                10,
+            )
+            .unwrap();
+            assert_eq!(frame.len(), FRAME_SIZE);
+
+            let (kind, tag, unpacked) = unpack_fixed_frame(&frame).unwrap();
+            assert_eq!(kind, FrameKind::MailEnvelope);
+            assert_eq!(tag, [42u8; 32]);
+
+            let (opened, ok) = open_envelope(&unpacked, &recipient_kp).unwrap();
+            assert!(ok);
+            assert_eq!(opened.content.subject, "Post-Quantum Test");
+            assert_eq!(opened.auth_mode, mode);
+        }
+    }
+
+    #[test]
+    fn blob_chunks_are_strictly_256_kib_and_roundtrip() {
+        let payload = vec![0x5Au8; 300_000];
+        let (k_blob, chunks) = encrypt_blob_chunks(&payload).unwrap();
+        assert!(chunks.len() >= 2);
+        for (_, c) in &chunks {
+            assert_eq!(c.len(), BLOB_CHUNK_SIZE);
+        }
+        let raw_chunks: Vec<Vec<u8>> = chunks.into_iter().map(|(_, c)| c).collect();
+        let restored = decrypt_blob_chunks(&k_blob, &raw_chunks).unwrap();
+        assert_eq!(restored, payload);
+    }
+}

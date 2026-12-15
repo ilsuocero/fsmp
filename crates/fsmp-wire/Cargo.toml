@@ -1,0 +1,18 @@
+[package]
+name = "fsmp-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+chacha20poly1305.workspace = true
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+fips203.workspace = true
+fsmp-identity = { path = "../fsmp-identity" }
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+x25519-dalek.workspace = true
