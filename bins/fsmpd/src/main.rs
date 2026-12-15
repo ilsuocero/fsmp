@@ -32,9 +32,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let raw_addr = env_or("FSMP_ADDRESS", "p:alice");
     let address = FsmpAddress::parse(&raw_addr)?;
     let seed_input = env_or("FSMP_SELF_SYNC_SEED_HEX", &format!("default-seed:{raw_addr}"));
+    let relay_resolve = std::env::var("FSMP_RELAY_RESOLVE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let config = DaemonConfig {
         address,
         relay_url: env_or("FSMP_RELAY_URL", "http://127.0.0.1:7700"),
+        relay_resolve,
         data_dir: PathBuf::from(env_or("FSMP_DATA_DIR", "./data/fsmpd")),
         self_sync_seed: parse_seed_hex(&seed_input),
         claim_pow_bits: env_or("FSMP_POW_BITS", "14").parse().unwrap_or(14),

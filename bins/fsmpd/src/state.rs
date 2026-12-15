@@ -29,6 +29,7 @@ use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XStaticSecret};
 pub struct DaemonConfig {
     pub address: FsmpAddress,
     pub relay_url: String,
+    pub relay_resolve: Option<String>,
     pub data_dir: PathBuf,
     pub self_sync_seed: [u8; 32],
     pub claim_pow_bits: u32,
@@ -196,9 +197,22 @@ impl AppState {
             }
         };
 
+        let mut client_builder = reqwest::Client::builder();
+        if let Some(ref res_spec) = config.relay_resolve {
+            let parts: Vec<&str> = res_spec.split(':').collect();
+            if parts.len() == 3 {
+                if let Ok(sock) =
+                    format!("{}:{}", parts[1], parts[2]).parse::<std::net::SocketAddr>()
+                {
+                    client_builder = client_builder.resolve(parts[0], sock);
+                }
+            }
+        }
+        let http = client_builder.build()?;
+
         let app = Arc::new(Self {
             config,
-            http: reqwest::Client::new(),
+            http,
             master_sk,
             xwing_kp,
             policy,

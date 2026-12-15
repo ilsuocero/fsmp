@@ -149,7 +149,18 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                     format!("* CAPABILITY {CAPABILITY_STR}\r\n{tag} OK CAPABILITY completed\r\n");
                 let _ = writer.write_all(resp.as_bytes()).await;
             }
-            "LOGIN" | "AUTHENTICATE" => {
+            "LOGIN" => {
+                let resp = format!("{tag} OK authenticated\r\n");
+                let _ = writer.write_all(resp.as_bytes()).await;
+            }
+            "AUTHENTICATE" => {
+                if effective_rest.split_whitespace().count() <= 1 {
+                    let _ = writer.write_all(b"+ \r\n").await;
+                    let mut auth_line = String::new();
+                    if reader.read_line(&mut auth_line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
                 let resp = format!("{tag} OK authenticated\r\n");
                 let _ = writer.write_all(resp.as_bytes()).await;
             }

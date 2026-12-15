@@ -41,8 +41,14 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
     let mut in_data = false;
     let mut data_buf = String::new();
     let mut auth_login_step = 0u8;
+    let mut auth_plain_step = false;
 
     while let Ok(Some(line)) = lines.next_line().await {
+        if auth_plain_step {
+            auth_plain_step = false;
+            let _ = writer.write_all(b"235 2.7.0 Authentication successful\r\n").await;
+            continue;
+        }
         if auth_login_step == 1 {
             auth_login_step = 2;
             let _ = writer.write_all(b"334 UGFzc3dvcmQ6\r\n").await;
@@ -101,7 +107,10 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
                 auth_login_step = 1;
                 let _ = writer.write_all(b"334 VXNlcm5hbWU6\r\n").await;
             }
-        } else if upper.starts_with("AUTH PLAIN") {
+        } else if upper == "AUTH PLAIN" {
+            auth_plain_step = true;
+            let _ = writer.write_all(b"334 \r\n").await;
+        } else if upper.starts_with("AUTH PLAIN ") {
             let _ = writer.write_all(b"235 2.7.0 Authentication successful\r\n").await;
         } else if upper.starts_with("MAIL FROM:") {
             recipients.clear();

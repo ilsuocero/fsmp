@@ -3,35 +3,32 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-<title>FSMP Mail</title>
+<title>FSMP Sovereign Bridge</title>
 <style>
   :root { color-scheme: dark; --bg:#080d1a; --card:#11192e; --border:#233154; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; --danger:#f87171; --text:#e2e8f0; --muted:#94a3b8; }
   * { box-sizing:border-box; }
-  body { margin:0; font-family: system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding-bottom:72px; }
+  body { margin:0; font-family: system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding-bottom:74px; }
   header { padding:14px 16px; background:#0d1426; border-bottom:1px solid var(--border); position:sticky; top:0; z-index:10; }
   .title { font-weight:700; font-size:17px; color:var(--accent); display:flex; justify-content:space-between; align-items:center; }
-  .sub { font-size:12px; color:var(--muted); margin-top:3px; word-break:break-all; }
+  .sub { font-size:12px; color:var(--muted); margin-top:4px; word-break:break-all; }
   .badges { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
-  .pill { font-size:10px; padding:3px 8px; border-radius:999px; border:1px solid var(--ok); color:var(--ok); }
-  #statusBanner { padding:8px 16px; font-size:12px; background:#0b1222; border-bottom:1px solid var(--border); min-height:32px; }
+  .pill { font-size:10px; padding:3px 8px; border-radius:999px; border:1px solid var(--border); color:var(--muted); }
+  .pill.ok { border-color:var(--ok); color:var(--ok); }
+  .pill.warn { border-color:var(--warn); color:var(--warn); }
+  #banner { padding:8px 16px; font-size:12px; background:#0b1222; border-bottom:1px solid var(--border); min-height:32px; color:var(--ok); }
   main { padding:12px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:12px; }
+  h3 { margin:0 0 8px; font-size:14px; color:var(--accent); text-transform:uppercase; letter-spacing:0.04em; }
   label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
-  input, textarea, select { width:100%; padding:10px; border-radius:8px; border:1px solid var(--border); background:#070c19; color:var(--text); font-size:14px; }
-  button { padding:10px 14px; border:0; border-radius:8px; background:var(--accent); color:#04101f; font-weight:700; font-size:14px; cursor:pointer; width:100%; margin-top:12px; }
+  input { width:100%; padding:10px; border-radius:8px; border:1px solid var(--border); background:#070c19; color:var(--text); font-size:14px; }
+  button { padding:11px 14px; border:0; border-radius:8px; background:var(--accent); color:#04101f; font-weight:700; font-size:14px; cursor:pointer; width:100%; margin-top:10px; }
   button.secondary { background:#1c2744; color:var(--text); border:1px solid var(--border); }
-  .btn-sm { width:auto; margin:0; padding:6px 10px; font-size:12px; background:#1c2744; color:var(--text); border:1px solid var(--border); }
-  .btn-sm.danger { background:var(--danger); color:#1a0505; border:0; }
-  .msg { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:10px; }
-  .msg.unread { border-left:4px solid var(--accent); }
-  .meta { font-size:11px; color:var(--muted); display:flex; justify-content:space-between; gap:6px; flex-wrap:wrap; }
-  .subj { font-weight:700; font-size:15px; margin:6px 0; }
-  .body { font-size:13px; white-space:pre-wrap; line-height:1.45; }
-  .actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; }
-  .tag { font-size:11px; padding:3px 7px; border-radius:6px; background:#1c2744; color:var(--ok); }
-  .tag.warn { color:var(--warn); }
-  .empty { color:var(--muted); text-align:center; padding:32px 12px; font-size:14px; }
-  pre { background:#060a14; padding:10px; border-radius:8px; overflow:auto; font-size:11px; color:#93c5fd; }
+  button.danger { background:var(--danger); color:#1a0505; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  .btn-sm { width:auto; margin:0; padding:7px 11px; font-size:12px; background:#1c2744; color:var(--text); border:1px solid var(--border); }
+  code { background:#060a14; padding:2px 6px; border-radius:5px; color:#93c5fd; font-size:12px; }
+  pre { background:#060a14; padding:10px; border-radius:8px; overflow:auto; font-size:11px; color:#93c5fd; max-height:260px; white-space:pre-wrap; word-break:break-word; }
+  .kv { font-size:13px; line-height:1.65; }
   nav { position:fixed; bottom:0; left:0; right:0; display:grid; grid-template-columns:repeat(4,1fr); background:#0d1426; border-top:1px solid var(--border); }
   .tab-btn { margin:0; border-radius:0; background:transparent; color:var(--muted); padding:14px 4px; font-size:12px; }
   .tab-btn.active { color:var(--accent); border-top:2px solid var(--accent); }
@@ -40,83 +37,270 @@
 <body>
 <header>
   <div class="title">
-    <span>FSMP Mail</span>
-    <span class="pill">FLAG_SECURE</span>
+    <span>FSMP Sovereign Bridge</span>
+    <span id="statusPill" class="pill warn">SETUP REQUIRED</span>
   </div>
-  <div id="hdrAddr" class="sub">Initializing...</div>
-  <div id="hdrRelay" class="sub"></div>
+  <div id="hdrIdentity" class="sub">Native ARM64 Rust Daemon (IMAP/SMTP Local Loopback)</div>
   <div class="badges">
-    <span class="pill">X-Wing PQ-Hybrid</span>
-    <span class="pill">4096B FSMP01</span>
+    <span class="pill ok">FLAG_SECURE</span>
+    <span class="pill ok">X-Wing PQ-Hybrid</span>
+    <span class="pill ok">CRDT Multi-Device</span>
   </div>
 </header>
 
-<div id="statusBanner">Ready</div>
+<div id="banner">Initializing...</div>
 
 <main>
-  <div id="panel-inbox" class="tab-panel">
-    <button id="btnRefresh" class="secondary" style="margin-top:0;margin-bottom:12px;">Sync Inbox Now</button>
-    <div id="inboxList"></div>
-  </div>
-
-  <div id="panel-compose" class="tab-panel" style="display:none">
+  <!-- ONBOARDING VIEW (First Launch) -->
+  <section id="view-onboarding" style="display:none">
     <div class="card">
-      <div style="display:flex;gap:8px;margin-bottom:8px;">
-        <button id="btnQuickAlice" class="btn-sm" type="button">To: p:alice</button>
-        <button id="btnQuickBob" class="btn-sm" type="button">To: o:bob@acme</button>
+      <h3>Create or Restore Sovereign Identity</h3>
+      <div class="sub">Choose your personal (<code>p:name</code>) or organizational (<code>o:user@org</code>) address. Nothing is pre-claimed until you tap Initialize.</div>
+      <label>Sovereign Address</label>
+      <input id="obAddress" placeholder="e.g. p:roby or o:roby@acme" />
+      <label>Seed Relay Server</label>
+      <input id="obRelay" value="http://fsmp.lan" />
+      <label>LAN IP Override (for .lan on Android)</label>
+      <input id="obLanIp" value="192.168.11.59" />
+      <div class="row">
+        <button class="btn-sm" type="button" onclick="presetRelay('ob', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
+        <button class="btn-sm" type="button" onclick="presetRelay('ob', 'https://fsmp.robertomantega.com', '')">Public VPS (robertomantega.com)</button>
       </div>
-      <label>Recipient (p: or o:)</label>
-      <input id="composeTo" value="p:alice" placeholder="p:alice or o:bob@acme" />
-      <label>Subject</label>
-      <input id="composeSubject" placeholder="Subject" />
-      <label>Message</label>
-      <textarea id="composeBody" rows="5" placeholder="Write encrypted Post-Quantum message..."></textarea>
-      <label>Authentication Mode</label>
-      <select id="composeMode">
-        <option value="SignedPecGrade">SignedPecGrade (Non-Repudiable)</option>
-        <option value="DeniableConfidential">DeniableConfidential (Off-the-Record)</option>
-      </select>
-      <button id="btnSend" type="button">Seal 4096B Frame &amp; Send</button>
+      <label>256-Bit Master Seed (64 hex chars — paste existing seed to sync CRDT with PC)</label>
+      <input id="obSeed" />
+      <button class="secondary" type="button" onclick="regenSeed('obSeed')">Generate Fresh Random Seed</button>
+      <button type="button" onclick="initAndStart('ob')">Initialize Identity &amp; Start Bridge</button>
     </div>
-  </div>
+  </section>
 
-  <div id="panel-recovery" class="tab-panel" style="display:none">
-    <div class="card">
-      <div style="font-weight:700;margin-bottom:6px;">Shamir Secret Sharing (GF(2^8))</div>
-      <div class="sub">Split your 256-bit Master Seed into 5 verifiable shares (any 3 recover offline).</div>
-      <button id="btnSplit" class="secondary" type="button">Generate 3-of-5 Shares</button>
-      <button id="btnRecover" class="secondary" type="button">Verify Offline Recovery (3 shares)</button>
-      <pre id="shamirOut">Tap a button above to test Shamir recovery.</pre>
-    </div>
-  </div>
-
-  <div id="panel-settings" class="tab-panel" style="display:none">
-    <div class="card">
-      <label>Your Sovereign Address (p: or o:)</label>
-      <input id="cfgAddress" />
-      <label>Relay URL</label>
-      <input id="cfgRelay" />
-      <label>LAN IP Override (for fsmp.lan on Android)</label>
-      <input id="cfgLanIp" />
-      <div style="display:flex;gap:8px;margin-top:8px;">
-        <button id="btnPresetLan" class="btn-sm" type="button">Use RPi LAN (fsmp.lan)</button>
-        <button id="btnPresetVps" class="btn-sm" type="button">Use VPS (robertomantega.com)</button>
+  <!-- ACTIVE DASHBOARD -->
+  <section id="view-dashboard" style="display:none">
+    <div id="tab-bridge" class="tab-panel">
+      <div class="card">
+        <h3>Thunderbird for Android Setup</h3>
+        <div class="sub">Run Thunderbird (or K-9 Mail) against this device's encrypted loopback bridge on <code>127.0.0.1</code>:</div>
+        <button type="button" onclick="exportK9s()">Export Thunderbird Config (.k9s)</button>
+        <div class="sub" style="margin-top:8px;line-height:1.5">
+          1. Tap <b>Export Thunderbird Config (.k9s)</b> above (saved to <b>Downloads</b>).<br/>
+          2. Open <b>Thunderbird</b> &rarr; <b>Settings</b> &rarr; <b>Import settings</b> &rarr; select the <code>.k9s</code> file.<br/>
+          3. Send to <code>alice@p.fsmp</code> or <code>bob@acme.o.fsmp</code>!
+        </div>
       </div>
-      <label>Master Seed (64 hex chars — copy to share inbox across devices)</label>
-      <input id="cfgSeed" />
-      <button id="btnSaveSettings" type="button">Save &amp; Register on Relay</button>
-      <button id="btnClaimNow" class="secondary" type="button">Re-Run PoW Claim</button>
+
+      <div class="card">
+        <h3>Manual Client Parameters</h3>
+        <div class="kv">
+          Bridge Email: <code id="kvBridgeEmail">-</code><br/>
+          Incoming (IMAP): <code>127.0.0.1</code> Port <code>1143</code> (Security: None, PLAIN)<br/>
+          Outgoing (SMTP): <code>127.0.0.1</code> Port <code>1025</code> (Security: None, PLAIN)<br/>
+          Password: <code>fsmp</code>
+        </div>
+        <div class="kv" style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
+          Ledger Root: <code id="kvMerkle">Pending PoW...</code><br/>
+          CRDT Ops: <code id="kvCrdt">0</code> | Messages: <code id="kvMsgs">0</code>
+        </div>
+        <button class="secondary" type="button" onclick="allowBattery()">Allow Unrestricted Background Battery</button>
+      </div>
     </div>
-  </div>
+
+    <div id="tab-identity" class="tab-panel" style="display:none">
+      <div class="card">
+        <h3>Identity &amp; Relay Configuration</h3>
+        <label>Sovereign Address</label>
+        <input id="cfgAddress" />
+        <label>Relay URL</label>
+        <input id="cfgRelay" />
+        <label>LAN IP Override</label>
+        <input id="cfgLanIp" />
+        <div class="row">
+          <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
+          <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'https://fsmp.robertomantega.com', '')">Public VPS (robertomantega.com)</button>
+        </div>
+        <label>Master Seed (64 hex chars)</label>
+        <input id="cfgSeed" />
+        <button type="button" onclick="initAndStart('cfg')">Save &amp; Restart Bridge</button>
+        <button class="danger" type="button" onclick="stopDaemon()">Stop Bridge Service</button>
+      </div>
+    </div>
+
+    <div id="tab-recovery" class="tab-panel" style="display:none">
+      <div class="card">
+        <h3>Shamir Secret Sharing (3-of-5)</h3>
+        <div class="sub">Executed natively inside the Rust <code>libfsmpd.so</code> daemon over GF(2^8).</div>
+        <button class="secondary" type="button" onclick="shamirSplit()">Generate 3-of-5 Verifiable Shares</button>
+        <button class="secondary" type="button" onclick="shamirRecover()">Test Offline Recovery (3 shares)</button>
+        <pre id="shamirOut">Tap above to split or verify recovery.</pre>
+      </div>
+    </div>
+
+    <div id="tab-logs" class="tab-panel" style="display:none">
+      <div class="card">
+        <h3>Native Rust Daemon Logs</h3>
+        <button class="secondary" style="margin-top:0;margin-bottom:8px" type="button" onclick="refreshState()">Refresh Now</button>
+        <pre id="logsOut">Waiting for logs...</pre>
+      </div>
+    </div>
+  </section>
 </main>
 
-<nav>
-  <button class="tab-btn active" data-tab="inbox" type="button">Inbox</button>
-  <button class="tab-btn" data-tab="compose" type="button">Compose</button>
-  <button class="tab-btn" data-tab="recovery" type="button">Recovery</button>
-  <button class="tab-btn" data-tab="settings" type="button">Settings</button>
+<nav id="bottomNav" style="display:none">
+  <button class="tab-btn active" data-tab="bridge" type="button">Bridge</button>
+  <button class="tab-btn" data-tab="identity" type="button">Identity</button>
+  <button class="tab-btn" data-tab="recovery" type="button">Shamir</button>
+  <button class="tab-btn" data-tab="logs" type="button">Logs</button>
 </nav>
 
-<script src="bundle.js"></script>
+<script>
+let lastShares = [];
+let activeTab = 'bridge';
+
+function setBanner(msg, err = false) {
+  const b = document.getElementById('banner');
+  b.textContent = msg;
+  b.style.color = err ? '#f87171' : '#34d399';
+}
+
+function presetRelay(prefix, url, ip) {
+  document.getElementById(`${prefix}Relay`).value = url;
+  document.getElementById(`${prefix}LanIp`).value = ip;
+}
+
+function regenSeed(inputId) {
+  document.getElementById(inputId).value = FsmpBridgeCtl.generateRandomSeedHex();
+}
+
+function switchTab(tab) {
+  activeTab = tab;
+  document.querySelectorAll('.tab-panel').forEach((p) => {
+    p.style.display = p.id === `tab-${tab}` ? 'block' : 'none';
+  });
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    b.classList.toggle('active', b.getAttribute('data-tab') === tab);
+  });
+}
+
+function initAndStart(prefix) {
+  const addr = document.getElementById(`${prefix}Address`).value;
+  const seed = document.getElementById(`${prefix}Seed`).value;
+  const relay = document.getElementById(`${prefix}Relay`).value;
+  const lanIp = document.getElementById(`${prefix}LanIp`).value;
+  setBanner('Starting native Rust fsmpd & mining PoW claim...');
+  setTimeout(() => {
+    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(addr, seed, relay, lanIp));
+    if (res.error) {
+      setBanner(res.error, true);
+    } else {
+      setBanner('FSMP Bridge running on 127.0.0.1:1143 / :1025');
+      applyState(res);
+    }
+  }, 30);
+}
+
+function stopDaemon() {
+  FsmpBridgeCtl.stopBridge();
+  setBanner('Bridge service stopped', true);
+  setTimeout(refreshState, 400);
+}
+
+function exportK9s() {
+  const res = JSON.parse(FsmpBridgeCtl.exportThunderbirdK9s());
+  if (res.error) {
+    setBanner('Export error: ' + res.error, true);
+  } else {
+    setBanner(`Saved Downloads/${res.fileName} — import in Thunderbird Settings!`);
+  }
+}
+
+function allowBattery() {
+  FsmpBridgeCtl.requestBatteryUnrestricted();
+}
+
+function shamirSplit() {
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/shamir/split', JSON.stringify({ threshold: 3, total: 5 })));
+  if (r.error) return setBanner(r.error, true);
+  const body = JSON.parse(r.body);
+  lastShares = body.shares || [];
+  document.getElementById('shamirOut').textContent = JSON.stringify(
+    lastShares.map((s) => ({ index: s.index, threshold: s.threshold, total: s.total, bytes: s.data.length })),
+    null,
+    2,
+  );
+}
+
+function shamirRecover() {
+  if (lastShares.length < 3) shamirSplit();
+  const r = JSON.parse(
+    FsmpBridgeCtl.daemonRequest(
+      'POST',
+      '/api/shamir/recover',
+      JSON.stringify({ shares: [lastShares[0], lastShares[2], lastShares[4]] }),
+    ),
+  );
+  if (r.error) return setBanner(r.error, true);
+  document.getElementById('shamirOut').textContent = r.body;
+}
+
+function applyState(st) {
+  const pill = document.getElementById('statusPill');
+  if (!st.configured) {
+    document.getElementById('view-onboarding').style.display = 'block';
+    document.getElementById('view-dashboard').style.display = 'none';
+    document.getElementById('bottomNav').style.display = 'none';
+    pill.textContent = 'SETUP REQUIRED';
+    pill.className = 'pill warn';
+    if (!document.getElementById('obSeed').value) regenSeed('obSeed');
+    setBanner('Choose your sovereign address to start the bridge.');
+    return;
+  }
+
+  document.getElementById('view-onboarding').style.display = 'none';
+  document.getElementById('view-dashboard').style.display = 'block';
+  document.getElementById('bottomNav').style.display = 'grid';
+
+  if (st.processAlive && st.daemon) {
+    pill.textContent = 'BRIDGE ACTIVE';
+    pill.className = 'pill ok';
+    document.getElementById('hdrIdentity').textContent =
+      `${st.daemon.address} (${st.daemon.mnemonicTag}) • ${st.relayUrl}`;
+    document.getElementById('kvBridgeEmail').textContent = st.daemon.bridgeEmail;
+    document.getElementById('kvMerkle').textContent =
+      st.daemon.merkleRoot ? st.daemon.merkleRoot.slice(0, 20) + '...' : 'Mining PoW...';
+    document.getElementById('kvCrdt').textContent = st.daemon.crdtOpsCount;
+    document.getElementById('kvMsgs').textContent = st.daemon.messageCount;
+    setBanner('FSMP Bridge healthy (IMAP 127.0.0.1:1143 • SMTP 127.0.0.1:1025)');
+  } else if (st.processAlive) {
+    pill.textContent = 'STARTING...';
+    pill.className = 'pill warn';
+    setBanner('Booting native Rust daemon...');
+  } else {
+    pill.textContent = 'STOPPED';
+    pill.className = 'pill warn';
+    setBanner('Bridge service is stopped', true);
+  }
+
+  if (document.activeElement.tagName !== 'INPUT') {
+    document.getElementById('cfgAddress').value = st.address || '';
+    document.getElementById('cfgRelay').value = st.relayUrl || '';
+    document.getElementById('cfgLanIp').value = st.lanIp || '';
+    document.getElementById('cfgSeed').value = st.seedHex || '';
+  }
+  document.getElementById('logsOut').textContent = (st.logs || []).join('\n') || '(no logs yet)';
+}
+
+function refreshState() {
+  try {
+    const st = JSON.parse(FsmpBridgeCtl.getStateJson());
+    applyState(st);
+  } catch (e) {
+    setBanner('Bridge UI error: ' + e.message, true);
+  }
+}
+
+document.querySelectorAll('.tab-btn').forEach((b) =>
+  b.addEventListener('click', () => switchTab(b.getAttribute('data-tab'))),
+);
+refreshState();
+setInterval(refreshState, 2500);
+</script>
 </body>
 </html>

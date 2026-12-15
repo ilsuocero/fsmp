@@ -3,20 +3,54 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="${ROOT_DIR}/android-app"
-WEB_DIR="${APP_DIR}/web"
 SRC_MAIN="${APP_DIR}/app/src/main"
 BUILD_DIR="${APP_DIR}/app/build"
 DIST_DIR="${ROOT_DIR}/dist"
 KEYSTORE_DIR="${APP_DIR}/keystore"
 SDK_CACHE="${FSMP_ANDROID_SDK_CACHE:-${HOME}/.cache/fsmp-android-sdk}"
-APK_OUT="${DIST_DIR}/FSMP-Mail-v0.2.0-alpha.apk"
+NDK_CACHE="${FSMP_ANDROID_NDK_CACHE:-${HOME}/.cache/fsmp-android-ndk}"
+CARGO_CACHE="${FSMP_ANDROID_CARGO_CACHE:-${HOME}/.cache/fsmp-cargo-android}"
+APK_OUT="${DIST_DIR}/FSMP-Bridge-v0.3.0-alpha.apk"
 
-echo "=== 1. Bundling Post-Quantum JS Core + Mobile UI ==="
-(cd "${WEB_DIR}" && npm install --no-audit --no-fund && npm run build)
+mkdir -p "${BUILD_DIR}/jni/lib/arm64-v8a" "${DIST_DIR}" "${KEYSTORE_DIR}" "${SDK_CACHE}" "${NDK_CACHE}" "${CARGO_CACHE}"
 
-mkdir -p "${BUILD_DIR}/res_compiled" "${BUILD_DIR}/gen" "${BUILD_DIR}/classes" "${BUILD_DIR}/dex" "${DIST_DIR}" "${KEYSTORE_DIR}" "${SDK_CACHE}"
+echo "=== 1. Ensuring Android NDK r26d is cached on /home (preserving symlinks via unzip) ==="
+if [[ ! -L "${NDK_CACHE}/android-ndk-r26d/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
+  echo "Downloading & extracting Android NDK r26d into ${NDK_CACHE} (on /home, not /)..."
+  rm -rf "${NDK_CACHE}/android-ndk-r26d"
+  curl -fsSL https://dl.google.com/android/repository/android-ndk-r26d-linux.zip -o "${NDK_CACHE}/ndk.zip"
+  unzip -q "${NDK_CACHE}/ndk.zip" -d "${NDK_CACHE}"
+  rm -f "${NDK_CACHE}/ndk.zip"
+fi
 
-echo "=== 2. Generating alpha signing keystore (if missing) ==="
+echo "=== 2. Cross-Compiling Rust fsmpd for aarch64-linux-android ==="
+docker run --rm \
+  -v "${ROOT_DIR}:/work" \
+  -v "${NDK_CACHE}:/ndk:ro" \
+  -v "${CARGO_CACHE}:/cargo-cache" \
+  rust:1-bookworm \
+  bash -euo pipefail -c '
+    export CARGO_HOME=/cargo-cache/cargo-home
+    export CARGO_TARGET_DIR=/cargo-cache/target
+    rustup target add aarch64-linux-android
+
+    TOOLCHAIN="/ndk/android-ndk-r26d/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android24-clang"
+    export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android24-clang"
+    export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
+
+    cd /work
+    cargo build --release --target aarch64-linux-android -p fsmpd
+
+    mkdir -p /work/android-app/app/build/jni/lib/arm64-v8a
+    "${TOOLCHAIN}/llvm-strip" \
+      /cargo-cache/target/aarch64-linux-android/release/fsmpd \
+      -o /work/android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
+    chmod 0755 /work/android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
+    ls -lh /work/android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
+  '
+
+echo "=== 3. Generating alpha signing keystore (if missing) ==="
 if [[ ! -f "${KEYSTORE_DIR}/fsmp-alpha.jks" ]]; then
   docker run --rm -v "${KEYSTORE_DIR}:/ks" eclipse-temurin:17-jdk-jammy \
     keytool -genkeypair -v \
@@ -28,7 +62,7 @@ if [[ ! -f "${KEYSTORE_DIR}/fsmp-alpha.jks" ]]; then
       -dname "CN=FSMP Alpha, O=FSMP Open Standard, C=IT"
 fi
 
-echo "=== 3. Building & Signing FSMP-Mail-v0.2.0-alpha.apk (SDK cached on /home) ==="
+echo "=== 4. Building & Signing FSMP-Bridge-v0.3.0-alpha.apk ==="
 docker run --rm \
   -v "${ROOT_DIR}:/work" \
   -v "${SDK_CACHE}:/sdk" \
@@ -38,7 +72,6 @@ docker run --rm \
     apt-get update -qq && apt-get install -y -qq --no-install-recommends curl unzip zip >/dev/null
 
     if [[ ! -f /sdk/platforms/android-34/android.jar || ! -f /sdk/build-tools/34.0.0/apksigner ]]; then
-      echo "Downloading minimal Android 34 SDK into /sdk (cached on /home)..."
       mkdir -p /sdk/cmdline-tools
       curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdtools.zip
       rm -rf /sdk/cmdline-tools/latest /sdk/cmdline-tools/cmdline-tools
@@ -70,24 +103,26 @@ docker run --rm \
       -classpath "${PLATFORM}" \
       -d "${BLD}/classes" \
       "${BLD}/gen/org/fsmp/mail/R.java" \
+      "${MAIN}/java/org/fsmp/mail/FsmpBridgeService.java" \
       "${MAIN}/java/org/fsmp/mail/MainActivity.java"
 
     "${BT}/d8" --lib "${PLATFORM}" --min-api 24 --output "${BLD}/dex" $(find "${BLD}/classes" -name "*.class")
 
-    cp "${BLD}/unaligned.apk" "${BLD}/with_dex.apk"
-    (cd "${BLD}/dex" && zip -q "${BLD}/with_dex.apk" classes.dex)
+    cp "${BLD}/unaligned.apk" "${BLD}/with_bins.apk"
+    (cd "${BLD}/dex" && zip -q "${BLD}/with_bins.apk" classes.dex)
+    (cd "${BLD}/jni" && zip -q -0 "${BLD}/with_bins.apk" lib/arm64-v8a/libfsmpd.so)
 
-    "${BT}/zipalign" -f -p 4 "${BLD}/with_dex.apk" "${BLD}/aligned.apk"
+    "${BT}/zipalign" -f -p 4 "${BLD}/with_bins.apk" "${BLD}/aligned.apk"
     "${BT}/apksigner" sign \
       --ks /work/android-app/keystore/fsmp-alpha.jks \
       --ks-pass pass:fsmpalpha2026 \
       --key-pass pass:fsmpalpha2026 \
       --ks-key-alias fsmpalpha \
-      --out /work/dist/FSMP-Mail-v0.2.0-alpha.apk \
+      --out /work/dist/FSMP-Bridge-v0.3.0-alpha.apk \
       "${BLD}/aligned.apk"
 
-    "${BT}/apksigner" verify --verbose /work/dist/FSMP-Mail-v0.2.0-alpha.apk
-    chown "$(stat -c %u:%g /work)" /work/dist/FSMP-Mail-v0.2.0-alpha.apk
+    "${BT}/apksigner" verify --verbose /work/dist/FSMP-Bridge-v0.3.0-alpha.apk
+    chown "$(stat -c %u:%g /work)" /work/dist/FSMP-Bridge-v0.3.0-alpha.apk
   '
 
 ls -lh "${APK_OUT}"
