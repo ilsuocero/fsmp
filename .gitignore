@@ -15,6 +15,13 @@ data/
 .env
 *.local
 
+# Android APK build artifacts & signing keys (binary APKs go to Releases)
+dist/
+.android-build/
+android-app/keystore/
+android-app/app/build/
+android-app/app/src/main/assets/www/bundle.js
+
 # OS & editor junk
 .DS_Store
 Thumbs.db

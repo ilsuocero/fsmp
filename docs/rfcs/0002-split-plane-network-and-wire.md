@@ -39,6 +39,16 @@ The `sealed_payload` encapsulates an ephemeral `X-Wing` ciphertext (`32 B` `X255
 shared_key = BLAKE3("FSMP-XWING-v1" || x25519_ss || mlkem768_ss || ephem_x25519_pk || mlkem_ct)
 ```
 
-Inside the `XChaCha20-Poly1305` CBOR payload, the sender chooses:
-- `SignedPecGrade` (default): `Ed25519` signature over `BLAKE3("FSMP-SIG-v1" || envelope_core_cbor)` (non-repudiable).
-- `DeniableConfidential` (opt-in): `BLAKE3` keyed MAC using `shared_key` (authentic to recipient, non-transferable to third parties).
+Inside the `SealedLayer2` compact binary layout:
+- `[0]`: `flags` (`0x00` = Model A standard, `0x01` = includes 1192-byte Model B escrow wrap)
+- `[1..33]`: `ephem_x25519_pk` (`32 B`)
+- `[33..1121]`: `mlkem_ct` (`1088 B`, FIPS 203 ML-KEM-768)
+- `[1121..1145]`: `encrypted_content_key_nonce` (`24 B`)
+- `[1145..1193]`: `encrypted_content_key` (`48 B`, `XChaCha20-Poly1305` wrapping the 32-byte `content_key`)
+- `[1193..1217]`: `content_nonce` (`24 B`)
+- `[1217..1219]`: `ciphertext_len` (`u16` big-endian)
+- `[1219..1219+ct_len]`: `ciphertext` (UTF-8 JSON `AuthenticatedEnvelope`)
+
+Inside the `XChaCha20-Poly1305` JSON payload, the sender computes `digest = BLAKE3("FSMP-SIG-v1|" || msg_id || "|" || thread_id || "|" || sent_at_utc || "|" || sender_address || "|" || sender_ed25519_pk_hex || "|" || recipient_address || "|" || BLAKE3_hex(subject) || "|" || BLAKE3_hex(body_markdown) || "|" || ("1" | "0"))` and chooses:
+- `SignedPecGrade` (default): `Ed25519` signature over `digest` (non-repudiable).
+- `DeniableConfidential` (opt-in): `BLAKE3` keyed MAC using `shared_key` over `digest` (authentic to recipient, non-transferable to third parties).

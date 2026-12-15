@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>FSMP Mail</title>
+<style>
+  :root { color-scheme: dark; --bg:#080d1a; --card:#11192e; --border:#233154; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; --danger:#f87171; --text:#e2e8f0; --muted:#94a3b8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family: system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding-bottom:72px; }
+  header { padding:14px 16px; background:#0d1426; border-bottom:1px solid var(--border); position:sticky; top:0; z-index:10; }
+  .title { font-weight:700; font-size:17px; color:var(--accent); display:flex; justify-content:space-between; align-items:center; }
+  .sub { font-size:12px; color:var(--muted); margin-top:3px; word-break:break-all; }
+  .badges { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+  .pill { font-size:10px; padding:3px 8px; border-radius:999px; border:1px solid var(--ok); color:var(--ok); }
+  #statusBanner { padding:8px 16px; font-size:12px; background:#0b1222; border-bottom:1px solid var(--border); min-height:32px; }
+  main { padding:12px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:12px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  input, textarea, select { width:100%; padding:10px; border-radius:8px; border:1px solid var(--border); background:#070c19; color:var(--text); font-size:14px; }
+  button { padding:10px 14px; border:0; border-radius:8px; background:var(--accent); color:#04101f; font-weight:700; font-size:14px; cursor:pointer; width:100%; margin-top:12px; }
+  button.secondary { background:#1c2744; color:var(--text); border:1px solid var(--border); }
+  .btn-sm { width:auto; margin:0; padding:6px 10px; font-size:12px; background:#1c2744; color:var(--text); border:1px solid var(--border); }
+  .btn-sm.danger { background:var(--danger); color:#1a0505; border:0; }
+  .msg { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:10px; }
+  .msg.unread { border-left:4px solid var(--accent); }
+  .meta { font-size:11px; color:var(--muted); display:flex; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+  .subj { font-weight:700; font-size:15px; margin:6px 0; }
+  .body { font-size:13px; white-space:pre-wrap; line-height:1.45; }
+  .actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  .tag { font-size:11px; padding:3px 7px; border-radius:6px; background:#1c2744; color:var(--ok); }
+  .tag.warn { color:var(--warn); }
+  .empty { color:var(--muted); text-align:center; padding:32px 12px; font-size:14px; }
+  pre { background:#060a14; padding:10px; border-radius:8px; overflow:auto; font-size:11px; color:#93c5fd; }
+  nav { position:fixed; bottom:0; left:0; right:0; display:grid; grid-template-columns:repeat(4,1fr); background:#0d1426; border-top:1px solid var(--border); }
+  .tab-btn { margin:0; border-radius:0; background:transparent; color:var(--muted); padding:14px 4px; font-size:12px; }
+  .tab-btn.active { color:var(--accent); border-top:2px solid var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <div class="title">
+    <span>FSMP Mail</span>
+    <span class="pill">FLAG_SECURE</span>
+  </div>
+  <div id="hdrAddr" class="sub">Initializing...</div>
+  <div id="hdrRelay" class="sub"></div>
+  <div class="badges">
+    <span class="pill">X-Wing PQ-Hybrid</span>
+    <span class="pill">4096B FSMP01</span>
+  </div>
+</header>
+
+<div id="statusBanner">Ready</div>
+
+<main>
+  <div id="panel-inbox" class="tab-panel">
+    <button id="btnRefresh" class="secondary" style="margin-top:0;margin-bottom:12px;">Sync Inbox Now</button>
+    <div id="inboxList"></div>
+  </div>
+
+  <div id="panel-compose" class="tab-panel" style="display:none">
+    <div class="card">
+      <div style="display:flex;gap:8px;margin-bottom:8px;">
+        <button id="btnQuickAlice" class="btn-sm" type="button">To: p:alice</button>
+        <button id="btnQuickBob" class="btn-sm" type="button">To: o:bob@acme</button>
+      </div>
+      <label>Recipient (p: or o:)</label>
+      <input id="composeTo" value="p:alice" placeholder="p:alice or o:bob@acme" />
+      <label>Subject</label>
+      <input id="composeSubject" placeholder="Subject" />
+      <label>Message</label>
+      <textarea id="composeBody" rows="5" placeholder="Write encrypted Post-Quantum message..."></textarea>
+      <label>Authentication Mode</label>
+      <select id="composeMode">
+        <option value="SignedPecGrade">SignedPecGrade (Non-Repudiable)</option>
+        <option value="DeniableConfidential">DeniableConfidential (Off-the-Record)</option>
+      </select>
+      <button id="btnSend" type="button">Seal 4096B Frame &amp; Send</button>
+    </div>
+  </div>
+
+  <div id="panel-recovery" class="tab-panel" style="display:none">
+    <div class="card">
+      <div style="font-weight:700;margin-bottom:6px;">Shamir Secret Sharing (GF(2^8))</div>
+      <div class="sub">Split your 256-bit Master Seed into 5 verifiable shares (any 3 recover offline).</div>
+      <button id="btnSplit" class="secondary" type="button">Generate 3-of-5 Shares</button>
+      <button id="btnRecover" class="secondary" type="button">Verify Offline Recovery (3 shares)</button>
+      <pre id="shamirOut">Tap a button above to test Shamir recovery.</pre>
+    </div>
+  </div>
+
+  <div id="panel-settings" class="tab-panel" style="display:none">
+    <div class="card">
+      <label>Your Sovereign Address (p: or o:)</label>
+      <input id="cfgAddress" />
+      <label>Relay URL</label>
+      <input id="cfgRelay" />
+      <label>LAN IP Override (for fsmp.lan on Android)</label>
+      <input id="cfgLanIp" />
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <button id="btnPresetLan" class="btn-sm" type="button">Use RPi LAN (fsmp.lan)</button>
+        <button id="btnPresetVps" class="btn-sm" type="button">Use VPS (robertomantega.com)</button>
+      </div>
+      <label>Master Seed (64 hex chars — copy to share inbox across devices)</label>
+      <input id="cfgSeed" />
+      <button id="btnSaveSettings" type="button">Save &amp; Register on Relay</button>
+      <button id="btnClaimNow" class="secondary" type="button">Re-Run PoW Claim</button>
+    </div>
+  </div>
+</main>
+
+<nav>
+  <button class="tab-btn active" data-tab="inbox" type="button">Inbox</button>
+  <button class="tab-btn" data-tab="compose" type="button">Compose</button>
+  <button class="tab-btn" data-tab="recovery" type="button">Recovery</button>
+  <button class="tab-btn" data-tab="settings" type="button">Settings</button>
+</nav>
+
+<script src="bundle.js"></script>
+</body>
+</html>

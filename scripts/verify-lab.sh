@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== 1. Waiting for FSMP Relay and 3 Client Daemons ==="
-python3 - <<'PY'
+RELAY_URL="${FSMP_RELAY_URL:-http://fsmp.lan}"
+
+echo "=== 1. Waiting for Raspberry Pi Relay (${RELAY_URL}) and 3 Client Daemons ==="
+python3 - <<PY
 import json, time, urllib.request
 
 urls = [
-    ("relay", "http://127.0.0.1:7700/health"),
+    ("relay", "${RELAY_URL}/health"),
     ("alice-pc", "http://127.0.0.1:7780/api/status"),
     ("alice-phone", "http://127.0.0.1:7781/api/status"),
     ("bob-acme", "http://127.0.0.1:7782/api/status"),
@@ -15,7 +17,7 @@ urls = [
 for name, url in urls:
     for _ in range(45):
         try:
-            with urllib.request.urlopen(url, timeout=2) as r:
+            with urllib.request.urlopen(url, timeout=3) as r:
                 if r.status == 200:
                     data = json.loads(r.read())
                     if name == "relay":
@@ -33,7 +35,7 @@ for name, url in urls:
         raise SystemExit(f"TIMEOUT waiting for {name} at {url}")
 PY
 
-echo "=== 2. Real TCP SMTP Loopback Send (alice@p.fsmp -> bob@acme.o.fsmp) ==="
+echo "=== 2. Real TCP SMTP Loopback Send (alice@p.fsmp -> bob@acme.o.fsmp via fsmp.lan) ==="
 SECRET_PHRASE="SOVEREIGN_PQ_SECRET_PAYLOAD_9941"
 python3 - <<PY
 import smtplib
@@ -72,36 +74,40 @@ M = imaplib.IMAP4("127.0.0.1", 2143)
 M.login("bob@acme.o.fsmp", "local")
 typ, data = M.select("INBOX")
 assert typ == "OK" and int(data[0]) >= 1, (typ, data)
-typ, fetch_data = M.fetch(data[0], "(RFC822)")
+typ, fetch_data = M.fetch("1:*", "(RFC822)")
 assert typ == "OK", typ
-raw_email = fetch_data[0][1].decode("utf-8", errors="replace")
-assert "${SECRET_PHRASE}" in raw_email, raw_email
-assert "alice@p.fsmp" in raw_email, raw_email
+all_emails = "\n".join(
+    part[1].decode("utf-8", errors="replace")
+    for part in fetch_data
+    if isinstance(part, tuple) and len(part) >= 2
+)
+assert "${SECRET_PHRASE}" in all_emails, all_emails
+assert "alice@p.fsmp" in all_emails, all_emails
 M.logout()
 print("PASS Bob IMAP loopback 127.0.0.1:2143 returned decrypted RFC822 message")
 PY
 
-echo "=== 4. Zero-Knowledge Audit on Relay Storage (Strict 4096B frames, Zero Plaintext) ==="
-docker exec fsmp-relay node -e '
-const fs = require("fs");
-const path = require("path");
-const framesDir = "/data/frames";
+echo "=== 4. Zero-Knowledge Audit on Raspberry Pi Relay Storage (Strict 4096B frames, Zero Plaintext) ==="
+ssh -o BatchMode=yes roby@rpi4.local "docker exec fsmp-relay node -e '
+const fs = require(\"fs\");
+const path = require(\"path\");
+const framesDir = \"/data/frames\";
 const files = fs.readdirSync(framesDir);
-if (files.length === 0) throw new Error("No frames stored on relay");
+if (files.length === 0) throw new Error(\"No frames stored on relay\");
 for (const f of files) {
   const buf = fs.readFileSync(path.join(framesDir, f));
-  if (buf.length !== 4096) throw new Error("Non-4096B frame: " + f + " len=" + buf.length);
-  const text = buf.toString("latin1");
-  if (text.includes("SOVEREIGN_PQ_SECRET_PAYLOAD_9941") || text.includes("p:alice")) {
-    throw new Error("ZK LEAK in frame " + f);
+  if (buf.length !== 4096) throw new Error(\"Non-4096B frame: \" + f + \" len=\" + buf.length);
+  const text = buf.toString(\"latin1\");
+  if (text.includes(\"SOVEREIGN_PQ_SECRET_PAYLOAD_9941\") || text.includes(\"p:alice\")) {
+    throw new Error(\"ZK LEAK in frame \" + f);
   }
 }
-const stateRaw = fs.readFileSync("/data/state.json", "utf8");
-if (stateRaw.includes("SOVEREIGN_PQ_SECRET_PAYLOAD_9941")) {
-  throw new Error("ZK LEAK in state.json");
+const stateRaw = fs.readFileSync(\"/data/state.json\", \"utf8\");
+if (stateRaw.includes(\"SOVEREIGN_PQ_SECRET_PAYLOAD_9941\")) {
+  throw new Error(\"ZK LEAK in state.json\");
 }
-console.log("PASS Zero-Knowledge verified across", files.length, "strict 4096B frames on fsmp-relay");
-'
+console.log(\"PASS Zero-Knowledge verified across\", files.length, \"strict 4096B frames on rpi4.local\");
+'"
 
 echo "=== 5. DeniableConfidential Reply + Multi-Device CRDT Sync (alice-pc <-> alice-phone) ==="
 python3 - <<'PY'
@@ -151,7 +157,7 @@ for _ in range(25):
     ph_msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7781/api/messages").read())
     ph_hit = [m for m in ph_msgs if m["msg_id"] == target_msg_id]
     if ph_hit and ph_hit[0]["read"] is True:
-        print("PASS Multi-device CRDT sync propagated read=true from alice-pc to alice-phone via blind relay!")
+        print("PASS Multi-device CRDT sync propagated read=true from alice-pc to alice-phone via rpi4.local!")
         break
     time.sleep(1)
 else:

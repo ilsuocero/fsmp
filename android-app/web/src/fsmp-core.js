@@ -1,0 +1,543 @@
+import { blake3 } from '@noble/hashes/blake3';
+import { ed25519, x25519 } from '@noble/curves/ed25519';
+import { xchacha20poly1305 } from '@noble/ciphers/chacha';
+import { ml_kem768 } from '@noble/post-quantum/ml-kem';
+
+export const FRAME_SIZE = 4096;
+export const HEADER_SIZE = 81;
+export const SEALED_REGION_SIZE = FRAME_SIZE - HEADER_SIZE;
+export const MAX_INLINE_CIPHERTEXT = SEALED_REGION_SIZE - 2;
+export const FRAME_MAGIC = new Uint8Array([0x46, 0x53, 0x4d, 0x50, 0x30, 0x31]);
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+const SYLLABLES = [
+  'alba', 'argo', 'aura', 'brio', 'coda', 'coro', 'duna', 'echo', 'elba', 'faro', 'fiat', 'gala',
+  'giro', 'halo', 'iris', 'juno', 'kilo', 'lago', 'lama', 'lira', 'luna', 'mago', 'mare', 'mira',
+  'modo', 'mora', 'moto', 'nido', 'nodo', 'nora', 'nova', 'onda', 'orbe', 'oroa', 'palo', 'pila',
+  'polo', 'puma', 'pura', 'ramo', 'rara', 'remo', 'riva', 'rosa', 'rota', 'rupe', 'sala', 'selo',
+  'sena', 'sila', 'sole', 'soma', 'stela', 'tala', 'tema', 'toga', 'toro', 'vela', 'vena', 'vera',
+  'viva', 'volo', 'zero', 'zona',
+];
+
+export function utf8(str) {
+  return encoder.encode(str);
+}
+
+export function randomBytes(len) {
+  const out = new Uint8Array(len);
+  globalThis.crypto.getRandomValues(out);
+  return out;
+}
+
+export function bytesToHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+export function hexToBytes(hex) {
+  const clean = hex.trim().toLowerCase();
+  if (clean.length % 2 !== 0 || !/^[0-9a-f]*$/.test(clean)) {
+    throw new Error('Invalid hex string');
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export function bytesToBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+export function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+export function concatBytes(parts) {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+export function normalizeAddress(raw) {
+  const trimmed = String(raw || '').trim().toLowerCase();
+  if (!trimmed.startsWith('p:') && !trimmed.startsWith('o:')) {
+    throw new Error('Address must start with p: or o:');
+  }
+  if (trimmed.length < 3 || trimmed.length > 160) {
+    throw new Error('Invalid address length');
+  }
+  return trimmed;
+}
+
+export function addressHash(addr) {
+  return blake3(utf8(normalizeAddress(addr)));
+}
+
+export function prefixBucketHex(addr) {
+  return bytesToHex(addressHash(addr).subarray(0, 2));
+}
+
+export function hasLeadingZeroBits(bytes, bits) {
+  if (bits <= 0) return true;
+  const fullBytes = Math.floor(bits / 8);
+  const remBits = bits % 8;
+  if (fullBytes > bytes.length) return false;
+  for (let i = 0; i < fullBytes; i++) {
+    if (bytes[i] !== 0) return false;
+  }
+  if (remBits > 0) {
+    const mask = (0xff << (8 - remBits)) & 0xff;
+    if ((bytes[fullBytes] & mask) !== 0) return false;
+  }
+  return true;
+}
+
+export function deriveMnemonicTag(ed25519Pk) {
+  const digest = blake3(concatBytes([utf8('FSMP-TAG-v1'), ed25519Pk]));
+  const word = SYLLABLES[digest[0] % SYLLABLES.length];
+  const num = ((digest[1] << 8) | digest[2]) % 100;
+  return `${word}${String(num).padStart(2, '0')}`;
+}
+
+export function deriveIdentityFromSeed(address, seed32) {
+  const normAddr = normalizeAddress(address);
+  const masterSk = blake3(concatBytes([utf8('FSMP-MASTER-SK-v1'), seed32]));
+  const masterPk = ed25519.getPublicKey(masterSk);
+  const x25519Sk = blake3(concatBytes([utf8('FSMP-X25519-SK-v1'), seed32]));
+  const x25519Pk = x25519.getPublicKey(x25519Sk);
+
+  const mlD = blake3(concatBytes([utf8('FSMP-MLKEM-D-v1'), seed32]));
+  const mlZ = blake3(concatBytes([utf8('FSMP-MLKEM-Z-v1'), seed32]));
+  const mlKem = ml_kem768.keygen(concatBytes([mlD, mlZ]));
+
+  const mailboxTag = blake3(concatBytes([utf8('FSMP-MBOX-TAG-v1'), masterPk]));
+  const mnemonicTag = deriveMnemonicTag(masterPk);
+
+  return {
+    address: normAddr,
+    seedHex: bytesToHex(seed32),
+    masterSk,
+    masterPk,
+    x25519Sk,
+    x25519Pk,
+    mlkemEk: mlKem.publicKey,
+    mlkemDk: mlKem.secretKey,
+    mailboxTag,
+    mailboxTagHex: bytesToHex(mailboxTag),
+    mnemonicTag,
+  };
+}
+
+export function computeClaimHash(claim) {
+  const canonical = [
+    'FSMP-CLAIM-v1',
+    normalizeAddress(claim.address),
+    claim.ed25519PkHex.toLowerCase(),
+    claim.x25519PkHex.toLowerCase(),
+    claim.mlkem768PkHex.toLowerCase(),
+    claim.mailboxTagHex.toLowerCase(),
+    claim.policyTag,
+    String(claim.epoch),
+    String(claim.powNonce),
+  ].join('|');
+  return blake3(utf8(canonical));
+}
+
+export function mineAndSignClaim(identity, difficultyBits = 14, epoch = 1, policyTag = 'model-a') {
+  const base = {
+    address: identity.address,
+    ed25519PkHex: bytesToHex(identity.masterPk),
+    x25519PkHex: bytesToHex(identity.x25519Pk),
+    mlkem768PkHex: bytesToHex(identity.mlkemEk),
+    mailboxTagHex: identity.mailboxTagHex,
+    policyTag,
+    epoch,
+    powNonce: 0,
+  };
+
+  for (let nonce = 0; ; nonce++) {
+    const candidate = { ...base, powNonce: nonce };
+    const hash = computeClaimHash(candidate);
+    if (hasLeadingZeroBits(hash, difficultyBits)) {
+      const sig = ed25519.sign(hash, identity.masterSk);
+      return { ...candidate, sigHex: bytesToHex(sig) };
+    }
+  }
+}
+
+export function verifyClaimAndProof(claim, claimHashHex, proof, requiredPowBits = 14) {
+  const hash = computeClaimHash(claim);
+  if (!hasLeadingZeroBits(hash, requiredPowBits)) {
+    throw new Error('Claim PoW difficulty insufficient');
+  }
+  if (bytesToHex(hash) !== claimHashHex.toLowerCase()) {
+    throw new Error('Claim hash mismatch');
+  }
+  if (!ed25519.verify(hexToBytes(claim.sigHex), hash, hexToBytes(claim.ed25519PkHex))) {
+    throw new Error('Invalid claim Ed25519 signature');
+  }
+  const addrHash = addressHash(claim.address);
+  let current = blake3(concatBytes([utf8('FSMP-MERKLE-LEAF-v1'), addrHash, hash]));
+  for (const sib of proof.siblings) {
+    const sibBytes = hexToBytes(sib.hashHex);
+    if (sib.side === 'left') {
+      current = blake3(concatBytes([utf8('FSMP-MERKLE-NODE-v1'), sibBytes, current]));
+    } else {
+      current = blake3(concatBytes([utf8('FSMP-MERKLE-NODE-v1'), current, sibBytes]));
+    }
+  }
+  if (bytesToHex(current) !== proof.rootHex.toLowerCase()) {
+    throw new Error('Invalid Merkle inclusion proof');
+  }
+  return true;
+}
+
+function combineXWingSecret(xSs, mlSs, ephemX25519Pk, mlkemCt) {
+  return blake3(concatBytes([utf8('FSMP-XWING-v1'), xSs, mlSs, ephemX25519Pk, mlkemCt]));
+}
+
+export function xwingEncapsulate(recipientX25519Pk, recipientMlkemEk) {
+  const ephemSk = randomBytes(32);
+  const ephemPk = x25519.getPublicKey(ephemSk);
+  const xSs = x25519.getSharedSecret(ephemSk, recipientX25519Pk);
+  const { cipherText, sharedSecret: mlSs } = ml_kem768.encapsulate(recipientMlkemEk);
+  const shared = combineXWingSecret(xSs, mlSs, ephemPk, cipherText);
+  return { ephemPk, mlkemCt: cipherText, sharedSecret: shared };
+}
+
+export function xwingDecapsulate(identity, ephemX25519Pk, mlkemCt) {
+  const xSs = x25519.getSharedSecret(identity.x25519Sk, ephemX25519Pk);
+  const mlSs = ml_kem768.decapsulate(mlkemCt, identity.mlkemDk);
+  return combineXWingSecret(xSs, mlSs, ephemX25519Pk, mlkemCt);
+}
+
+function computeContentDigest(content) {
+  const subjHash = bytesToHex(blake3(utf8(content.subject)));
+  const bodyHash = bytesToHex(blake3(utf8(content.bodyMarkdown)));
+  const audited = content.complianceAudited ? '1' : '0';
+  const canonical = [
+    'FSMP-SIG-v1',
+    content.msgId,
+    content.threadId,
+    content.sentAtUtc,
+    content.senderAddress,
+    content.senderEd25519PkHex.toLowerCase(),
+    content.recipientAddress,
+    subjHash,
+    bodyHash,
+    audited,
+  ].join('|');
+  return blake3(utf8(canonical));
+}
+
+export function sealEnvelope({
+  senderIdentity,
+  recipientClaim,
+  subject,
+  bodyMarkdown,
+  authMode = 'SignedPecGrade',
+  replyPassToken = null,
+}) {
+  const msgId = `msg-${globalThis.crypto.randomUUID()}`;
+  const threadId = `thr-${globalThis.crypto.randomUUID()}`;
+  const sentAtUtc = new Date().toISOString();
+  const isModelB = recipientClaim.policyTag.startsWith('model-b:');
+
+  const content = {
+    msgId,
+    threadId,
+    inReplyTo: null,
+    sentAtUtc,
+    senderAddress: senderIdentity.address,
+    senderEd25519PkHex: bytesToHex(senderIdentity.masterPk),
+    recipientAddress: normalizeAddress(recipientClaim.address),
+    subject,
+    bodyMarkdown,
+    replyPassTokenHex: replyPassToken ? bytesToHex(replyPassToken) : null,
+    attachments: [],
+    complianceAudited: isModelB,
+    complianceNotice: isModelB ? `Model B Legal Continuity Active (${recipientClaim.policyTag})` : null,
+  };
+
+  const recipX = hexToBytes(recipientClaim.x25519PkHex);
+  const recipMl = hexToBytes(recipientClaim.mlkem768PkHex);
+  const { ephemPk, mlkemCt, sharedSecret } = xwingEncapsulate(recipX, recipMl);
+
+  const digest = computeContentDigest(content);
+  let authProof;
+  if (authMode === 'DeniableConfidential') {
+    authProof = blake3(digest, { key: sharedSecret });
+  } else {
+    authProof = ed25519.sign(digest, senderIdentity.masterSk);
+  }
+
+  const wireEnv = {
+    content,
+    authMode,
+    authProofHex: bytesToHex(authProof),
+  };
+
+  const plain = utf8(JSON.stringify(wireEnv));
+  const contentKey = randomBytes(32);
+  const contentNonce = randomBytes(24);
+  const ciphertext = xchacha20poly1305(contentKey, contentNonce).encrypt(plain);
+
+  const keyNonce = randomBytes(24);
+  const encryptedContentKey = xchacha20poly1305(sharedSecret, keyNonce).encrypt(contentKey);
+
+  let escrowBlock = new Uint8Array(0);
+  let flags = 0x00;
+  if (isModelB) {
+    const parts = recipientClaim.policyTag.split(':');
+    if (parts.length === 4) {
+      const exPk = hexToBytes(parts[2]);
+      const emPk = hexToBytes(parts[3]);
+      const esc = xwingEncapsulate(exPk, emPk);
+      const eNonce = randomBytes(24);
+      const eWrapped = xchacha20poly1305(esc.sharedSecret, eNonce).encrypt(contentKey);
+      escrowBlock = concatBytes([esc.ephemPk, esc.mlkemCt, eNonce, eWrapped]);
+      flags = 0x01;
+    }
+  }
+
+  const ctLenBuf = new Uint8Array(2);
+  new DataView(ctLenBuf.buffer).setUint16(0, ciphertext.length, false);
+
+  const compact = concatBytes([
+    new Uint8Array([flags]),
+    ephemPk,
+    mlkemCt,
+    keyNonce,
+    encryptedContentKey,
+    contentNonce,
+    ctLenBuf,
+    ciphertext,
+    escrowBlock,
+  ]);
+
+  if (compact.length > MAX_INLINE_CIPHERTEXT) {
+    throw new Error(`Envelope exceeds inline 4096B capacity (${compact.length} bytes)`);
+  }
+
+  return { compact, content, authMode };
+}
+
+export function openEnvelope(sealedBytes, recipientIdentity) {
+  if (sealedBytes.length < 1219) {
+    throw new Error('Truncated Layer 2 envelope');
+  }
+  const ephemX = sealedBytes.subarray(1, 33);
+  const mlkemCt = sealedBytes.subarray(33, 1121);
+  const keyNonce = sealedBytes.subarray(1121, 1145);
+  const encryptedContentKey = sealedBytes.subarray(1145, 1193);
+  const contentNonce = sealedBytes.subarray(1193, 1217);
+  const ctLen = new DataView(
+    sealedBytes.buffer,
+    sealedBytes.byteOffset + 1217,
+    2,
+  ).getUint16(0, false);
+  const ciphertext = sealedBytes.subarray(1219, 1219 + ctLen);
+
+  const sharedSecret = xwingDecapsulate(recipientIdentity, ephemX, mlkemCt);
+  const contentKey = xchacha20poly1305(sharedSecret, keyNonce).decrypt(encryptedContentKey);
+  const plainBytes = xchacha20poly1305(contentKey, contentNonce).decrypt(ciphertext);
+  const wireEnv = JSON.parse(decoder.decode(plainBytes));
+
+  const digest = computeContentDigest(wireEnv.content);
+  const proofBytes = hexToBytes(wireEnv.authProofHex);
+  let verified = false;
+  if (wireEnv.authMode === 'DeniableConfidential') {
+    const expected = blake3(digest, { key: sharedSecret });
+    verified = bytesToHex(expected) === bytesToHex(proofBytes);
+  } else {
+    const senderPk = hexToBytes(wireEnv.content.senderEd25519PkHex);
+    verified = ed25519.verify(proofBytes, digest, senderPk);
+  }
+  if (!verified) {
+    throw new Error('Envelope signature / deniable MAC verification failed');
+  }
+  return wireEnv;
+}
+
+export function packFixedFrame({
+  kind = 0x01,
+  mailboxTag,
+  ttlDays = 14,
+  blindPass = null,
+  payload,
+  stampPowBits = 12,
+}) {
+  if (payload.length > MAX_INLINE_CIPHERTEXT) {
+    throw new Error(`Payload too large for 4096B frame (${payload.length})`);
+  }
+  const frame = new Uint8Array(FRAME_SIZE);
+  frame.set(FRAME_MAGIC, 0);
+  frame[6] = kind;
+  frame.set(mailboxTag, 7);
+
+  const view = new DataView(frame.buffer);
+  const coarseTtlDay = Math.floor(Date.now() / 86_400_000) + ttlDays;
+  view.setUint16(39, coarseTtlDay, false);
+  if (blindPass) {
+    frame.set(blindPass, 49);
+  }
+
+  frame.set(randomBytes(SEALED_REGION_SIZE), HEADER_SIZE);
+  view.setUint16(HEADER_SIZE, payload.length, false);
+  frame.set(payload, HEADER_SIZE + 2);
+
+  if (!blindPass && stampPowBits > 0) {
+    const payloadDigest = blake3(frame.subarray(HEADER_SIZE));
+    for (let nonce = 0n; ; nonce++) {
+      view.setBigUint64(41, nonce, false);
+      const stamp = blake3(concatBytes([utf8('FSMP-STAMP-v1'), frame.subarray(6, 49), payloadDigest]));
+      if (hasLeadingZeroBits(stamp, stampPowBits)) break;
+    }
+  }
+  return frame;
+}
+
+export function unpackFixedFrame(frame) {
+  if (frame.length !== FRAME_SIZE) {
+    throw new Error(`Expected ${FRAME_SIZE} bytes, got ${frame.length}`);
+  }
+  for (let i = 0; i < FRAME_MAGIC.length; i++) {
+    if (frame[i] !== FRAME_MAGIC[i]) throw new Error('Invalid FSMP01 magic');
+  }
+  const kind = frame[6];
+  const len = new DataView(frame.buffer, frame.byteOffset + HEADER_SIZE, 2).getUint16(0, false);
+  return {
+    kind,
+    payload: frame.subarray(HEADER_SIZE + 2, HEADER_SIZE + 2 + len),
+  };
+}
+
+// --- Verifiable Shamir Secret Sharing over GF(2^8) matching crates/fsmp-recovery ---
+function gfMul(a, b) {
+  let p = 0;
+  for (let i = 0; i < 8; i++) {
+    if ((b & 1) !== 0) p ^= a;
+    const hi = a & 0x80;
+    a = (a << 1) & 0xff;
+    if (hi !== 0) a ^= 0x1b;
+    b >>= 1;
+  }
+  return p;
+}
+
+function gfPow(base, exp) {
+  let res = 1;
+  while (exp > 0) {
+    if ((exp & 1) !== 0) res = gfMul(res, base);
+    base = gfMul(base, base);
+    exp >>= 1;
+  }
+  return res;
+}
+
+function gfInv(a) {
+  return gfPow(a, 254);
+}
+
+export function splitSecret(secret, threshold, total) {
+  const commitment = blake3(concatBytes([utf8('FSMP-VSS-v1'), secret]));
+  const coeffs = Array.from(secret, (b) => {
+    const poly = new Uint8Array(threshold);
+    poly[0] = b;
+    if (threshold > 1) poly.set(randomBytes(threshold - 1), 1);
+    return poly;
+  });
+
+  const shares = [];
+  for (let idx = 1; idx <= total; idx++) {
+    const data = new Uint8Array(secret.length);
+    for (let j = 0; j < coeffs.length; j++) {
+      let acc = 0;
+      for (let k = coeffs[j].length - 1; k >= 0; k--) {
+        acc = gfMul(acc, idx) ^ coeffs[j][k];
+      }
+      data[j] = acc;
+    }
+    const shareMac = blake3(
+      concatBytes([utf8('FSMP-SHARE-v1'), commitment, new Uint8Array([idx, threshold]), data]),
+    );
+    shares.push({
+      index: idx,
+      threshold,
+      total,
+      commitmentHex: bytesToHex(commitment),
+      dataHex: bytesToHex(data),
+      shareMacHex: bytesToHex(shareMac),
+    });
+  }
+  return shares;
+}
+
+export function recoverSecret(shares) {
+  if (!shares.length) throw new Error('No shares provided');
+  const threshold = shares[0].threshold;
+  if (shares.length < threshold) throw new Error(`Need ${threshold} shares`);
+  const active = shares.slice(0, threshold);
+  const commitment = hexToBytes(active[0].commitmentHex);
+  const secretLen = hexToBytes(active[0].dataHex).length;
+
+  const parsed = active.map((s) => {
+    const data = hexToBytes(s.dataHex);
+    const mac = blake3(
+      concatBytes([utf8('FSMP-SHARE-v1'), commitment, new Uint8Array([s.index, s.threshold]), data]),
+    );
+    if (bytesToHex(mac) !== s.shareMacHex) {
+      throw new Error(`Corrupted share #${s.index}`);
+    }
+    return { index: s.index, data };
+  });
+
+  const lagrange = parsed.map((sj, j) => {
+    let num = 1;
+    let den = 1;
+    for (let m = 0; m < parsed.length; m++) {
+      if (m !== j) {
+        num = gfMul(num, parsed[m].index);
+        den = gfMul(den, parsed[m].index ^ sj.index);
+      }
+    }
+    return gfMul(num, gfInv(den));
+  });
+
+  const out = new Uint8Array(secretLen);
+  for (let i = 0; i < secretLen; i++) {
+    let val = 0;
+    for (let j = 0; j < parsed.length; j++) {
+      val ^= gfMul(parsed[j].data[i], lagrange[j]);
+    }
+    out[i] = val;
+  }
+
+  const check = blake3(concatBytes([utf8('FSMP-VSS-v1'), out]));
+  if (bytesToHex(check) !== active[0].commitmentHex) {
+    throw new Error('Recovered secret commitment mismatch');
+  }
+  return out;
+}

@@ -117,6 +117,128 @@ pub struct SealedLayer2 {
     pub escrow_encrypted_content_key: Option<Vec<u8>>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireAttachment {
+    filename: String,
+    mime_type: String,
+    real_size: u64,
+    k_blob_hex: String,
+    locators: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireContent {
+    msg_id: String,
+    thread_id: String,
+    in_reply_to: Option<String>,
+    sent_at_utc: String,
+    sender_address: String,
+    sender_ed25519_pk_hex: String,
+    recipient_address: String,
+    subject: String,
+    body_markdown: String,
+    reply_pass_token_hex: Option<String>,
+    attachments: Vec<WireAttachment>,
+    compliance_audited: bool,
+    compliance_notice: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireAuthEnvelope {
+    content: WireContent,
+    auth_mode: AuthMode,
+    auth_proof_hex: String,
+}
+
+impl SealedLayer2 {
+    fn to_compact_bytes(&self) -> Result<Vec<u8>, WireError> {
+        if self.mlkem_ct.len() != 1088 || self.encrypted_content_key.len() != 48 {
+            return Err(WireError::Kem("invalid layer2 KEM/wrap lengths".to_string()));
+        }
+        let ct_len = u16::try_from(self.ciphertext.len())
+            .map_err(|_| WireError::EnvelopeTooLarge(self.ciphertext.len()))?;
+        let has_escrow = self.escrow_ephem_x25519_pk.is_some();
+        let mut out = Vec::with_capacity(1219 + self.ciphertext.len() + if has_escrow { 1192 } else { 0 });
+        out.push(if has_escrow { 0x01 } else { 0x00 });
+        out.extend_from_slice(&self.ephem_x25519_pk);
+        out.extend_from_slice(&self.mlkem_ct);
+        out.extend_from_slice(&self.encrypted_content_key_nonce);
+        out.extend_from_slice(&self.encrypted_content_key);
+        out.extend_from_slice(&self.content_nonce);
+        out.extend_from_slice(&ct_len.to_be_bytes());
+        out.extend_from_slice(&self.ciphertext);
+
+        if let (Some(ex), Some(ect), Some(en), Some(ek)) = (
+            &self.escrow_ephem_x25519_pk,
+            &self.escrow_mlkem_ct,
+            &self.escrow_key_nonce,
+            &self.escrow_encrypted_content_key,
+        ) {
+            if ect.len() != 1088 || ek.len() != 48 {
+                return Err(WireError::Kem("invalid escrow KEM lengths".to_string()));
+            }
+            out.extend_from_slice(ex);
+            out.extend_from_slice(ect);
+            out.extend_from_slice(en);
+            out.extend_from_slice(ek);
+        }
+        Ok(out)
+    }
+
+    fn from_compact_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.len() < 1219 {
+            return Err(WireError::Cbor("truncated layer2 envelope".to_string()));
+        }
+        let flags = bytes[0];
+        let mut ephem_x25519_pk = [0u8; 32];
+        ephem_x25519_pk.copy_from_slice(&bytes[1..33]);
+        let mlkem_ct = bytes[33..1121].to_vec();
+        let mut encrypted_content_key_nonce = [0u8; 24];
+        encrypted_content_key_nonce.copy_from_slice(&bytes[1121..1145]);
+        let encrypted_content_key = bytes[1145..1193].to_vec();
+        let mut content_nonce = [0u8; 24];
+        content_nonce.copy_from_slice(&bytes[1193..1217]);
+        let ct_len = u16::from_be_bytes([bytes[1217], bytes[1218]]) as usize;
+        let ct_end = 1219 + ct_len;
+        if bytes.len() < ct_end {
+            return Err(WireError::Cbor("truncated layer2 ciphertext".to_string()));
+        }
+        let ciphertext = bytes[1219..ct_end].to_vec();
+
+        let (escrow_ephem_x25519_pk, escrow_mlkem_ct, escrow_key_nonce, escrow_encrypted_content_key) =
+            if (flags & 0x01) != 0 {
+                if bytes.len() < ct_end + 1192 {
+                    return Err(WireError::Cbor("truncated layer2 escrow block".to_string()));
+                }
+                let mut ex = [0u8; 32];
+                ex.copy_from_slice(&bytes[ct_end..ct_end + 32]);
+                let ect = bytes[ct_end + 32..ct_end + 1120].to_vec();
+                let mut en = [0u8; 24];
+                en.copy_from_slice(&bytes[ct_end + 1120..ct_end + 1144]);
+                let ek = bytes[ct_end + 1144..ct_end + 1192].to_vec();
+                (Some(ex), Some(ect), Some(en), Some(ek))
+            } else {
+                (None, None, None, None)
+            };
+
+        Ok(Self {
+            ephem_x25519_pk,
+            mlkem_ct,
+            content_nonce,
+            encrypted_content_key_nonce,
+            encrypted_content_key,
+            ciphertext,
+            escrow_ephem_x25519_pk,
+            escrow_mlkem_ct,
+            escrow_key_nonce,
+            escrow_encrypted_content_key,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct XWingKeyPair {
     pub x25519_sk: [u8; 32],
@@ -237,13 +359,23 @@ fn combine_xwing_ss(
 }
 
 fn content_digest(content: &EnvelopeContent) -> Result<[u8; 32], WireError> {
-    let mut cbor = Vec::new();
-    ciborium::ser::into_writer(content, &mut cbor)
-        .map_err(|e| WireError::Cbor(e.to_string()))?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"FSMP-SIG-v1");
-    hasher.update(&cbor);
-    Ok(*hasher.finalize().as_bytes())
+    let subject_hash = hex::encode(blake3::hash(content.subject.as_bytes()).as_bytes());
+    let body_hash = hex::encode(blake3::hash(content.body_markdown.as_bytes()).as_bytes());
+    let sender_pk_hex = hex::encode(content.sender_ed25519_pk);
+    let audited = if content.compliance_audited { "1" } else { "0" };
+    let canonical = format!(
+        "FSMP-SIG-v1|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        content.msg_id,
+        content.thread_id,
+        content.sent_at_utc,
+        content.sender_address,
+        sender_pk_hex,
+        content.recipient_address,
+        subject_hash,
+        body_hash,
+        audited
+    );
+    Ok(*blake3::hash(canonical.as_bytes()).as_bytes())
 }
 
 pub fn seal_envelope(
@@ -276,13 +408,36 @@ pub fn seal_envelope(
         }
     };
 
-    let authed = AuthenticatedEnvelope {
-        content,
+    let wire_env = WireAuthEnvelope {
+        content: WireContent {
+            msg_id: content.msg_id,
+            thread_id: content.thread_id,
+            in_reply_to: content.in_reply_to,
+            sent_at_utc: content.sent_at_utc,
+            sender_address: content.sender_address,
+            sender_ed25519_pk_hex: hex::encode(content.sender_ed25519_pk),
+            recipient_address: content.recipient_address,
+            subject: content.subject,
+            body_markdown: content.body_markdown,
+            reply_pass_token_hex: content.reply_pass_token.map(hex::encode),
+            attachments: content
+                .attachments
+                .into_iter()
+                .map(|a| WireAttachment {
+                    filename: a.filename,
+                    mime_type: a.mime_type,
+                    real_size: a.real_size,
+                    k_blob_hex: hex::encode(a.k_blob),
+                    locators: a.locators,
+                })
+                .collect(),
+            compliance_audited: content.compliance_audited,
+            compliance_notice: content.compliance_notice,
+        },
         auth_mode,
-        auth_proof,
+        auth_proof_hex: hex::encode(auth_proof),
     };
-    let mut plaintext = Vec::new();
-    ciborium::ser::into_writer(&authed, &mut plaintext)
+    let plaintext = serde_json::to_vec(&wire_env)
         .map_err(|e| WireError::Cbor(e.to_string()))?;
 
     let mut rng = rand::thread_rng();
@@ -342,18 +497,14 @@ pub fn seal_envelope(
         escrow_encrypted_content_key,
     };
 
-    let mut encoded = Vec::new();
-    ciborium::ser::into_writer(&layer2, &mut encoded)
-        .map_err(|e| WireError::Cbor(e.to_string()))?;
-    Ok(encoded)
+    layer2.to_compact_bytes()
 }
 
 pub fn open_envelope(
     sealed_bytes: &[u8],
     recipient_keys: &XWingKeyPair,
 ) -> Result<(AuthenticatedEnvelope, bool), WireError> {
-    let layer2: SealedLayer2 = ciborium::de::from_reader(sealed_bytes)
-        .map_err(|e| WireError::Cbor(e.to_string()))?;
+    let layer2 = SealedLayer2::from_compact_bytes(sealed_bytes)?;
 
     let shared_secret = recipient_keys.decapsulate(&layer2.ephem_x25519_pk, &layer2.mlkem_ct)?;
     let wrap_cipher = XChaCha20Poly1305::new((&shared_secret).into());
@@ -373,8 +524,57 @@ pub fn open_envelope(
         )
         .map_err(|_| WireError::Aead)?;
 
-    let authed: AuthenticatedEnvelope = ciborium::de::from_reader(plaintext.as_slice())
+    let wire_env: WireAuthEnvelope = serde_json::from_slice(&plaintext)
         .map_err(|e| WireError::Cbor(e.to_string()))?;
+
+    let sender_ed25519_pk: [u8; 32] = hex::decode(&wire_env.content.sender_ed25519_pk_hex)
+        .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?
+        .try_into()
+        .map_err(|_| WireError::AuthenticationFailed("invalid sender pk len".to_string()))?;
+    let reply_pass_token = match wire_env.content.reply_pass_token_hex {
+        Some(h) => Some(
+            hex::decode(&h)
+                .map_err(|e| WireError::Cbor(e.to_string()))?
+                .try_into()
+                .map_err(|_| WireError::Cbor("invalid reply pass len".to_string()))?,
+        ),
+        None => None,
+    };
+    let mut attachments = Vec::with_capacity(wire_env.content.attachments.len());
+    for a in wire_env.content.attachments {
+        let k_blob: [u8; 32] = hex::decode(&a.k_blob_hex)
+            .map_err(|e| WireError::Cbor(e.to_string()))?
+            .try_into()
+            .map_err(|_| WireError::Cbor("invalid k_blob len".to_string()))?;
+        attachments.push(AttachmentPointer {
+            filename: a.filename,
+            mime_type: a.mime_type,
+            real_size: a.real_size,
+            k_blob,
+            locators: a.locators,
+        });
+    }
+
+    let authed = AuthenticatedEnvelope {
+        content: EnvelopeContent {
+            msg_id: wire_env.content.msg_id,
+            thread_id: wire_env.content.thread_id,
+            in_reply_to: wire_env.content.in_reply_to,
+            sent_at_utc: wire_env.content.sent_at_utc,
+            sender_address: wire_env.content.sender_address,
+            sender_ed25519_pk,
+            recipient_address: wire_env.content.recipient_address,
+            subject: wire_env.content.subject,
+            body_markdown: wire_env.content.body_markdown,
+            reply_pass_token,
+            attachments,
+            compliance_audited: wire_env.content.compliance_audited,
+            compliance_notice: wire_env.content.compliance_notice,
+        },
+        auth_mode: wire_env.auth_mode,
+        auth_proof: hex::decode(&wire_env.auth_proof_hex)
+            .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?,
+    };
 
     let digest = content_digest(&authed.content)?;
     let verified = match authed.auth_mode {
