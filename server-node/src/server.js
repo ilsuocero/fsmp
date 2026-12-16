@@ -18,6 +18,7 @@ import {
   verifyHeartbeatSignature,
   verifyOrgRootClaim,
 } from './crypto.js';
+import { ORG_PORTAL_BUNDLE_JS, ORG_PORTAL_HTML } from './org-portal.js';
 import { RelayStorage } from './storage.js';
 
 const COVER_FRAME_KIND = 0xff;
@@ -135,10 +136,8 @@ export function createFsmpRelayServer(options = {}) {
   }
 
   function importExternalClaim(rawClaim) {
-    const { normalizedClaim, claimHashHex, addressHashHex } = verifyClaimSignatureAndPow(
-      rawClaim,
-      claimPowBits,
-    );
+    const { normalizedClaim, claimHashHex, addressHashHex, certExpiresAtMs } =
+      verifyClaimSignatureAndPow(rawClaim, claimPowBits);
 
     if (normalizedClaim.address.startsWith('o:')) {
       const atIdx = normalizedClaim.address.indexOf('@');
@@ -166,6 +165,11 @@ export function createFsmpRelayServer(options = {}) {
 
     const now = Date.now();
     const existing = storage.getClaim(normalizedClaim.address);
+    if (!existing && certExpiresAtMs !== null && now > certExpiresAtMs) {
+      const err = new Error('Organization invite voucher has expired');
+      err.statusCode = 403;
+      throw err;
+    }
     if (existing) {
       if (
         existing.claimHashHex === claimHashHex &&
@@ -353,6 +357,18 @@ export function createFsmpRelayServer(options = {}) {
 
       const url = new URL(req.url ?? '/', 'http://localhost');
       const pathname = url.pathname;
+
+      if (req.method === 'GET' && (pathname === '/org' || pathname === '/org/')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(ORG_PORTAL_HTML);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/org/portal.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+        res.end(ORG_PORTAL_BUNDLE_JS);
+        return;
+      }
 
       if (req.method === 'GET' && pathname === '/health') {
         return sendJson(res, 200, {

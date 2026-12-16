@@ -54,10 +54,21 @@
   <!-- ONBOARDING VIEW (First Launch) -->
   <section id="view-onboarding" style="display:none">
     <div class="card">
+      <h2>Quick Restore or Corporate Onboarding</h2>
+      <div class="sub">Import an encrypted <code>.fsmpid</code> backup (2nd device / fire recovery) or activate an organizational <code>.fsmp-invite</code> voucher:</div>
+      <div class="row">
+        <button class="btn-sm" type="button" onclick="pickFileFor('import')">Import .fsmpid Certificate</button>
+        <button class="btn-sm" type="button" onclick="pickFileFor('invite')">Activate .fsmp-invite Voucher</button>
+      </div>
+    </div>
+    <div class="card">
       <h3>Create or Restore Sovereign Identity</h3>
       <div class="sub">Choose your personal (<code>p:name</code>) or organizational (<code>o:user@org</code>) address. Nothing is pre-claimed until you tap Initialize.</div>
       <label>Sovereign Address</label>
       <input id="obAddress" placeholder="e.g. p:roby or o:roby@acme" />
+      <div class="row">
+        <button class="btn-sm" type="button" onclick="suggestPersonalTag('ob')">Suggest Unique #tag</button>
+      </div>
       <label>Seed Relay Server(s) (comma-separated for failover)</label>
       <input id="obRelay" value="http://fsmp.lan" />
       <label>LAN IP Override (for .lan on Android)</label>
@@ -95,7 +106,7 @@
           Bridge Email: <code id="kvBridgeEmail">-</code><br/>
           Incoming (IMAP): <code>127.0.0.1</code> Port <code>1143</code> (Security: None, PLAIN)<br/>
           Outgoing (SMTP): <code>127.0.0.1</code> Port <code>1025</code> (Security: None, PLAIN)<br/>
-          Password: <code>fsmp</code>
+          Password: <code id="kvLocalPass">fsmp</code>
         </div>
         <div class="kv" style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
           Ledger Root: <code id="kvMerkle">Pending PoW...</code><br/>
@@ -128,6 +139,11 @@
         <label>Org Delegation Cert (only for <code>o:user@org</code>)</label>
         <input id="cfgOrgCert" placeholder="orgRootPkHex:orgCertSigHex" />
         <button type="button" onclick="initAndStart('cfg')">Save &amp; Restart Bridge</button>
+        <button class="secondary" type="button" onclick="exportIdentityCert()">Export Encrypted .fsmpid Backup</button>
+        <div class="row">
+          <button class="btn-sm" type="button" onclick="pickFileFor('import')">Import .fsmpid</button>
+          <button class="btn-sm" type="button" onclick="pickFileFor('invite')">Activate .fsmp-invite</button>
+        </div>
         <button class="danger" type="button" onclick="stopDaemon()">Stop Bridge Service</button>
       </div>
     </div>
@@ -136,8 +152,12 @@
       <div class="card">
         <h3>Shamir Secret Sharing (3-of-5)</h3>
         <div class="sub">Executed natively inside the Rust <code>libfsmpd.so</code> daemon over GF(2^8).</div>
-        <button class="secondary" type="button" onclick="shamirSplit()">Generate 3-of-5 Verifiable Shares</button>
+        <button class="secondary" type="button" onclick="shamirSplit()">Generate &amp; Save 3-of-5 Shares</button>
         <button class="secondary" type="button" onclick="shamirRecover()">Test Offline Recovery (3 shares)</button>
+        <label>Restore Full Account from 3 Shares (paste JSON array + address)</label>
+        <input id="recAddr" placeholder="p:mario.rossi or o:laura@org" />
+        <input id="recShares" placeholder='[{"index":1,...}, {"index":3,...}, {"index":5,...}]' />
+        <button type="button" onclick="recoverAndApplyShamir()">Restore Seed &amp; Start Bridge</button>
         <pre id="shamirOut">Tap above to split or verify recovery.</pre>
       </div>
     </div>
@@ -159,6 +179,7 @@
   <button class="tab-btn" data-tab="logs" type="button">Logs</button>
 </nav>
 
+<script src="fsmp-cert.js"></script>
 <script>
 let lastShares = [];
 let activeTab = 'bridge';
@@ -234,11 +255,83 @@ function shamirSplit() {
   if (r.error) return setBanner(r.error, true);
   const body = JSON.parse(r.body);
   lastShares = body.shares || [];
+  const addr = document.getElementById('cfgAddress').value || 'fsmp';
+  const safeName = addr.replace(/[^a-zA-Z0-9._-]/g, '_') + '.shamir-shares.json';
+  FsmpBridgeCtl.saveTextToDownloads(safeName, JSON.stringify(lastShares, null, 2));
+  setBanner('Saved Downloads/' + safeName);
   document.getElementById('shamirOut').textContent = JSON.stringify(
     lastShares.map((s) => ({ index: s.index, threshold: s.threshold, total: s.total, bytes: s.data.length })),
     null,
     2,
   );
+}
+
+function suggestPersonalTag(prefix) {
+  try {
+    const raw = (document.getElementById(`${prefix}Address`).value || 'p:user').trim().toLowerCase().split('#')[0];
+    const seed = document.getElementById(`${prefix}Seed`).value.trim() || FsmpBridgeCtl.generateRandomSeedHex();
+    document.getElementById(`${prefix}Seed`).value = seed;
+    const tag = FsmpCert.deriveSuggestedPersonalTag(seed);
+    document.getElementById(`${prefix}Address`).value = `${raw}#${tag}`;
+    setBanner(`Suggested unique address ${raw}#${tag}`);
+  } catch (e) {
+    setBanner('Tag error: ' + e.message, true);
+  }
+}
+
+function exportIdentityCert() {
+  const pass = prompt('Enter a strong passphrase (>= 6 chars) to encrypt your .fsmpid backup:');
+  if (!pass || pass.length < 6) return setBanner('Passphrase cancelled or too short', true);
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/cert/export', JSON.stringify({ passphrase: pass })));
+  if (r.error) return setBanner(r.error, true);
+  const body = JSON.parse(r.body);
+  if (body.error) return setBanner(body.error, true);
+  const sv = JSON.parse(FsmpBridgeCtl.saveTextToDownloads(body.fileName, JSON.stringify(body.certificate, null, 2)));
+  setBanner(sv.error ? sv.error : ('Saved encrypted Downloads/' + body.fileName + ' (fire-safe backup!)'), !!sv.error);
+}
+
+function pickFileFor(purpose) {
+  FsmpBridgeCtl.pickCertificateFile(purpose);
+}
+
+window.onNativeFilePicked = function(purpose, text) {
+  try {
+    const obj = JSON.parse(text);
+    if (purpose === 'invite') {
+      const redeemed = FsmpCert.redeemCollaboratorInvite(obj);
+      const res = JSON.parse(FsmpBridgeCtl.saveAndStart(redeemed.address, redeemed.seedHex, redeemed.relayUrl, '', redeemed.fsmpOrgCert));
+      if (res.error) return setBanner(res.error, true);
+      applyState(res);
+      setBanner('Activated corporate invite for ' + redeemed.address + '! Remember to export your .fsmpid backup.');
+      return;
+    }
+    const pass = prompt('Enter the passphrase for ' + (obj.hint || 'this .fsmpid certificate') + ':');
+    if (!pass) return;
+    const dec = FsmpCert.decryptSovereignCert(obj, pass);
+    if (!dec.seedHex || !dec.address) throw new Error('Not a valid .fsmpid mailbox certificate');
+    const relays = (dec.relayUrls && dec.relayUrls.length) ? dec.relayUrls.join(',') : 'https://fsmp.narrasite.com';
+    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(dec.address, dec.seedHex, relays, '', dec.fsmpOrgCert || ''));
+    if (res.error) return setBanner(res.error, true);
+    applyState(res);
+    setBanner('Restored ' + dec.address + ' from encrypted .fsmpid!');
+  } catch (e) {
+    setBanner('Certificate import error: ' + e.message, true);
+  }
+};
+
+function recoverAndApplyShamir() {
+  try {
+    const addr = document.getElementById('recAddr').value.trim().toLowerCase();
+    const shares = JSON.parse(document.getElementById('recShares').value);
+    const seedHex = FsmpCert.recoverShamirSeedHex(shares);
+    const relay = document.getElementById('cfgRelay').value || 'https://fsmp.narrasite.com';
+    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(addr, seedHex, relay, '', document.getElementById('cfgOrgCert').value || ''));
+    if (res.error) return setBanner(res.error, true);
+    applyState(res);
+    setBanner('Recovered ' + addr + ' from 3 Shamir shares!');
+  } catch (e) {
+    setBanner('Shamir recovery failed: ' + e.message, true);
+  }
 }
 
 function shamirRecover() {
@@ -277,6 +370,8 @@ function applyState(st) {
     document.getElementById('hdrIdentity').textContent =
       `${st.daemon.address} (${st.daemon.mnemonicTag}) • ${st.relayUrl}`;
     document.getElementById('kvBridgeEmail').textContent = st.daemon.bridgeEmail;
+    const lpEl = document.getElementById('kvLocalPass');
+    if (lpEl) lpEl.textContent = st.localPass || 'fsmp';
     document.getElementById('kvMerkle').textContent =
       st.daemon.merkleRoot ? st.daemon.merkleRoot.slice(0, 20) + '...' : 'Mining PoW...';
     document.getElementById('kvCrdt').textContent = st.daemon.crdtOpsCount;
@@ -285,7 +380,13 @@ function applyState(st) {
     if (relEl) relEl.textContent = (st.daemon.relays || []).length || 1;
     const pinEl = document.getElementById('kvPinned');
     if (pinEl) pinEl.textContent = st.daemon.cachedContactsCount || 0;
-    setBanner('FSMP Bridge healthy (IMAP 127.0.0.1:1143 • SMTP 127.0.0.1:1025)');
+    if (st.daemon.identityError) {
+      pill.textContent = 'IDENTITY REJECTED';
+      pill.className = 'pill warn';
+      setBanner(st.daemon.identityError, true);
+    } else {
+      setBanner('FSMP Bridge healthy (IMAP 127.0.0.1:1143 • SMTP 127.0.0.1:1025)');
+    }
   } else if (st.processAlive) {
     pill.textContent = 'STARTING...';
     pill.className = 'pill warn';

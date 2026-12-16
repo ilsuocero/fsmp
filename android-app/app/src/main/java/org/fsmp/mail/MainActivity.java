@@ -39,7 +39,9 @@ import java.util.Locale;
 import java.util.UUID;
 
 public class MainActivity extends Activity {
+    private static final int REQ_PICK_CERT = 2001;
     private WebView webView;
+    private String pendingPickPurpose = "";
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -96,6 +98,34 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_CERT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            final Uri uri = data.getData();
+            final String purpose = pendingPickPurpose;
+            new Thread(() -> {
+                try (InputStream is = getContentResolver().openInputStream(uri)) {
+                    if (is == null) return;
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = is.read(buf)) != -1 && baos.size() < 1048576) {
+                        baos.write(buf, 0, n);
+                    }
+                    final String text = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+                    if (webView != null) {
+                        webView.post(() -> webView.evaluateJavascript(
+                                "window.onNativeFilePicked(" + JSONObject.quote(purpose) + ", " + JSONObject.quote(text) + ");",
+                                null
+                        ));
+                    }
+                } catch (Exception ignored) {
+                }
+            }).start();
+        }
+    }
+
     private static boolean isXiaomiFamily() {
         String m = (Build.MANUFACTURER != null ? Build.MANUFACTURER : "").toLowerCase(Locale.ROOT);
         String b = (Build.BRAND != null ? Build.BRAND : "").toLowerCase(Locale.ROOT);
@@ -132,6 +162,12 @@ public class MainActivity extends Activity {
                 out.put("relayUrl", prefs.getString("relayUrl", "http://fsmp.lan"));
                 out.put("lanIp", prefs.getString("lanIp", "192.168.11.59"));
                 out.put("orgCert", prefs.getString("orgCert", ""));
+                boolean wasConfigured = prefs.getBoolean("configured", false);
+                String localPass = prefs.getString("localPass", "");
+                if (localPass.isEmpty() && wasConfigured) {
+                    localPass = "fsmp";
+                }
+                out.put("localPass", localPass);
                 out.put("processAlive", FsmpBridgeService.isDaemonAlive());
                 out.put("batteryUnrestricted", isBatteryOptimizationIgnored());
                 out.put("isXiaomi", isXiaomiFamily());
@@ -171,14 +207,29 @@ public class MainActivity extends Activity {
                 }
                 String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "http://fsmp.lan";
 
-                getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE)
-                        .edit()
+                SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
+                boolean wasConfigured = prefs.getBoolean("configured", false);
+                String localPass = prefs.getString("localPass", "");
+                if (localPass.isEmpty()) {
+                    if (wasConfigured) {
+                        localPass = "fsmp";
+                    } else {
+                        byte[] rnd = new byte[6];
+                        new SecureRandom().nextBytes(rnd);
+                        StringBuilder lp = new StringBuilder("fsmp-");
+                        for (byte x : rnd) lp.append(String.format("%02x", x));
+                        localPass = lp.toString();
+                    }
+                }
+
+                prefs.edit()
                         .putBoolean("configured", true)
                         .putString("address", cleanAddr)
                         .putString("seedHex", cleanSeed)
                         .putString("relayUrl", cleanRelay)
                         .putString("lanIp", lanIp == null ? "" : lanIp.trim())
                         .putString("orgCert", orgCert == null ? "" : orgCert.trim().toLowerCase(Locale.ROOT))
+                        .putString("localPass", localPass)
                         .apply();
 
                 FsmpKeepaliveJobService.schedule(MainActivity.this);
@@ -254,6 +305,9 @@ public class MainActivity extends Activity {
                 String safeName = address.replaceAll("[^a-zA-Z0-9._-]", "_");
                 String fileName = "fsmp-thunderbird-" + safeName + ".k9s";
 
+                String localPass = prefs.getString("localPass", "fsmp");
+                if (localPass.isEmpty()) localPass = "fsmp";
+
                 String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                         + "<k9settings format=\"1\" version=\"101\">\n"
                         + "  <accounts>\n"
@@ -265,7 +319,7 @@ public class MainActivity extends Activity {
                         + "        <connection-security>NONE</connection-security>\n"
                         + "        <authentication-type>PLAIN</authentication-type>\n"
                         + "        <username>" + xmlEsc(bridgeEmail) + "</username>\n"
-                        + "        <password>fsmp</password>\n"
+                        + "        <password>" + xmlEsc(localPass) + "</password>\n"
                         + "      </incoming-server>\n"
                         + "      <outgoing-server type=\"SMTP\">\n"
                         + "        <host>127.0.0.1</host>\n"
@@ -273,7 +327,7 @@ public class MainActivity extends Activity {
                         + "        <connection-security>NONE</connection-security>\n"
                         + "        <authentication-type>PLAIN</authentication-type>\n"
                         + "        <username>" + xmlEsc(bridgeEmail) + "</username>\n"
-                        + "        <password>fsmp</password>\n"
+                        + "        <password>" + xmlEsc(localPass) + "</password>\n"
                         + "      </outgoing-server>\n"
                         + "      <settings>\n"
                         + "        <value key=\"sentFolderName\">Sent</value>\n"
@@ -291,27 +345,7 @@ public class MainActivity extends Activity {
                         + "  </accounts>\n"
                         + "</k9settings>\n";
 
-                byte[] xmlBytes = xml.getBytes(StandardCharsets.UTF_8);
-                if (Build.VERSION.SDK_INT >= 29) {
-                    ContentResolver resolver = getContentResolver();
-                    ContentValues cv = new ContentValues();
-                    cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-                    cv.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
-                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                    Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-                    if (uri == null) return "{\"error\":\"Could not create file in Downloads\"}";
-                    try (OutputStream os = resolver.openOutputStream(uri)) {
-                        if (os == null) return "{\"error\":\"Failed opening Downloads stream\"}";
-                        os.write(xmlBytes);
-                    }
-                } else {
-                    File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                    //noinspection ResultOfMethodCallIgnored
-                    dir.mkdirs();
-                    try (FileOutputStream fos = new FileOutputStream(new File(dir, fileName))) {
-                        fos.write(xmlBytes);
-                    }
-                }
+                writeBytesToDownloads(fileName, xml.getBytes(StandardCharsets.UTF_8));
 
                 JSONObject out = new JSONObject();
                 out.put("ok", true);
@@ -321,6 +355,29 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 return "{\"error\":\"" + e.getMessage() + "\"}";
             }
+        }
+
+        @JavascriptInterface
+        public String saveTextToDownloads(String fileName, String content) {
+            try {
+                String cleanName = fileName.replaceAll("[^a-zA-Z0-9._-]", "_");
+                writeBytesToDownloads(cleanName, content.getBytes(StandardCharsets.UTF_8));
+                JSONObject out = new JSONObject();
+                out.put("ok", true);
+                out.put("fileName", cleanName);
+                return out.toString();
+            } catch (Exception e) {
+                return "{\"error\":\"" + e.getMessage() + "\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public void pickCertificateFile(String purpose) {
+            pendingPickPurpose = purpose != null ? purpose : "";
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQ_PICK_CERT);
         }
 
         @JavascriptInterface
@@ -352,6 +409,29 @@ public class MainActivity extends Activity {
                     return;
                 } catch (Exception ignored) {
                 }
+            }
+        }
+    }
+
+    private void writeBytesToDownloads(String fileName, byte[] bytes) throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentResolver resolver = getContentResolver();
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+            cv.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) throw new Exception("Could not create file in Downloads");
+            try (OutputStream os = resolver.openOutputStream(uri)) {
+                if (os == null) throw new Exception("Failed opening Downloads stream");
+                os.write(bytes);
+            }
+        } else {
+            File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            try (FileOutputStream fos = new FileOutputStream(new File(dir, fileName))) {
+                fos.write(bytes);
             }
         }
     }

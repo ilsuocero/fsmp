@@ -6,7 +6,7 @@
 [![Specs: CC0-1.0](https://img.shields.io/badge/specs-CC0%201.0-blue.svg)](LICENSE-SPEC-CC0)
 [![Code: MIT/Apache-2.0](https://img.shields.io/badge/code-MIT%20%2F%20Apache--2.0-green.svg)](LICENSE-MIT)
 
-**Start here:** Read the [FSMP Manifesto](FSMP_MANIFESTO.md) for the vision and the 7 Inviolable Principles, or dive into the [Technical Architecture & Design Document](DESIGN_DOC.md) and formal [RFC Specifications](docs/rfcs/0001-addressing-and-pow-ledger.md).
+**Start here:** Read the [FSMP Manifesto](FSMP_MANIFESTO.md) for the vision and the 7 Inviolable Principles, review the **[Mailbox Creation & Recovery Workflows](docs/MAILBOX_WORKFLOWS.md)** (`p:` & `o:`), or dive into the [Technical Architecture & Design Document](DESIGN_DOC.md) and formal [RFC Specifications](docs/rfcs/0001-addressing-and-pow-ledger.md).
 
 ---
 

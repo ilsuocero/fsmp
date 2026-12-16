@@ -29,6 +29,29 @@ pub async fn run_smtp_server(state: Arc<AppState>) {
     }
 }
 
+fn check_smtp_plain_auth(expected: Option<&str>, b64_line: &[u8]) -> bool {
+    let Some(exp) = expected else {
+        return true;
+    };
+    let s = String::from_utf8_lossy(b64_line);
+    let Ok(bytes) = B64.decode(s.trim()) else {
+        return false;
+    };
+    let supplied = String::from_utf8_lossy(bytes.split(|&b| b == 0).last().unwrap_or(&[]));
+    supplied == exp
+}
+
+fn check_smtp_login_pass(expected: Option<&str>, b64_line: &[u8]) -> bool {
+    let Some(exp) = expected else {
+        return true;
+    };
+    let s = String::from_utf8_lossy(b64_line);
+    let Ok(bytes) = B64.decode(s.trim()) else {
+        return false;
+    };
+    String::from_utf8_lossy(&bytes) == exp
+}
+
 async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
@@ -41,6 +64,7 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
+    let mut authed = state.config.local_password.is_none();
     let mut recipients: Vec<String> = Vec::new();
     let mut in_data = false;
     let mut data_buf: Vec<u8> = Vec::new();
@@ -66,7 +90,16 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
 
         if auth_plain_step {
             auth_plain_step = false;
-            let _ = writer.write_all(b"235 2.7.0 Authentication successful\r\n").await;
+            if check_smtp_plain_auth(state.config.local_password.as_deref(), trimmed_bytes) {
+                authed = true;
+                let _ = writer
+                    .write_all(b"235 2.7.0 Authentication successful\r\n")
+                    .await;
+            } else {
+                let _ = writer
+                    .write_all(b"535 5.7.8 Authentication credentials invalid\r\n")
+                    .await;
+            }
             continue;
         }
         if auth_login_step == 1 {
@@ -75,7 +108,16 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
             continue;
         } else if auth_login_step == 2 {
             auth_login_step = 0;
-            let _ = writer.write_all(b"235 2.7.0 Authentication successful\r\n").await;
+            if check_smtp_login_pass(state.config.local_password.as_deref(), trimmed_bytes) {
+                authed = true;
+                let _ = writer
+                    .write_all(b"235 2.7.0 Authentication successful\r\n")
+                    .await;
+            } else {
+                let _ = writer
+                    .write_all(b"535 5.7.8 Authentication credentials invalid\r\n")
+                    .await;
+            }
             continue;
         }
 
@@ -142,6 +184,8 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
                             ("552 5.3.4", rest)
                         } else if clean_err.contains("SIZE_LIMIT_EXCEEDED") {
                             ("552 5.3.4", clean_err.as_str())
+                        } else if let Some(rest) = clean_err.strip_prefix("IDENTITY_REJECTED: ") {
+                            ("550 5.7.1", rest)
                         } else if clean_err.contains("invalid FSMP address") {
                             ("550 5.1.1", clean_err.as_str())
                         } else {
@@ -190,19 +234,39 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
             auth_plain_step = true;
             let _ = writer.write_all(b"334 \r\n").await;
         } else if upper.starts_with("AUTH PLAIN ") {
-            let _ = writer.write_all(b"235 2.7.0 Authentication successful\r\n").await;
-        } else if upper.starts_with("MAIL FROM:") {
-            recipients.clear();
-            let _ = writer.write_all(b"250 2.1.0 Ok\r\n").await;
-        } else if upper.starts_with("RCPT TO:") {
-            let raw = line[8..].trim();
-            let cleaned = extract_angle_or_token_addr(raw);
-            if !cleaned.is_empty() {
-                recipients.push(cleaned);
+            let b64_arg = line[11..].trim();
+            if check_smtp_plain_auth(state.config.local_password.as_deref(), b64_arg.as_bytes()) {
+                authed = true;
+                let _ = writer
+                    .write_all(b"235 2.7.0 Authentication successful\r\n")
+                    .await;
+            } else {
+                let _ = writer
+                    .write_all(b"535 5.7.8 Authentication credentials invalid\r\n")
+                    .await;
             }
-            let _ = writer.write_all(b"250 2.1.5 Ok\r\n").await;
+        } else if upper.starts_with("MAIL FROM:") {
+            if !authed {
+                let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
+            } else {
+                recipients.clear();
+                let _ = writer.write_all(b"250 2.1.0 Ok\r\n").await;
+            }
+        } else if upper.starts_with("RCPT TO:") {
+            if !authed {
+                let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
+            } else {
+                let raw = line[8..].trim();
+                let cleaned = extract_angle_or_token_addr(raw);
+                if !cleaned.is_empty() {
+                    recipients.push(cleaned);
+                }
+                let _ = writer.write_all(b"250 2.1.5 Ok\r\n").await;
+            }
         } else if upper == "DATA" {
-            if recipients.is_empty() {
+            if !authed {
+                let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
+            } else if recipients.is_empty() {
                 let _ = writer.write_all(b"503 5.5.1 Need RCPT TO before DATA\r\n").await;
             } else {
                 in_data = true;

@@ -10,7 +10,7 @@ KEYSTORE_DIR="${APP_DIR}/keystore"
 SDK_CACHE="${FSMP_ANDROID_SDK_CACHE:-${HOME}/.cache/fsmp-android-sdk}"
 NDK_CACHE="${FSMP_ANDROID_NDK_CACHE:-${HOME}/.cache/fsmp-android-ndk}"
 CARGO_CACHE="${FSMP_ANDROID_CARGO_CACHE:-${HOME}/.cache/fsmp-cargo-android}"
-APK_OUT="${DIST_DIR}/FSMP-Bridge-v0.5.0-alpha.apk"
+APK_OUT="${DIST_DIR}/FSMP-Bridge-v0.6.0-alpha.apk"
 
 mkdir -p "${BUILD_DIR}/jni/lib/arm64-v8a" "${DIST_DIR}" "${KEYSTORE_DIR}" "${SDK_CACHE}" "${NDK_CACHE}" "${CARGO_CACHE}"
 
@@ -62,7 +62,7 @@ if [[ ! -f "${KEYSTORE_DIR}/fsmp-alpha.jks" ]]; then
       -dname "CN=FSMP Alpha, O=FSMP Open Standard, C=IT"
 fi
 
-echo "=== 4. Building & Signing FSMP-Bridge-v0.5.0-alpha.apk ==="
+echo "=== 4. Building & Signing FSMP-Bridge-v0.6.0-alpha.apk ==="
 docker run --rm \
   -v "${ROOT_DIR}:/work" \
   -v "${SDK_CACHE}:/sdk" \
@@ -120,10 +120,10 @@ docker run --rm \
       --ks-pass pass:fsmpalpha2026 \
       --key-pass pass:fsmpalpha2026 \
       --ks-key-alias fsmpalpha \
-      --out /work/dist/FSMP-Bridge-v0.5.0-alpha.apk \
+      --out /work/dist/FSMP-Bridge-v0.6.0-alpha.apk \
       "${BLD}/aligned.apk"
 
-    "${BT}/apksigner" verify --verbose /work/dist/FSMP-Bridge-v0.5.0-alpha.apk
+    "${BT}/apksigner" verify --verbose /work/dist/FSMP-Bridge-v0.6.0-alpha.apk
     chown -R "$(stat -c %u:%g /work)" "${BLD}" /work/dist
   '
 

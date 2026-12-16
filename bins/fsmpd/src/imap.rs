@@ -354,6 +354,39 @@ fn find_body_requests(what_upper: &str) -> Vec<String> {
     specs
 }
 
+fn verify_local_pass(expected: Option<&str>, supplied: &str) -> bool {
+    match expected {
+        None => true,
+        Some(exp) => supplied == exp,
+    }
+}
+
+fn extract_login_password(rest: &str) -> String {
+    let trimmed = rest.trim();
+    if let Some(after_user) = trimmed.strip_prefix('"') {
+        if let Some(end_q) = after_user.find('"') {
+            return after_user[end_q + 1..]
+                .trim()
+                .trim_matches('"')
+                .to_string();
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .trim_matches('"')
+        .to_string()
+}
+
+fn extract_plain_password(b64_token: &str) -> String {
+    let Ok(bytes) = B64.decode(b64_token.trim()) else {
+        return String::new();
+    };
+    let last = bytes.split(|&b| b == 0).last().unwrap_or(&[]);
+    String::from_utf8_lossy(last).to_string()
+}
+
 async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
     let (reader_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader_half);
@@ -366,6 +399,7 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
+    let mut authed = state.config.local_password.is_none();
     let mut selected_folder = Folder::Inbox;
     let mut line = String::new();
 
@@ -396,6 +430,17 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
             (false, cmd, rest)
         };
 
+        if !authed
+            && !matches!(
+                effective_cmd.as_str(),
+                "CAPABILITY" | "LOGIN" | "AUTHENTICATE" | "NOOP" | "LOGOUT"
+            )
+        {
+            let resp = format!("{tag} NO [AUTHENTICATIONFAILED] Authentication required\r\n");
+            let _ = writer.write_all(resp.as_bytes()).await;
+            continue;
+        }
+
         match effective_cmd.as_str() {
             "CAPABILITY" => {
                 let resp =
@@ -403,19 +448,39 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 let _ = writer.write_all(resp.as_bytes()).await;
             }
             "LOGIN" => {
-                let resp = format!("{tag} OK authenticated\r\n");
-                let _ = writer.write_all(resp.as_bytes()).await;
+                let supplied = extract_login_password(&effective_rest);
+                if verify_local_pass(state.config.local_password.as_deref(), &supplied) {
+                    authed = true;
+                    let resp = format!("{tag} OK authenticated\r\n");
+                    let _ = writer.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        format!("{tag} NO [AUTHENTICATIONFAILED] Invalid local password\r\n");
+                    let _ = writer.write_all(resp.as_bytes()).await;
+                }
             }
             "AUTHENTICATE" => {
-                if effective_rest.split_whitespace().count() <= 1 {
+                let parts: Vec<&str> = effective_rest.split_whitespace().collect();
+                let b64_payload = if parts.len() >= 2 {
+                    parts[1].to_string()
+                } else {
                     let _ = writer.write_all(b"+ \r\n").await;
                     let mut auth_line = String::new();
                     if reader.read_line(&mut auth_line).await.unwrap_or(0) == 0 {
                         break;
                     }
+                    auth_line.trim().to_string()
+                };
+                let supplied = extract_plain_password(&b64_payload);
+                if verify_local_pass(state.config.local_password.as_deref(), &supplied) {
+                    authed = true;
+                    let resp = format!("{tag} OK authenticated\r\n");
+                    let _ = writer.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        format!("{tag} NO [AUTHENTICATIONFAILED] Invalid local password\r\n");
+                    let _ = writer.write_all(resp.as_bytes()).await;
                 }
-                let resp = format!("{tag} OK authenticated\r\n");
-                let _ = writer.write_all(resp.as_bytes()).await;
             }
             "NAMESPACE" => {
                 let resp = format!(

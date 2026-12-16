@@ -376,18 +376,83 @@ pub fn sign_org_delegation_cert(
     Ok((org_root_pk_hex, hex::encode(sig.to_bytes())))
 }
 
-pub fn verify_org_delegation_cert(
+pub fn compute_org_invite_digest(
     address: &FsmpAddress,
-    mailbox_ed25519_pk_hex: &str,
+    invite_pk_hex: &str,
     org_root_pk_hex: &str,
     policy_tag: &str,
-    org_cert_sig_hex: &str,
-) -> Result<(), IdentityError> {
-    let digest = compute_org_cert_digest(address, mailbox_ed25519_pk_hex, org_root_pk_hex, policy_tag)?;
-    let pk_bytes =
-        hex::decode(org_root_pk_hex).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
-    let sig_bytes =
-        hex::decode(org_cert_sig_hex).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+    expires_at_ms: u64,
+) -> Result<[u8; 32], IdentityError> {
+    if !matches!(address, FsmpAddress::Organizational { .. }) {
+        return Err(IdentityError::InvalidAddress(address.canonical()));
+    }
+    let canon = format!(
+        "FSMP-ORG-INVITE-v1|{}|{}|{}|{}|{}",
+        address.canonical(),
+        invite_pk_hex.to_lowercase(),
+        org_root_pk_hex.to_lowercase(),
+        policy_tag,
+        expires_at_ms
+    );
+    Ok(*blake3::hash(canon.as_bytes()).as_bytes())
+}
+
+pub fn compute_invite_bind_digest(
+    address: &FsmpAddress,
+    mailbox_ed25519_pk_hex: &str,
+    invite_pk_hex: &str,
+) -> Result<[u8; 32], IdentityError> {
+    if !matches!(address, FsmpAddress::Organizational { .. }) {
+        return Err(IdentityError::InvalidAddress(address.canonical()));
+    }
+    let canon = format!(
+        "FSMP-INVITE-BIND-v1|{}|{}|{}",
+        address.canonical(),
+        mailbox_ed25519_pk_hex.to_lowercase(),
+        invite_pk_hex.to_lowercase()
+    );
+    Ok(*blake3::hash(canon.as_bytes()).as_bytes())
+}
+
+pub fn issue_org_invite_grant(
+    org_root_sk: &SigningKey,
+    address: &FsmpAddress,
+    invite_pk_hex: &str,
+    policy_tag: &str,
+    expires_at_ms: u64,
+) -> Result<(String, String), IdentityError> {
+    let org_root_pk_hex = hex::encode(org_root_sk.verifying_key().to_bytes());
+    let digest = compute_org_invite_digest(
+        address,
+        invite_pk_hex,
+        &org_root_pk_hex,
+        policy_tag,
+        expires_at_ms,
+    )?;
+    let sig: Signature = org_root_sk.sign(&digest);
+    Ok((org_root_pk_hex, hex::encode(sig.to_bytes())))
+}
+
+pub fn bind_org_invite_voucher(
+    invite_sk: &SigningKey,
+    address: &FsmpAddress,
+    mailbox_ed25519_pk_hex: &str,
+    expires_at_ms: u64,
+    grant_sig_hex: &str,
+) -> Result<String, IdentityError> {
+    let invite_pk_hex = hex::encode(invite_sk.verifying_key().to_bytes());
+    let digest = compute_invite_bind_digest(address, mailbox_ed25519_pk_hex, &invite_pk_hex)?;
+    let bind_sig: Signature = invite_sk.sign(&digest);
+    Ok(format!(
+        "invite1:{invite_pk_hex}:{expires_at_ms}:{}:{}",
+        grant_sig_hex.to_lowercase(),
+        hex::encode(bind_sig.to_bytes())
+    ))
+}
+
+fn verify_ed25519_hex(digest: &[u8; 32], pk_hex: &str, sig_hex: &str) -> Result<(), IdentityError> {
+    let pk_bytes = hex::decode(pk_hex).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+    let sig_bytes = hex::decode(sig_hex).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
     let pk_arr: [u8; 32] = pk_bytes
         .try_into()
         .map_err(|_| IdentityError::InvalidSignature)?;
@@ -396,8 +461,45 @@ pub fn verify_org_delegation_cert(
         .map_err(|_| IdentityError::InvalidSignature)?;
     let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| IdentityError::InvalidSignature)?;
     let sig = Signature::from_bytes(&sig_arr);
-    vk.verify(&digest, &sig)
+    vk.verify(digest, &sig)
         .map_err(|_| IdentityError::InvalidSignature)
+}
+
+pub fn verify_org_delegation_cert(
+    address: &FsmpAddress,
+    mailbox_ed25519_pk_hex: &str,
+    org_root_pk_hex: &str,
+    policy_tag: &str,
+    org_cert_sig_hex: &str,
+) -> Result<(), IdentityError> {
+    if let Some(rest) = org_cert_sig_hex.strip_prefix("invite1:") {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 4 {
+            return Err(IdentityError::InvalidSignature);
+        }
+        let invite_pk_hex = parts[0];
+        let expires_at_ms: u64 = parts[1]
+            .parse()
+            .map_err(|_| IdentityError::InvalidSignature)?;
+        let grant_sig_hex = parts[2];
+        let bind_sig_hex = parts[3];
+
+        let grant_digest = compute_org_invite_digest(
+            address,
+            invite_pk_hex,
+            org_root_pk_hex,
+            policy_tag,
+            expires_at_ms,
+        )?;
+        verify_ed25519_hex(&grant_digest, org_root_pk_hex, grant_sig_hex)?;
+
+        let bind_digest =
+            compute_invite_bind_digest(address, mailbox_ed25519_pk_hex, invite_pk_hex)?;
+        return verify_ed25519_hex(&bind_digest, invite_pk_hex, bind_sig_hex);
+    }
+
+    let digest = compute_org_cert_digest(address, mailbox_ed25519_pk_hex, org_root_pk_hex, policy_tag)?;
+    verify_ed25519_hex(&digest, org_root_pk_hex, org_cert_sig_hex)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -709,5 +811,41 @@ mod tests {
         let mut tampered = claim;
         tampered.policy_tag = "model-b:2-of-3:00:00".to_string();
         assert!(tampered.verify(10).is_err());
+    }
+
+    #[test]
+    fn verifies_two_hop_org_invite_voucher_and_rejects_tamper() {
+        let org_sk = SigningKey::from_bytes(&[21u8; 32]);
+        let invite_sk = SigningKey::from_bytes(&[22u8; 32]);
+        let emp_sk = SigningKey::from_bytes(&[23u8; 32]);
+
+        let addr = FsmpAddress::parse("o:laura@narrasite").unwrap();
+        let invite_pk_hex = hex::encode(invite_sk.verifying_key().to_bytes());
+        let emp_pk_hex = hex::encode(emp_sk.verifying_key().to_bytes());
+        let expires_ms = 2_000_000_000_000u64;
+
+        let (root_pk_hex, grant_sig_hex) =
+            issue_org_invite_grant(&org_sk, &addr, &invite_pk_hex, "model-a", expires_ms).unwrap();
+        let chained_cert =
+            bind_org_invite_voucher(&invite_sk, &addr, &emp_pk_hex, expires_ms, &grant_sig_hex)
+                .unwrap();
+
+        let claim = NameClaim::mine_and_sign(
+            &addr,
+            &emp_sk,
+            &[1u8; 32],
+            &[2u8; 1184],
+            &[3u8; 32],
+            &EnterprisePolicy::ModelAPureZk,
+            1,
+            10,
+        )
+        .unwrap()
+        .with_org_cert(root_pk_hex, chained_cert);
+        assert!(claim.verify(10).is_ok());
+
+        let mut spoofed = claim;
+        spoofed.address = "o:admin@narrasite".to_string();
+        assert!(spoofed.verify(10).is_err());
     }
 }

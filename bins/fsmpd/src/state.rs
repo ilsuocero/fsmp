@@ -77,6 +77,7 @@ pub struct DaemonConfig {
     pub org_cert: Option<(String, String)>,
     pub org_root_seed: Option<[u8; 32]>,
     pub claim_epoch: u64,
+    pub local_password: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +192,7 @@ pub struct AppState {
     pub crdt_cursors: RwLock<HashMap<String, u64>>,
     pub contact_passes: RwLock<HashMap<String, Vec<[u8; 32]>>>,
     pub legacy_outbox: RwLock<Vec<LegacyOutboxItem>>,
+    pub identity_error: RwLock<Option<String>>,
 }
 
 impl AppState {
@@ -326,6 +328,7 @@ impl AppState {
             crdt_cursors: RwLock::new(persisted_state.crdt_cursors_by_relay),
             contact_passes: RwLock::new(HashMap::new()),
             legacy_outbox: RwLock::new(persisted_state.legacy_outbox),
+            identity_error: RwLock::new(None),
         });
 
         Ok(app)
@@ -447,6 +450,15 @@ impl AppState {
                         let status = resp.status();
                         let text = resp.text().await.unwrap_or_default();
                         warn!("ledger claim ({relay_url}) attempt {attempt} status {status}: {text}");
+                        if matches!(status.as_u16(), 403 | 409) {
+                            let msg = format!(
+                                "Identity {} rejected by {relay_url} ({status}): {text}",
+                                self.config.address
+                            );
+                            warn!("FSMP_ALERT: {msg}");
+                            *self.identity_error.write().await = Some(msg);
+                            return;
+                        }
                     }
                     Err(e) => {
                         warn!("ledger claim ({relay_url}) attempt {attempt} waiting: {e}");
@@ -454,6 +466,7 @@ impl AppState {
                 }
             }
             if registered_any {
+                *self.identity_error.write().await = None;
                 info!(
                     "Registered {} on PoW ledger (mnemonic tag #{}, relays={})",
                     self.config.address,
@@ -552,12 +565,18 @@ impl AppState {
                     }
                     if let Some(existing) = cache.get(&entry.claim.address) {
                         if existing.claim.ed25519_pk_hex != entry.claim.ed25519_pk_hex {
-                            if entry.claim.address == canonical {
-                                return Err(format!(
-                                    "key-pinning mismatch for {canonical}: relay returned differing Ed25519 public key"
-                                ));
+                            let valid_org_rotation = entry.claim.address.starts_with("o:")
+                                && entry.claim.epoch > existing.claim.epoch
+                                && existing.claim.org_root_pk_hex.is_some()
+                                && existing.claim.org_root_pk_hex == entry.claim.org_root_pk_hex;
+                            if !valid_org_rotation {
+                                if entry.claim.address == canonical {
+                                    return Err(format!(
+                                        "key-pinning mismatch for {canonical}: relay returned differing Ed25519 public key"
+                                    ));
+                                }
+                                continue;
                             }
-                            continue;
                         }
                         if entry.claim.epoch >= existing.claim.epoch {
                             cache.insert(
@@ -917,6 +936,10 @@ impl AppState {
         outgoing_attachments: Vec<OutgoingAttachment>,
         auth_mode: AuthMode,
     ) -> Result<StoredMessage, String> {
+        if let Some(err) = self.identity_error.read().await.clone() {
+            return Err(format!("IDENTITY_REJECTED: {err}"));
+        }
+
         let total_att_bytes: usize = outgoing_attachments.iter().map(|a| a.data.len()).sum();
         if total_att_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
             let mib = (total_att_bytes as f64) / (1024.0 * 1024.0);
@@ -1230,6 +1253,52 @@ impl AppState {
                 let Ok((authed, _)) = open_envelope(&payload, &self.xwing_kp) else {
                     continue;
                 };
+
+                // Mandatory mutual Sender <-> Merkle Ledger Anti-Spoofing check
+                let Ok(sender_addr) = FsmpAddress::parse(&authed.content.sender_address) else {
+                    warn!(
+                        "SECURITY: Dropped envelope with invalid sender address {}",
+                        authed.content.sender_address
+                    );
+                    continue;
+                };
+                let sender_pk_hex = hex::encode(authed.content.sender_ed25519_pk);
+                let resolved_claim = {
+                    let cached = self
+                        .verified_claims
+                        .read()
+                        .await
+                        .get(&sender_addr.canonical())
+                        .cloned();
+                    match cached {
+                        Some(c) if c.claim.ed25519_pk_hex.eq_ignore_ascii_case(&sender_pk_hex) => {
+                            Some(c.claim)
+                        }
+                        _ => self
+                            .resolve_k_anon(&sender_addr)
+                            .await
+                            .ok()
+                            .map(|(cl, _)| cl),
+                    }
+                };
+                let sender_verified = match resolved_claim {
+                    Some(cl) if cl.ed25519_pk_hex.eq_ignore_ascii_case(&sender_pk_hex) => {
+                        if matches!(sender_addr, FsmpAddress::Organizational { .. }) {
+                            cl.org_root_pk_hex.is_some() && cl.org_cert_sig_hex.is_some()
+                        } else {
+                            true
+                        }
+                    }
+                    _ => false,
+                };
+                if !sender_verified {
+                    warn!(
+                        "SECURITY: Dropped spoofed envelope claiming sender {} with unverified key {}",
+                        authed.content.sender_address,
+                        &sender_pk_hex[..16.min(sender_pk_hex.len())]
+                    );
+                    continue;
+                }
 
                 let mut body_text = authed.content.body_markdown.clone();
                 let mut raw_pointers = authed.content.attachments.clone();

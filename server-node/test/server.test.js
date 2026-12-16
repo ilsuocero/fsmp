@@ -14,7 +14,9 @@ import {
   computeBlobStampHash,
   computeClaimHash,
   computeFrameStampHash,
+  computeInviteBindCanonical,
   computeOrgCertCanonical,
+  computeOrgInviteCanonical,
   computeOrgRootHash,
   hasLeadingZeroBits,
   utf8,
@@ -152,6 +154,54 @@ test('FSMP Relay: PoW claim, Merkle proof, 16-bit bucket, 4096B frames, blind pa
 
     const alice = mineClaim('p:alice', 10);
     const bob = mineClaim('o:bob@acme', 10, acmeOrg);
+
+    // 1b. Verify /org portal + two-actor .fsmp-invite voucher & expired invite 403
+    const portalRes = await fetch(`${baseUrl}/org`);
+    assert.equal(portalRes.status, 200);
+    assert.ok((await portalRes.text()).includes('FSMP Zero-Knowledge Organization Portal'));
+    const portalJs = await fetch(`${baseUrl}/org/portal.js`);
+    assert.equal(portalJs.status, 200);
+
+    const invPriv = ed25519.utils.randomPrivateKey();
+    const invPkHex = bytesToHex(ed25519.getPublicKey(invPriv));
+    const laura = mineClaim('o:laura@acme', 10);
+    const validExp = Date.now() + 3_600_000;
+    const grantDigest = blake3(
+      utf8(computeOrgInviteCanonical('o:laura@acme', invPkHex, acmeOrg.orgRootPkHex, 'model-a', validExp)),
+    );
+    const grantSigHex = bytesToHex(ed25519.sign(grantDigest, acmeOrg.priv));
+    const bindDigest = blake3(
+      utf8(computeInviteBindCanonical('o:laura@acme', laura.claim.ed25519PkHex, invPkHex)),
+    );
+    const bindSigHex = bytesToHex(ed25519.sign(bindDigest, invPriv));
+    laura.claim.orgRootPkHex = acmeOrg.orgRootPkHex;
+    laura.claim.orgCertSigHex = `invite1:${invPkHex}:${validExp}:${grantSigHex}:${bindSigHex}`;
+    const resLaura = await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(laura.claim),
+    });
+    assert.equal(resLaura.status, 200);
+
+    const expiredExp = Date.now() - 10_000;
+    const oldGuy = mineClaim('o:expired@acme', 10);
+    const expGrant = bytesToHex(
+      ed25519.sign(
+        blake3(utf8(computeOrgInviteCanonical('o:expired@acme', invPkHex, acmeOrg.orgRootPkHex, 'model-a', expiredExp))),
+        acmeOrg.priv,
+      ),
+    );
+    const expBind = bytesToHex(
+      ed25519.sign(blake3(utf8(computeInviteBindCanonical('o:expired@acme', oldGuy.claim.ed25519PkHex, invPkHex))), invPriv),
+    );
+    oldGuy.claim.orgRootPkHex = acmeOrg.orgRootPkHex;
+    oldGuy.claim.orgCertSigHex = `invite1:${invPkHex}:${expiredExp}:${expGrant}:${expBind}`;
+    const resExpired = await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(oldGuy.claim),
+    });
+    assert.equal(resExpired.status, 403);
 
     const resA = await fetch(`${baseUrl}/api/v1/ledger/claim`, {
       method: 'POST',

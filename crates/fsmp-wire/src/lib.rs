@@ -7,7 +7,9 @@ use fips203::{
     ml_kem_768,
     traits::{Decaps, Encaps, KeyGen, SerDes},
 };
-use fsmp_identity::{has_leading_zero_bits, EnterprisePolicy};
+use fsmp_identity::{
+    bind_org_invite_voucher, has_leading_zero_bits, EnterprisePolicy, FsmpAddress,
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -764,6 +766,161 @@ pub fn mine_blob_stamp(locator: &[u8; 32], stamp_pow_bits: u32) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SovereignCertEnvelope {
+    pub format: String,
+    pub cert_kind: String,
+    pub hint: String,
+    pub kdf: String,
+    pub cipher: String,
+    pub salt_hex: String,
+    pub nonce_hex: String,
+    pub ciphertext_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailboxCertPayload {
+    pub version: u32,
+    pub address: String,
+    pub seed_hex: String,
+    pub relay_urls: Vec<String>,
+    pub policy_mode: String,
+    pub claim_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fsmp_org_cert: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgInviteFile {
+    pub format: String,
+    pub org: String,
+    pub address: String,
+    pub relay_url: String,
+    pub policy_tag: String,
+    pub expires_at_ms: u64,
+    pub org_root_pk_hex: String,
+    pub invite_pk_hex: String,
+    pub invite_sk_hex: String,
+    pub grant_sig_hex: String,
+}
+
+pub fn derive_cert_key_blake3(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"FSMP-CERT-KDF-v1|");
+    h.update(salt);
+    h.update(b"|");
+    h.update(passphrase.as_bytes());
+    let mut state = *h.finalize().as_bytes();
+    for i in 0u32..65_536u32 {
+        let mut step = blake3::Hasher::new();
+        step.update(&state);
+        step.update(salt);
+        step.update(&i.to_le_bytes());
+        state = *step.finalize().as_bytes();
+    }
+    state
+}
+
+pub fn encrypt_sovereign_cert<T: Serialize>(
+    cert_kind: &str,
+    hint: &str,
+    passphrase: &str,
+    payload: &T,
+) -> Result<SovereignCertEnvelope, WireError> {
+    if passphrase.is_empty() {
+        return Err(WireError::AuthenticationFailed(
+            "certificate passphrase cannot be empty".to_string(),
+        ));
+    }
+    let json = serde_json::to_vec(payload).map_err(|e| WireError::Cbor(e.to_string()))?;
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 24];
+    let mut rng = rand::rngs::OsRng;
+    rng.fill_bytes(&mut salt);
+    rng.fill_bytes(&mut nonce);
+
+    let key = derive_cert_key_blake3(passphrase, &salt);
+    let cipher = XChaCha20Poly1305::new((&key).into());
+    let ct = cipher
+        .encrypt(XNonce::from_slice(&nonce), json.as_ref())
+        .map_err(|_| WireError::Aead)?;
+
+    Ok(SovereignCertEnvelope {
+        format: "fsmp-encrypted-cert-v1".to_string(),
+        cert_kind: cert_kind.to_string(),
+        hint: hint.to_string(),
+        kdf: "blake3-iter-65536".to_string(),
+        cipher: "xchacha20-poly1305".to_string(),
+        salt_hex: hex::encode(salt),
+        nonce_hex: hex::encode(nonce),
+        ciphertext_hex: hex::encode(ct),
+    })
+}
+
+pub fn decrypt_sovereign_cert<T: for<'de> Deserialize<'de>>(
+    env: &SovereignCertEnvelope,
+    passphrase: &str,
+) -> Result<T, WireError> {
+    if env.format != "fsmp-encrypted-cert-v1" {
+        return Err(WireError::InvalidMagic);
+    }
+    let salt: [u8; 16] = hex::decode(&env.salt_hex)
+        .map_err(|e| WireError::Cbor(e.to_string()))?
+        .try_into()
+        .map_err(|_| WireError::InvalidBlobSize(0))?;
+    let nonce: [u8; 24] = hex::decode(&env.nonce_hex)
+        .map_err(|e| WireError::Cbor(e.to_string()))?
+        .try_into()
+        .map_err(|_| WireError::InvalidBlobSize(0))?;
+    let ct = hex::decode(&env.ciphertext_hex).map_err(|e| WireError::Cbor(e.to_string()))?;
+
+    let key = derive_cert_key_blake3(passphrase, &salt);
+    let cipher = XChaCha20Poly1305::new((&key).into());
+    let plain = cipher
+        .decrypt(XNonce::from_slice(&nonce), ct.as_ref())
+        .map_err(|_| WireError::Aead)?;
+    serde_json::from_slice(&plain).map_err(|e| WireError::Cbor(e.to_string()))
+}
+
+pub fn redeem_org_invite_file(
+    invite: &OrgInviteFile,
+    mailbox_seed: &[u8; 32],
+) -> Result<(FsmpAddress, String), WireError> {
+    if invite.format != "fsmp-org-invite-v1" {
+        return Err(WireError::InvalidMagic);
+    }
+    let addr = FsmpAddress::parse(&invite.address)
+        .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?;
+    let invite_sk_arr: [u8; 32] = hex::decode(&invite.invite_sk_hex)
+        .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?
+        .try_into()
+        .map_err(|_| WireError::AuthenticationFailed("invalid inviteSkHex".to_string()))?;
+    let invite_sk = SigningKey::from_bytes(&invite_sk_arr);
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"FSMP-MASTER-SK-v1");
+    h.update(mailbox_seed);
+    let mailbox_sk = SigningKey::from_bytes(h.finalize().as_bytes());
+    let mailbox_pk_hex = hex::encode(mailbox_sk.verifying_key().to_bytes());
+
+    let chained = bind_org_invite_voucher(
+        &invite_sk,
+        &addr,
+        &mailbox_pk_hex,
+        invite.expires_at_ms,
+        &invite.grant_sig_hex,
+    )
+    .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?;
+
+    Ok((
+        addr,
+        format!("{}:{}", invite.org_root_pk_hex.to_lowercase(), chained),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,5 +990,66 @@ mod tests {
         let raw_chunks: Vec<Vec<u8>> = chunks.into_iter().map(|(_, c)| c).collect();
         let restored = decrypt_blob_chunks(&k_blob, &raw_chunks).unwrap();
         assert_eq!(restored, payload);
+    }
+
+    #[test]
+    fn sovereign_cert_roundtrip_and_invite_redemption() {
+        let payload = MailboxCertPayload {
+            version: 1,
+            address: "p:mario.rossi".to_string(),
+            seed_hex: "11".repeat(32),
+            relay_urls: vec!["https://fsmp.narrasite.com".to_string()],
+            policy_mode: "model-a".to_string(),
+            claim_epoch: 1,
+            fsmp_org_cert: None,
+        };
+        let env =
+            encrypt_sovereign_cert("personal-or-mailbox", "p:mario.rossi", "super-segreto", &payload)
+                .unwrap();
+        let decoded: MailboxCertPayload = decrypt_sovereign_cert(&env, "super-segreto").unwrap();
+        assert_eq!(decoded.address, "p:mario.rossi");
+        assert_eq!(decoded.seed_hex, "11".repeat(32));
+        assert!(decrypt_sovereign_cert::<MailboxCertPayload>(&env, "wrong-pass").is_err());
+
+        let org_sk = SigningKey::from_bytes(&[31u8; 32]);
+        let inv_sk = SigningKey::from_bytes(&[32u8; 32]);
+        let addr = FsmpAddress::parse("o:ticket@narrasite").unwrap();
+        let inv_pk_hex = hex::encode(inv_sk.verifying_key().to_bytes());
+        let (root_pk_hex, grant_sig_hex) = fsmp_identity::issue_org_invite_grant(
+            &org_sk,
+            &addr,
+            &inv_pk_hex,
+            "model-a",
+            2_000_000_000_000,
+        )
+        .unwrap();
+        let invite = OrgInviteFile {
+            format: "fsmp-org-invite-v1".to_string(),
+            org: "narrasite".to_string(),
+            address: addr.canonical(),
+            relay_url: "https://fsmp.narrasite.com".to_string(),
+            policy_tag: "model-a".to_string(),
+            expires_at_ms: 2_000_000_000_000,
+            org_root_pk_hex: root_pk_hex.clone(),
+            invite_pk_hex: inv_pk_hex,
+            invite_sk_hex: hex::encode([32u8; 32]),
+            grant_sig_hex,
+        };
+        let m_seed = [33u8; 32];
+        let (out_addr, fsmp_org_cert) = redeem_org_invite_file(&invite, &m_seed).unwrap();
+        assert_eq!(out_addr.canonical(), "o:ticket@narrasite");
+        let (_, sig_part) = fsmp_org_cert.split_once(':').unwrap();
+        let mut h = blake3::Hasher::new();
+        h.update(b"FSMP-MASTER-SK-v1");
+        h.update(&m_seed);
+        let m_sk = SigningKey::from_bytes(h.finalize().as_bytes());
+        fsmp_identity::verify_org_delegation_cert(
+            &out_addr,
+            &hex::encode(m_sk.verifying_key().to_bytes()),
+            &root_pk_hex,
+            "model-a",
+            sig_part,
+        )
+        .unwrap();
     }
 }

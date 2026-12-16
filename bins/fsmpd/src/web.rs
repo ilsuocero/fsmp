@@ -9,7 +9,7 @@ use axum::{
 use fsmp_crdt::{CrdtMutation, Folder, StoredMessage};
 use fsmp_identity::EnterprisePolicy;
 use fsmp_recovery::{recover_secret, split_secret, VerifiableShare};
-use fsmp_wire::AuthMode;
+use fsmp_wire::{encrypt_sovereign_cert, AuthMode, MailboxCertPayload};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -31,6 +31,14 @@ struct StatusResponse {
     relays: Vec<String>,
     cached_contacts_count: usize,
     model_b_trustee_shares: Vec<VerifiableShare>,
+    identity_error: Option<String>,
+    local_auth_enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CertExportRequest {
+    passphrase: String,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +83,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/crdt/ops", get(get_crdt_ops))
         .route("/api/shamir/split", post(post_shamir_split))
         .route("/api/shamir/recover", post(post_shamir_recover))
+        .route("/api/cert/export", post(post_cert_export))
         .with_state(state)
 }
 
@@ -87,6 +96,7 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
     let merkle_root = state.merkle_root.read().await.clone();
     let relays = state.active_relays().await;
     let cached_contacts_count = state.verified_claims.read().await.len();
+    let identity_error = state.identity_error.read().await.clone();
     let policy_str = match &state.policy {
         EnterprisePolicy::ModelAPureZk => "Model A (Pure Zero-Knowledge)".to_string(),
         EnterprisePolicy::ModelBThresholdEscrow { threshold, total, .. } => {
@@ -109,6 +119,8 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
         relays,
         cached_contacts_count,
         model_b_trustee_shares: state.model_b_trustee_shares.clone(),
+        identity_error,
+        local_auth_enabled: state.config.local_password.is_some(),
     })
 }
 
@@ -256,6 +268,45 @@ async fn post_shamir_recover(
     })))
 }
 
+async fn post_cert_export(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CertExportRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let fsmp_org_cert = state
+        .config
+        .org_cert
+        .as_ref()
+        .map(|(pk, sig)| format!("{pk}:{sig}"));
+    let payload = MailboxCertPayload {
+        version: 1,
+        address: state.config.address.canonical(),
+        seed_hex: hex::encode(state.config.self_sync_seed),
+        relay_urls: state.active_relays().await,
+        policy_mode: state.config.org_policy_mode.clone(),
+        claim_epoch: state.config.claim_epoch,
+        fsmp_org_cert,
+    };
+    let env = encrypt_sovereign_cert(
+        "personal-or-mailbox",
+        &payload.address,
+        req.passphrase.trim(),
+        &payload,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    let file_name = format!(
+        "{}.fsmpid",
+        payload
+            .address
+            .replace("p:", "")
+            .replace("o:", "")
+            .replace(['@', '#'], "_")
+    );
+    Ok(Json(serde_json::json!({
+        "fileName": file_name,
+        "certificate": env,
+    })))
+}
+
 const DASHBOARD_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -318,6 +369,14 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       </select>
       <button onclick="sendMsg()">Seal 4096B Frame & Send</button>
       <div id="sendStatus" style="font-size:12px;margin-top:8px;color:var(--muted)"></div>
+    </div>
+
+    <div class="card">
+      <h2>Export Encrypted .fsmpid Certificate</h2>
+      <p style="font-size:12px;color:var(--muted);margin-top:0">Back up this identity (<code>p:</code> or <code>o:</code>) encrypted with XChaCha20-Poly1305 for multi-device pairing or fire recovery.</p>
+      <input id="certPassInput" type="password" placeholder="Passphrase (min 6 chars)" />
+      <button class="secondary" onclick="exportFsmpId()">Download Encrypted .fsmpid</button>
+      <div id="certStatus" style="font-size:12px;margin-top:6px;color:var(--muted)"></div>
     </div>
 
     <div class="card">
@@ -432,6 +491,23 @@ async function recoverShamir() {
   const el = document.getElementById('shamirOut');
   el.style.display = 'block';
   el.textContent = JSON.stringify(data, null, 2);
+}
+async function exportFsmpId() {
+  const pass = document.getElementById('certPassInput').value.trim();
+  const st = document.getElementById('certStatus');
+  if (pass.length < 4) { st.textContent = 'Enter a passphrase (>= 4 chars).'; return; }
+  const res = await fetch('/api/cert/export', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ passphrase: pass })
+  });
+  const data = await res.json();
+  if (!res.ok) { st.textContent = 'Error: ' + data.error; return; }
+  const blob = new Blob([JSON.stringify(data.certificate, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = data.fileName;
+  a.click();
+  st.textContent = 'Downloaded ' + data.fileName;
 }
 refresh();
 setInterval(refresh, 3000);

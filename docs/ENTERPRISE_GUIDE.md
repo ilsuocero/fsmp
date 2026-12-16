@@ -1,6 +1,8 @@
 # FSMP Enterprise Organization & Server Guide
 
 > How to deploy an enterprise Zero-Knowledge relay, anchor your organization's cryptographic root authority (`K_org_root`), and provision employee mailboxes (`o:<user>@<org>`) without giving any server access to plaintext email.
+>
+> See also **[MAILBOX_WORKFLOWS.md](MAILBOX_WORKFLOWS.md)** for the full visual workflows (browser `/org` admin portal, two-actor `.fsmp-invite` vouchers, `.fsmpid` backups, and house-fire recovery).
 
 ---
 

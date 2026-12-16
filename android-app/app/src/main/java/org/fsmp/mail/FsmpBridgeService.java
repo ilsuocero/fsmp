@@ -114,6 +114,7 @@ public class FsmpBridgeService extends Service {
         String relayUrl = prefs.getString("relayUrl", "http://fsmp.lan");
         String lanIp = prefs.getString("lanIp", "192.168.11.59");
         String orgCert = prefs.getString("orgCert", "");
+        String localPass = prefs.getString("localPass", "");
 
         if (!configured || address.isEmpty() || seedHex.isEmpty()) {
             shouldRun = false;
@@ -131,12 +132,12 @@ public class FsmpBridgeService extends Service {
             startForeground(NOTIF_ID, notif);
         }
 
-        String cfgSig = address + "|" + seedHex + "|" + relayUrl + "|" + lanIp + "|" + orgCert;
+        String cfgSig = address + "|" + seedHex + "|" + relayUrl + "|" + lanIp + "|" + orgCert + "|" + localPass;
         if (ACTION_ENSURE_RUNNING.equals(action) && isDaemonAlive() && cfgSig.equals(activeConfigSignature)) {
             return START_STICKY;
         }
 
-        restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, cfgSig);
+        restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, localPass, cfgSig);
         return START_STICKY;
     }
 
@@ -210,6 +211,7 @@ public class FsmpBridgeService extends Service {
             String relayUrl,
             String lanIp,
             String orgCert,
+            String localPass,
             String cfgSig
     ) {
         stopDaemon();
@@ -261,6 +263,11 @@ public class FsmpBridgeService extends Service {
             } else {
                 env.remove("FSMP_ORG_CERT");
             }
+            if (localPass != null && !localPass.trim().isEmpty()) {
+                env.put("FSMP_LOCAL_PASSWORD", localPass.trim());
+            } else {
+                env.remove("FSMP_LOCAL_PASSWORD");
+            }
 
             appendLog("[bridge] Starting native ARM64 fsmpd for " + address + " -> " + relayUrl);
             final Process p = pb.start();
@@ -292,7 +299,7 @@ public class FsmpBridgeService extends Service {
                         appendLog("[watchdog] Native fsmpd exited unexpectedly (code " + exitCode + "); respawning in 2s...");
                         Thread.sleep(2000L);
                         if (shouldRun && myGen == daemonGeneration) {
-                            restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, cfgSig);
+                            restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, localPass, cfgSig);
                         }
                     }
                 } catch (InterruptedException ignored) {

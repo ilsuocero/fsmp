@@ -153,6 +153,32 @@ export function computeOrgCertCanonical(address, ed25519PkHex, orgRootPkHex, pol
   ].join('|');
 }
 
+export function computeOrgInviteCanonical(
+  address,
+  invitePkHex,
+  orgRootPkHex,
+  policyTag,
+  expiresAtMs,
+) {
+  return [
+    'FSMP-ORG-INVITE-v1',
+    normalizeAddress(address),
+    invitePkHex.toLowerCase(),
+    orgRootPkHex.toLowerCase(),
+    policyTag,
+    String(expiresAtMs),
+  ].join('|');
+}
+
+export function computeInviteBindCanonical(address, mailboxEd25519PkHex, invitePkHex) {
+  return [
+    'FSMP-INVITE-BIND-v1',
+    normalizeAddress(address),
+    mailboxEd25519PkHex.toLowerCase(),
+    invitePkHex.toLowerCase(),
+  ].join('|');
+}
+
 export function verifyOrgDelegationCert(
   address,
   ed25519PkHex,
@@ -166,9 +192,53 @@ export function verifyOrgDelegationCert(
   }
   const edPk = hexToBytes(ed25519PkHex);
   const orgRootPk = hexToBytes(orgRootPkHex);
-  const sig = hexToBytes(orgCertSigHex);
   if (edPk.length !== 32) throw new Error('ed25519PkHex must be 32 bytes');
   if (orgRootPk.length !== 32) throw new Error('orgRootPkHex must be 32 bytes');
+
+  const sigStr = String(orgCertSigHex || '').trim().toLowerCase();
+  if (sigStr.startsWith('invite1:')) {
+    const parts = sigStr.slice('invite1:'.length).split(':');
+    if (parts.length !== 4) {
+      throw new Error('Malformed invite1 delegation certificate');
+    }
+    const [invitePkHex, expiresStr, grantSigHex, bindSigHex] = parts;
+    const invitePk = hexToBytes(invitePkHex);
+    const grantSig = hexToBytes(grantSigHex);
+    const bindSig = hexToBytes(bindSigHex);
+    if (invitePk.length !== 32 || grantSig.length !== 64 || bindSig.length !== 64) {
+      throw new Error('Invalid invite1 certificate key or signature length');
+    }
+    if (!/^\d+$/.test(expiresStr)) {
+      throw new Error('Invalid invite1 expiration timestamp');
+    }
+    const grantDigest = blake3(
+      utf8(
+        computeOrgInviteCanonical(
+          addr,
+          bytesToHex(invitePk),
+          bytesToHex(orgRootPk),
+          policyTag,
+          expiresStr,
+        ),
+      ),
+    );
+    if (!ed25519.verify(grantSig, grantDigest, orgRootPk)) {
+      throw new Error('Invalid org root invite grant signature');
+    }
+    const bindDigest = blake3(
+      utf8(computeInviteBindCanonical(addr, bytesToHex(edPk), bytesToHex(invitePk))),
+    );
+    if (!ed25519.verify(bindSig, bindDigest, invitePk)) {
+      throw new Error('Invalid invite binding signature');
+    }
+    return {
+      orgRootPkHex: bytesToHex(orgRootPk),
+      orgCertSigHex: `invite1:${bytesToHex(invitePk)}:${expiresStr}:${bytesToHex(grantSig)}:${bytesToHex(bindSig)}`,
+      expiresAtMs: Number(expiresStr),
+    };
+  }
+
+  const sig = hexToBytes(sigStr);
   if (sig.length !== 64) throw new Error('orgCertSigHex must be 64 bytes');
 
   const digest = blake3(
@@ -180,6 +250,7 @@ export function verifyOrgDelegationCert(
   return {
     orgRootPkHex: bytesToHex(orgRootPk),
     orgCertSigHex: bytesToHex(sig),
+    expiresAtMs: null,
   };
 }
 
@@ -244,6 +315,7 @@ export function verifyClaimSignatureAndPow(claim, requiredPowBits) {
     sigHex: bytesToHex(sig),
   };
 
+  let certExpiresAtMs = null;
   if (claim.orgRootPkHex !== undefined || claim.orgCertSigHex !== undefined) {
     if (!claim.orgRootPkHex || !claim.orgCertSigHex) {
       throw new Error('Both orgRootPkHex and orgCertSigHex must be supplied together');
@@ -257,12 +329,14 @@ export function verifyClaimSignatureAndPow(claim, requiredPowBits) {
     );
     normalizedClaim.orgRootPkHex = cert.orgRootPkHex;
     normalizedClaim.orgCertSigHex = cert.orgCertSigHex;
+    certExpiresAtMs = cert.expiresAtMs;
   }
 
   return {
     normalizedClaim,
     claimHashHex: bytesToHex(claimHash),
     addressHashHex: bytesToHex(blake3(utf8(addr))),
+    certExpiresAtMs,
   };
 }
 

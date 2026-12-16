@@ -413,4 +413,49 @@ console.log('PASS Unauthorized o:intruder@acme claim rejected with HTTP 403');
 JS
 fi
 
+if [ -d "android-app/web/node_modules/@noble/post-quantum" ] && command -v node >/dev/null 2>&1; then
+  RELAY_URL="${RELAY_URL}" node --input-type=module - <<'JS'
+import {
+  deriveIdentityFromSeed,
+  hexToBytes,
+  packFixedFrame,
+  randomBytes,
+  sealEnvelope,
+} from './android-app/web/src/fsmp-core.js';
+
+const relayUrl = process.env.RELAY_URL;
+const health = await (await fetch(`${relayUrl}/health`)).json();
+const stampBits = health.stampPowBits ?? 12;
+const bob = await (await fetch(`${relayUrl}/api/v1/ledger/resolve/` + encodeURIComponent('o:bob@acme'))).json();
+
+const attacker = deriveIdentityFromSeed('p:alice', randomBytes(32));
+const { compact } = sealEnvelope({
+  senderIdentity: attacker,
+  recipientClaim: bob.claim,
+  subject: 'SPOOFED_ALICE_CHECK_9991',
+  bodyMarkdown: 'Forged sender attempt',
+});
+const frame = packFixedFrame({
+  kind: 0x01,
+  mailboxTag: hexToBytes(bob.claim.mailboxTagHex),
+  payload: compact,
+  stampPowBits: stampBits,
+});
+const postRes = await fetch(`${relayUrl}/api/v1/relay/frame`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/octet-stream' },
+  body: frame,
+});
+if (!postRes.ok) {
+  throw new Error(`Expected relay frame acceptance, got ${postRes.status}`);
+}
+await new Promise((r) => setTimeout(r, 3000));
+const msgs = await (await fetch('http://127.0.0.1:7782/api/messages')).json();
+if (msgs.some((m) => m.subject === 'SPOOFED_ALICE_CHECK_9991')) {
+  throw new Error('SECURITY FAIL: Spoofed envelope was admitted to bob-acme Inbox!');
+}
+console.log('PASS Sender anti-spoofing dropped forged p:alice envelope before Inbox admission');
+JS
+fi
+
 echo "=== ALL FSMP LAB E2E CHECKS PASSED ==="
