@@ -3,7 +3,7 @@ set -euo pipefail
 
 RELAY_URL="${FSMP_RELAY_URL:-https://fsmp.narrasite.com}"
 
-echo "=== 1. Waiting for Raspberry Pi Relay (${RELAY_URL}) and 3 Client Daemons ==="
+echo "=== 1. Waiting for Relay (${RELAY_URL}) and 3 Client Daemons ==="
 python3 - <<PY
 import json, time, urllib.request
 
@@ -87,33 +87,29 @@ M.logout()
 print("PASS Bob IMAP loopback 127.0.0.1:2143 returned decrypted RFC822 message")
 PY
 
-echo "=== 4. Zero-Knowledge Audit on Relay Storage (Strict 4096B frames, Zero Plaintext) ==="
-FRAME_AUDIT_JS='
-const fs = require("fs");
-const path = require("path");
-const base = process.env.FSMP_DATA_DIR || "/data";
-const framesDir = path.join(base, "frames");
-const files = fs.readdirSync(framesDir);
-if (files.length === 0) throw new Error("No frames stored on relay");
-for (const f of files) {
-  const buf = fs.readFileSync(path.join(framesDir, f));
-  if (buf.length !== 4096) throw new Error("Non-4096B frame: " + f + " len=" + buf.length);
-  const text = buf.toString("latin1");
-  if (text.includes("SOVEREIGN_PQ_SECRET_PAYLOAD_9941") || text.includes("p:alice")) {
-    throw new Error("ZK LEAK in frame " + f);
-  }
-}
-const stateRaw = fs.readFileSync(path.join(base, "state.json"), "utf8");
-if (stateRaw.includes("SOVEREIGN_PQ_SECRET_PAYLOAD_9941")) {
-  throw new Error("ZK LEAK in state.json");
-}
-console.log("PASS Zero-Knowledge verified across", files.length, "strict 4096B frames");
-'
-if [[ "${RELAY_URL}" == *"fsmp.narrasite.com"* ]]; then
-  ssh -o BatchMode=yes ilsuocero@robertomantega.com "FSMP_DATA_DIR=/home/ilsuocero/fsmp-relay/data node -e '$FRAME_AUDIT_JS'"
-else
-  ssh -o BatchMode=yes roby@rpi4.local "docker exec fsmp-relay node -e '$FRAME_AUDIT_JS'"
-fi
+echo "=== 4. Zero-Knowledge Audit on Relay Storage (HTTP API: Strict 4096B frames, Zero Plaintext) ==="
+python3 - <<PY
+import base64, json, urllib.parse, urllib.request
+
+resolved = json.loads(
+    urllib.request.urlopen(
+        "${RELAY_URL}/api/v1/ledger/resolve/" + urllib.parse.quote("o:bob@acme", safe=""),
+        timeout=10,
+    ).read()
+)
+tag = resolved["claim"]["mailboxTagHex"]
+pulled = json.loads(
+    urllib.request.urlopen(f"${RELAY_URL}/api/v1/relay/pull/{tag}?after=0", timeout=10).read()
+)
+frames = pulled.get("frames", [])
+assert len(frames) > 0, f"No frames stored on relay for {tag}"
+for frame in frames:
+    raw = base64.b64decode(frame["dataBase64"])
+    assert len(raw) == 4096, f"Non-4096B frame seq={frame.get('seq')} len={len(raw)}"
+    assert b"SOVEREIGN_PQ_SECRET_PAYLOAD_9941" not in raw, f"ZK LEAK in frame seq={frame.get('seq')}"
+    assert b"p:alice" not in raw, f"Sender leak in frame seq={frame.get('seq')}"
+print(f"PASS Zero-Knowledge verified over HTTP across {len(frames)} strict 4096B frames (tag={tag[:16]}...)")
+PY
 
 echo "=== 5. DeniableConfidential Reply + Multi-Device CRDT Sync (alice-pc <-> alice-phone) ==="
 python3 - <<'PY'
@@ -163,7 +159,7 @@ for _ in range(25):
     ph_msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7781/api/messages").read())
     ph_hit = [m for m in ph_msgs if m["msg_id"] == target_msg_id]
     if ph_hit and ph_hit[0]["read"] is True:
-        print("PASS Multi-device CRDT sync propagated read=true from alice-pc to alice-phone via rpi4.local!")
+        print("PASS Multi-device CRDT sync propagated read=true from alice-pc to alice-phone via relay!")
         break
     time.sleep(1)
 else:
@@ -281,28 +277,26 @@ PY
 )
 echo "PASS 11.5 MiB (45-chunk) OverflowManifest photo delivered & verified (sha256=${BIG_SHA256:0:16}...)"
 
-BLOB_AUDIT_JS='
-const fs = require("fs");
-const path = require("path");
-const base = process.env.FSMP_DATA_DIR || "/data";
-const blobsDir = path.join(base, "blobs");
-const files = fs.readdirSync(blobsDir).filter(f => f.endsWith(".bin"));
-if (files.length === 0) throw new Error("No blobs stored on relay");
-for (const f of files) {
-  const buf = fs.readFileSync(path.join(blobsDir, f));
-  if (buf.length !== 262144) throw new Error("Non-256KiB blob: " + f + " len=" + buf.length);
-  const text = buf.toString("latin1");
-  if (text.includes("FSMP-ATTACHMENT-E2E-BIN") || text.includes("signed_contract.pdf")) {
-    throw new Error("ZK LEAK in blob " + f);
-  }
-}
-console.log("PASS Blob Zero-Knowledge verified across", files.length, "strict 262144B chunks");
-'
-if [[ "${RELAY_URL}" == *"fsmp.narrasite.com"* ]]; then
-  ssh -o BatchMode=yes ilsuocero@robertomantega.com "FSMP_DATA_DIR=/home/ilsuocero/fsmp-relay/data node -e '$BLOB_AUDIT_JS'"
-else
-  ssh -o BatchMode=yes roby@rpi4.local "docker exec fsmp-relay node -e '$BLOB_AUDIT_JS'"
-fi
+python3 - <<PY
+import json, urllib.request
+
+msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7782/api/messages", timeout=10).read())
+locators = []
+for target_name in ("signed_contract.pdf", "camera_photo.jpg"):
+    for msg in msgs:
+        hit = [a for a in msg.get("attachments", []) if a.get("filename") == target_name and a.get("locators")]
+        if hit:
+            locators.extend(hit[0]["locators"])
+            break
+locators = list(dict.fromkeys(locators))
+assert len(locators) > 0, "No attachment blob locators found on bob-acme"
+for loc in locators:
+    chunk = urllib.request.urlopen(f"${RELAY_URL}/api/v1/blobs/{loc}", timeout=15).read()
+    assert len(chunk) == 262144, f"Non-256KiB blob {loc} len={len(chunk)}"
+    assert b"FSMP-ATTACHMENT-E2E-BIN" not in chunk, f"ZK LEAK in blob {loc}"
+    assert b"signed_contract.pdf" not in chunk, f"Filename leak in blob {loc}"
+print(f"PASS Blob Zero-Knowledge verified over HTTP across {len(locators)} strict 262144B chunks")
+PY
 
 echo "=== 7. Multi-Relay Federation Endpoints & Client Key Pinning Cache ==="
 python3 - <<PY

@@ -21,14 +21,11 @@ services:
       context: .
       target: runtime
     container_name: fsmp-alice-pc
-    extra_hosts:
-      - "fsmp.lan:192.168.11.59"
-      - "fsmp.rpi4.local:192.168.11.59"
     environment:
       FSMP_ADDRESS: "p:alice"
       FSMP_SELF_SYNC_SEED_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
-      FSMP_RELAY_URL: "https://fsmp.narrasite.com"
-      FSMP_RELAYS: "https://fsmp.narrasite.com,http://fsmp.lan"
+      FSMP_RELAY_URL: "${FSMP_RELAY_URL:-https://fsmp.narrasite.com}"
+      FSMP_RELAYS: "${FSMP_RELAYS:-https://fsmp.narrasite.com}"
       FSMP_POW_BITS: "14"
       FSMP_STAMP_BITS: "12"
       FSMP_ORG_POLICY: "model-a"
@@ -48,14 +45,11 @@ services:
       context: .
       target: runtime
     container_name: fsmp-alice-phone
-    extra_hosts:
-      - "fsmp.lan:192.168.11.59"
-      - "fsmp.rpi4.local:192.168.11.59"
     environment:
       FSMP_ADDRESS: "p:alice"
       FSMP_SELF_SYNC_SEED_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
-      FSMP_RELAY_URL: "https://fsmp.narrasite.com"
-      FSMP_RELAYS: "https://fsmp.narrasite.com,http://fsmp.lan"
+      FSMP_RELAY_URL: "${FSMP_RELAY_URL:-https://fsmp.narrasite.com}"
+      FSMP_RELAYS: "${FSMP_RELAYS:-https://fsmp.narrasite.com}"
       FSMP_POW_BITS: "14"
       FSMP_STAMP_BITS: "12"
       FSMP_ORG_POLICY: "model-a"
@@ -73,14 +67,11 @@ services:
       context: .
       target: runtime
     container_name: fsmp-bob-acme
-    extra_hosts:
-      - "fsmp.lan:192.168.11.59"
-      - "fsmp.rpi4.local:192.168.11.59"
     environment:
       FSMP_ADDRESS: "o:bob@acme"
       FSMP_SELF_SYNC_SEED_HEX: "2222222222222222222222222222222222222222222222222222222222222222"
-      FSMP_RELAY_URL: "https://fsmp.narrasite.com"
-      FSMP_RELAYS: "https://fsmp.narrasite.com,http://fsmp.lan"
+      FSMP_RELAY_URL: "${FSMP_RELAY_URL:-https://fsmp.narrasite.com}"
+      FSMP_RELAYS: "${FSMP_RELAYS:-https://fsmp.narrasite.com}"
       FSMP_POW_BITS: "14"
       FSMP_STAMP_BITS: "12"
       FSMP_ORG_POLICY: "model-a"

@@ -2,7 +2,7 @@
 
 > **A free, open, Post-Quantum Hybrid, metadata-resistant, peer-to-peer replacement for legacy email (`SMTP / IMAP / DNS-MX`).**
 
-[![CI](https://github.com/fsmp-protocol/fsmp/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+[![CI](https://github.com/ilsuocero/fsmp/actions/workflows/ci.yml/badge.svg)](https://github.com/ilsuocero/fsmp/actions/workflows/ci.yml)
 [![Specs: CC0-1.0](https://img.shields.io/badge/specs-CC0%201.0-blue.svg)](LICENSE-SPEC-CC0)
 [![Code: MIT/Apache-2.0](https://img.shields.io/badge/code-MIT%20%2F%20Apache--2.0-green.svg)](LICENSE-MIT)
 
@@ -70,6 +70,12 @@ Once running, open the native FSMP Web Dashboards in your browser:
 3. **Incoming (IMAP):** `127.0.0.1`, Port `1143`, Connection security: `None`, Auth: `Normal password` (any local non-empty password).
 4. **Outgoing (SMTP):** `127.0.0.1`, Port `1025`, Connection security: `None`, Auth: `No authentication` (or `Normal password`).
 5. Send to `bob@acme.o.fsmp` (routed natively to `o:bob@acme`) or to `someone@example.com` (routed to the Legacy SMTP Bridge boundary).
+
+### Android Loopback Bridge (`FSMP-Bridge.apk`)
+
+1. Download the latest `FSMP-Bridge-v*.apk` from [GitHub Releases](https://github.com/ilsuocero/fsmp/releases/latest) and install it on Android.
+2. Open **FSMP Bridge**, choose the **`https://fsmp.narrasite.com`** preset (or your own self-hosted relay), and initialize your sovereign identity.
+3. Export the `.k9s` profile directly into **Thunderbird for Android** (or **K-9 Mail**) to send and receive end-to-end encrypted FSMP mail over `127.0.0.1` loopback.
 
 ---
 
