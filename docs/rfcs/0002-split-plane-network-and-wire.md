@@ -7,7 +7,7 @@
 
 1. **Discovery Plane:** `libp2p` Kademlia DHT / Ledger Seed nodes queried by **`16-bit` prefix buckets** (`GET /api/v1/ledger/bucket/:prefix4hex` where `prefix4hex` is the first 2 bytes of `BLAKE3(canonical_address)`). Clients download the entire bucket and filter locally (`k`-anonymity against curious directory nodes).
 2. **Transport Plane (`MixTransport`):** Pluggable Sphinx mixnet layer supporting both the public **Nym Mixnet** and **Sovereign Sphinx Mixnodes**, carrying fixed `4096`-byte `FSMP01` frames and Poisson cover traffic (`frame_kind = 0xFF`).
-3. **Blind Blob Plane:** Attachments and long payloads are padded via `PADMÉ` and split into uniform **`262,144`-byte (`256 KiB`)** `XChaCha20-Poly1305` chunks (`24B` nonce + `262104B` padded data + `16B` MAC), stored content-addressed by `BLAKE3(chunk)`.
+3. **Blind Blob Plane:** Attachments and long payloads are padded via `PADMÉ` and split into uniform **`262,144`-byte (`256 KiB`)** `XChaCha20-Poly1305` chunks (`24B` nonce + `262104B` padded data + `16B` MAC), stored content-addressed by `BLAKE3(chunk)`. A single message's raw binary attachments MUST NOT exceed **`25 MiB` (`26,214,400` bytes = `100` chunks of `256 KiB`, ~`35 MiB` Base64 MIME stream)** to protect blind Zero-Knowledge relays from ring-buffer exhaustion.
 
 ## 2. Exact `4096`-Byte `FSMP01` Wire Frame
 

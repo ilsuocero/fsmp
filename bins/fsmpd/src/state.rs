@@ -20,6 +20,7 @@ use fsmp_recovery::{split_secret, VerifiableShare};
 use fsmp_wire::{
     mine_blob_stamp, open_envelope, pack_fixed_frame, seal_envelope, unpack_fixed_frame,
     AuthMode, EnvelopeContent, FrameKind, XWingKeyPair, FRAME_SIZE, MAX_INLINE_CIPHERTEXT,
+    MAX_TOTAL_ATTACHMENT_BYTES,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -822,6 +823,56 @@ impl AppState {
             .await
     }
 
+    pub async fn record_oversize_bounce_once(
+        &self,
+        raw_recipient: &str,
+        orig_subject: &str,
+        total_bytes: usize,
+    ) {
+        let clean_subj = if orig_subject.trim().is_empty() {
+            "(no subject)"
+        } else {
+            orig_subject.trim()
+        };
+        let bounce_subject = format!("Undelivered: {clean_subj} (exceeds 25 MiB limit)");
+        {
+            let crdt = self.crdt.read().await;
+            if crdt
+                .messages
+                .values()
+                .any(|m| !m.shredded && m.from == "p:postmaster" && m.subject == bounce_subject)
+            {
+                return;
+            }
+        }
+        let actual_mib = (total_bytes as f64) / (1024.0 * 1024.0);
+        let max_mib = (MAX_TOTAL_ATTACHMENT_BYTES as f64) / (1024.0 * 1024.0);
+        let stored = StoredMessage {
+            msg_id: format!("msg-{}", Uuid::new_v4()),
+            thread_id: format!("thr-{}", Uuid::new_v4()),
+            from: "p:postmaster".to_string(),
+            to: self.config.address.canonical(),
+            subject: bounce_subject,
+            body_markdown: format!(
+                "Your message to {raw_recipient} was NOT sent because its attachments total {actual_mib:.1} MiB, which exceeds the {max_mib:.1} MiB FSMP protocol limit.\n\nPlease delete or shrink the queued message in your email client's Outbox."
+            ),
+            sent_at_utc: Utc::now().to_rfc3339(),
+            auth_mode: AuthMode::SignedPecGrade,
+            compliance_audited: false,
+            compliance_notice: None,
+            folder: Folder::Inbox,
+            read: false,
+            starred: false,
+            labels: BTreeSet::new(),
+            legacy_downgraded: false,
+            shredded: false,
+            attachments: Vec::new(),
+        };
+        let _ = self
+            .apply_and_broadcast_mutation(CrdtMutation::RecordMessage { msg: stored })
+            .await;
+    }
+
     pub async fn send_message_with_attachments(
         &self,
         raw_recipient: &str,
@@ -830,6 +881,19 @@ impl AppState {
         outgoing_attachments: Vec<OutgoingAttachment>,
         auth_mode: AuthMode,
     ) -> Result<StoredMessage, String> {
+        let total_att_bytes: usize = outgoing_attachments.iter().map(|a| a.data.len()).sum();
+        if total_att_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+            let mib = (total_att_bytes as f64) / (1024.0 * 1024.0);
+            warn!(
+                "FSMP_ALERT: Rejected \"{subject}\" to {raw_recipient}: attachments ({mib:.1} MiB) exceed 25 MiB limit"
+            );
+            self.record_oversize_bounce_once(raw_recipient, subject, total_att_bytes)
+                .await;
+            return Err(format!(
+                "SIZE_LIMIT_EXCEEDED: attachment size ({mib:.1} MiB) exceeds FSMP 25 MiB protocol limit"
+            ));
+        }
+
         let route = parse_bridge_recipient(raw_recipient).map_err(|e| e.to_string())?;
         let now_str = Utc::now().to_rfc3339();
         let msg_id = format!("msg-{}", Uuid::new_v4());

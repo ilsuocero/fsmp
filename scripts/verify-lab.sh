@@ -298,6 +298,44 @@ for loc in locators:
 print(f"PASS Blob Zero-Knowledge verified over HTTP across {len(locators)} strict 262144B chunks")
 PY
 
+python3 - <<'PY'
+import email.encoders, email.mime.base, email.mime.multipart, email.mime.text, json, smtplib, time, urllib.request
+
+subj = f"Oversize Test {int(time.time())}"
+msg = email.mime.multipart.MIMEMultipart()
+msg["From"] = "alice@p.fsmp"
+msg["To"] = "bob@acme.o.fsmp"
+msg["Subject"] = subj
+msg.attach(email.mime.text.MIMEText("Oversize check", "plain"))
+
+part = email.mime.base.MIMEBase("video", "mp4")
+part.set_payload(b"Z" * (26 * 1024 * 1024))
+email.encoders.encode_base64(part)
+part.add_header("Content-Disposition", "attachment", filename="oversized_video.mp4")
+msg.attach(part)
+
+try:
+    with smtplib.SMTP("127.0.0.1", 1025, timeout=30) as s:
+        s.sendmail("alice@p.fsmp", ["bob@acme.o.fsmp"], msg.as_string())
+    raise SystemExit("FAIL Expected 552 SMTPDataError for 26 MiB attachment")
+except smtplib.SMTPDataError as e:
+    assert e.smtp_code == 552, f"Expected 552, got {e.smtp_code}: {e.smtp_error}"
+    err_txt = e.smtp_error.decode("utf-8", errors="replace")
+    assert "25 MiB" in err_txt, err_txt
+
+msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7780/api/messages", timeout=10).read())
+expected_subj = f"Undelivered: {subj} (exceeds 25 MiB limit)"
+bounce = [
+    m for m in msgs
+    if m.get("folder") == "Inbox"
+    and m.get("read") is False
+    and m.get("from") == "p:postmaster"
+    and m.get("subject") == expected_subj
+]
+assert bounce, f"Missing postmaster Inbox bounce ({expected_subj})"
+print(f"PASS 25 MiB attachment protocol limit enforced (SMTP 552 + Inbox bounce '{expected_subj}')")
+PY
+
 echo "=== 7. Multi-Relay Federation Endpoints & Client Key Pinning Cache ==="
 python3 - <<PY
 import json, urllib.request

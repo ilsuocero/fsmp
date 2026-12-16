@@ -19,6 +19,7 @@ pub const SEALED_REGION_SIZE: usize = FRAME_SIZE - HEADER_SIZE; // 4015
 pub const MAX_INLINE_CIPHERTEXT: usize = SEALED_REGION_SIZE - 2; // 4013
 pub const BLOB_CHUNK_SIZE: usize = 262_144; // 256 KiB
 pub const BLOB_PLAINTEXT_PER_CHUNK: usize = BLOB_CHUNK_SIZE - 24 - 16; // 262104
+pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024; // 26,214,400 bytes (100 x 256 KiB chunks)
 pub const FRAME_MAGIC: [u8; 6] = *b"FSMP01";
 
 #[derive(Debug, Error)]

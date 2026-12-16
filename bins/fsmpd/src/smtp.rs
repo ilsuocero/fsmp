@@ -7,6 +7,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
 
+const MAX_SMTP_DATA_BUFFER_BYTES: usize = 268_435_456; // 256 MiB outer RAM safety guard
+
 pub async fn run_smtp_server(state: Arc<AppState>) {
     let listener = match TcpListener::bind(&state.config.smtp_addr).await {
         Ok(l) => l,
@@ -42,6 +44,7 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
     let mut recipients: Vec<String> = Vec::new();
     let mut in_data = false;
     let mut data_buf: Vec<u8> = Vec::new();
+    let mut data_overflow_bytes: usize = 0;
     let mut auth_login_step = 0u8;
     let mut auth_plain_step = false;
     let mut raw_line: Vec<u8> = Vec::with_capacity(1024);
@@ -79,6 +82,28 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
         if in_data {
             if trimmed_bytes == b"." {
                 in_data = false;
+                if data_overflow_bytes > 0 {
+                    let total = data_buf.len().saturating_add(data_overflow_bytes);
+                    let mib = (total as f64) / 1_048_576.0;
+                    let rcpt_label = recipients
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "(unknown)".to_string());
+                    data_buf.clear();
+                    data_overflow_bytes = 0;
+                    recipients.clear();
+                    warn!(
+                        "FSMP_ALERT: Rejected oversized SMTP stream ({mib:.1} MiB > 25 MiB attachment limit)"
+                    );
+                    state
+                        .record_oversize_bounce_once(&rcpt_label, "(oversized message)", total)
+                        .await;
+                    let msg = format!(
+                        "552 5.3.4 FSMP delivery error: message ({mib:.1} MiB) exceeds 25 MiB attachment limit\r\n"
+                    );
+                    let _ = writer.write_all(msg.as_bytes()).await;
+                    continue;
+                }
                 let (subject, body, attachments) = parse_rfc5322_full_bytes(&data_buf);
                 let mut err_msg = None;
                 for rcpt in &recipients {
@@ -108,15 +133,21 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
                     }
                 }
                 data_buf.clear();
+                data_overflow_bytes = 0;
                 recipients.clear();
                 if let Some(e) = err_msg {
                     let clean_err = e.replace(['\r', '\n'], " ");
-                    let smtp_prefix = if clean_err.contains("invalid FSMP address") {
-                        "550 5.1.1"
-                    } else {
-                        "451 4.3.0"
-                    };
-                    let msg = format!("{smtp_prefix} FSMP delivery error: {clean_err}\r\n");
+                    let (smtp_prefix, user_err) =
+                        if let Some(rest) = clean_err.strip_prefix("SIZE_LIMIT_EXCEEDED: ") {
+                            ("552 5.3.4", rest)
+                        } else if clean_err.contains("SIZE_LIMIT_EXCEEDED") {
+                            ("552 5.3.4", clean_err.as_str())
+                        } else if clean_err.contains("invalid FSMP address") {
+                            ("550 5.1.1", clean_err.as_str())
+                        } else {
+                            ("451 4.3.0", clean_err.as_str())
+                        };
+                    let msg = format!("{smtp_prefix} FSMP delivery error: {user_err}\r\n");
                     let _ = writer.write_all(msg.as_bytes()).await;
                 } else {
                     let _ = writer
@@ -125,7 +156,13 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
                 }
             } else {
                 let unstuffed = raw_line.strip_prefix(b"..").unwrap_or(&raw_line);
-                data_buf.extend_from_slice(unstuffed);
+                if data_overflow_bytes > 0
+                    || data_buf.len().saturating_add(unstuffed.len()) > MAX_SMTP_DATA_BUFFER_BYTES
+                {
+                    data_overflow_bytes = data_overflow_bytes.saturating_add(unstuffed.len());
+                } else {
+                    data_buf.extend_from_slice(unstuffed);
+                }
             }
             continue;
         }
@@ -170,6 +207,7 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
             } else {
                 in_data = true;
                 data_buf.clear();
+                data_overflow_bytes = 0;
                 let _ = writer
                     .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
                     .await;

@@ -36,6 +36,8 @@ public class FsmpBridgeService extends Service {
     private static final String LOG_TAG = "FSMPBridge";
     private static final String CHANNEL_ID = "fsmp_bridge_channel";
     private static final int NOTIF_ID = 101;
+    private static final String ALERT_CHANNEL_ID = "fsmp_alert_channel";
+    private static final int ALERT_NOTIF_ID = 102;
     private static final LinkedList<String> LOG_RING = new LinkedList<>();
 
     private static volatile Process daemonProcess = null;
@@ -263,6 +265,11 @@ public class FsmpBridgeService extends Service {
                     String line;
                     while ((line = br.readLine()) != null) {
                         appendLog(line);
+                        int alertIdx = line.indexOf("FSMP_ALERT:");
+                        if (alertIdx >= 0) {
+                            postAlertNotification(
+                                    line.substring(alertIdx + "FSMP_ALERT:".length()).trim());
+                        }
                     }
                 } catch (Exception e) {
                     appendLog("[bridge] Log reader ended: " + e.getMessage());
@@ -329,14 +336,52 @@ public class FsmpBridgeService extends Service {
 
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm == null) return;
+
             NotificationChannel ch = new NotificationChannel(
                     CHANNEL_ID,
                     "FSMP Sovereign Bridge",
                     NotificationManager.IMPORTANCE_LOW
             );
             ch.setDescription("Runs local encrypted IMAP/SMTP bridge for Thunderbird");
+            nm.createNotificationChannel(ch);
+
+            NotificationChannel alertCh = new NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    "FSMP Delivery Alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+            );
+            alertCh.setDescription("Alerts when an outgoing email exceeds protocol limits");
+            nm.createNotificationChannel(alertCh);
+        }
+    }
+
+    private void postAlertNotification(String alertText) {
+        try {
+            Intent openIntent = new Intent(this, MainActivity.class);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
+                    | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent pi = PendingIntent.getActivity(this, 1, openIntent, piFlags);
+
+            Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
+                    ? new Notification.Builder(this, ALERT_CHANNEL_ID)
+                    : new Notification.Builder(this);
+
+            Notification notif = b.setContentTitle("FSMP Send Rejected (25 MB Limit)")
+                    .setContentText(alertText)
+                    .setStyle(new Notification.BigTextStyle().bigText(alertText))
+                    .setSmallIcon(R.drawable.ic_launcher)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build();
+
             NotificationManager nm = getSystemService(NotificationManager.class);
-            if (nm != null) nm.createNotificationChannel(ch);
+            if (nm != null) {
+                nm.notify(ALERT_NOTIF_ID, notif);
+            }
+        } catch (Throwable t) {
+            appendLog("[warn] Failed posting alert notification: " + t.getMessage());
         }
     }
 
