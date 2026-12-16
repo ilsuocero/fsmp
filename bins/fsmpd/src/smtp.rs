@@ -111,7 +111,12 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
                 recipients.clear();
                 if let Some(e) = err_msg {
                     let clean_err = e.replace(['\r', '\n'], " ");
-                    let msg = format!("550 5.1.1 FSMP delivery error: {clean_err}\r\n");
+                    let smtp_prefix = if clean_err.contains("invalid FSMP address") {
+                        "550 5.1.1"
+                    } else {
+                        "451 4.3.0"
+                    };
+                    let msg = format!("{smtp_prefix} FSMP delivery error: {clean_err}\r\n");
                     let _ = writer.write_all(msg.as_bytes()).await;
                 } else {
                     let _ = writer

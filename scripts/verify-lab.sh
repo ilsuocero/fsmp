@@ -235,6 +235,46 @@ PY
 )
 echo "PASS Binary PDF attachment verified end-to-end (Web + IMAP BODYSTRUCTURE + BODY[2] + RFC822, sha256=${PDF_SHA256:0:16}...)"
 
+BIG_SHA256=$(python3 - <<'PY'
+import hashlib, json, os, smtplib, time, urllib.request
+from email.message import EmailMessage
+
+# 11.5 MiB photo (~45 chunks of 256 KiB -> forces OverflowManifest + CrdtOverflowPtr)
+photo_bytes = os.urandom(11_500_000)
+expected_sha = hashlib.sha256(photo_bytes).hexdigest()
+subject = f"PHOTO_11MB_{expected_sha[:12]}"
+
+msg = EmailMessage()
+msg["From"] = "alice@p.fsmp"
+msg["To"] = "bob@acme.o.fsmp"
+msg["Subject"] = subject
+msg.set_content("High-res mobile photo > 4096B manifest test.")
+msg.add_attachment(photo_bytes, maintype="image", subtype="jpeg", filename="camera_photo.jpg")
+
+with smtplib.SMTP("127.0.0.1", 1025, timeout=45) as s:
+    s.ehlo("thunderbird.local")
+    s.send_message(msg)
+
+target_msg_id = None
+for _ in range(30):
+    msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7782/api/messages").read())
+    hit = [m for m in msgs if m.get("subject") == subject]
+    if hit:
+        atts = hit[0].get("attachments", [])
+        assert len(atts) == 1 and atts[0]["filename"] == "camera_photo.jpg", hit[0]
+        target_msg_id = hit[0]["msg_id"]
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("FAIL Bob did not receive 11.5 MiB multi-chunk photo message")
+
+dl = urllib.request.urlopen(f"http://127.0.0.1:7782/api/messages/{target_msg_id}/attachments/0", timeout=30).read()
+assert hashlib.sha256(dl).hexdigest() == expected_sha, "11.5 MiB photo SHA-256 mismatch"
+print(expected_sha)
+PY
+)
+echo "PASS 11.5 MiB (45-chunk) OverflowManifest photo delivered & verified (sha256=${BIG_SHA256:0:16}...)"
+
 ssh -o BatchMode=yes roby@rpi4.local "docker exec fsmp-relay node -e '
 const fs = require(\"fs\");
 const path = require(\"path\");

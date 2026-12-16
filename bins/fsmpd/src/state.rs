@@ -32,8 +32,22 @@ use uuid::Uuid;
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XStaticSecret};
 
 const SENTINEL_BODY_MIME: &str = "application/x.fsmp-body-markdown";
+const SENTINEL_MANIFEST_MIME: &str = "application/x.fsmp-manifest+json";
 const MAX_FANOUT_RELAYS: usize = 3;
 const MAX_KNOWN_RELAYS: usize = 16;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OverflowManifest {
+    body_markdown: String,
+    attachments: Vec<fsmp_wire::AttachmentPointer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CrdtOverflowPtr {
+    fsmp_crdt_blob_v1: bool,
+    k_blob: [u8; 32],
+    locators: Vec<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
@@ -841,26 +855,29 @@ impl AppState {
                 )
                 .map_err(|e| e.to_string())?;
 
-                // Offload oversized body text into a sentinel PADMÉ blind blob if needed
-                if sealed.len() > MAX_INLINE_CIPHERTEXT && !body_markdown.is_empty() {
-                    let (k_blob, chunks) = fsmp_wire::encrypt_blob_chunks(body_markdown.as_bytes())
-                        .map_err(|e| e.to_string())?;
+                // Offload oversized body text and/or large multi-chunk attachment manifests into PADMÉ blobs
+                if sealed.len() > MAX_INLINE_CIPHERTEXT {
+                    let manifest = OverflowManifest {
+                        body_markdown: env_content.body_markdown.clone(),
+                        attachments: env_content.attachments.clone(),
+                    };
+                    let manifest_bytes =
+                        serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+                    let (k_blob, chunks) =
+                        fsmp_wire::encrypt_blob_chunks(&manifest_bytes).map_err(|e| e.to_string())?;
                     let mut locators = Vec::with_capacity(chunks.len());
                     for (loc, chunk) in chunks {
                         let loc_hex = self.upload_blob_chunk_fanout(&loc, &chunk).await?;
                         locators.push(loc_hex);
                     }
                     env_content.body_markdown = String::new();
-                    env_content.attachments.insert(
-                        0,
-                        fsmp_wire::AttachmentPointer {
-                            filename: "__fsmp_body__.md".to_string(),
-                            mime_type: SENTINEL_BODY_MIME.to_string(),
-                            real_size: body_markdown.len() as u64,
-                            k_blob,
-                            locators,
-                        },
-                    );
+                    env_content.attachments = vec![fsmp_wire::AttachmentPointer {
+                        filename: "__fsmp_manifest__.json".to_string(),
+                        mime_type: SENTINEL_MANIFEST_MIME.to_string(),
+                        real_size: manifest_bytes.len() as u64,
+                        k_blob,
+                        locators,
+                    }];
                     sealed = seal_envelope(
                         env_content.clone(),
                         auth_mode,
@@ -937,14 +954,33 @@ impl AppState {
 
         let mut op_cbor = Vec::new();
         ciborium::ser::into_writer(&op, &mut op_cbor).map_err(|e| e.to_string())?;
-        if op_cbor.len() <= MAX_INLINE_CIPHERTEXT {
+        let frame_payload = if op_cbor.len() <= MAX_INLINE_CIPHERTEXT {
+            op_cbor
+        } else {
+            let (k_blob, chunks) =
+                fsmp_wire::encrypt_blob_chunks(&op_cbor).map_err(|e| e.to_string())?;
+            let mut locators = Vec::with_capacity(chunks.len());
+            for (loc, chunk) in chunks {
+                let loc_hex = self.upload_blob_chunk_fanout(&loc, &chunk).await?;
+                locators.push(loc_hex);
+            }
+            let ptr = CrdtOverflowPtr {
+                fsmp_crdt_blob_v1: true,
+                k_blob,
+                locators,
+            };
+            let mut ptr_cbor = Vec::new();
+            ciborium::ser::into_writer(&ptr, &mut ptr_cbor).map_err(|e| e.to_string())?;
+            ptr_cbor
+        };
+        if frame_payload.len() <= MAX_INLINE_CIPHERTEXT {
             let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 14) as u16;
             let frame = pack_fixed_frame(
                 FrameKind::CrdtSync,
                 &self.crdt_sync_tag,
                 coarse_ttl_day,
                 None,
-                &op_cbor,
+                &frame_payload,
                 self.config.stamp_pow_bits,
             )
             .map_err(|e| e.to_string())?;
@@ -991,9 +1027,25 @@ impl AppState {
                 };
 
                 let mut body_text = authed.content.body_markdown.clone();
-                let mut stored_attachments = Vec::new();
+                let mut raw_pointers = authed.content.attachments.clone();
+                if let Some(manifest_idx) = raw_pointers
+                    .iter()
+                    .position(|a| a.mime_type == SENTINEL_MANIFEST_MIME)
+                {
+                    let mp = raw_pointers.remove(manifest_idx);
+                    if let Ok(chunks) = self.fetch_blob_chunks_any_relay(&mp.locators).await {
+                        if let Ok(plain) = fsmp_wire::decrypt_blob_chunks(&mp.k_blob, &chunks) {
+                            if let Ok(manifest) = serde_json::from_slice::<OverflowManifest>(&plain)
+                            {
+                                body_text = manifest.body_markdown;
+                                raw_pointers = manifest.attachments;
+                            }
+                        }
+                    }
+                }
 
-                for att in &authed.content.attachments {
+                let mut stored_attachments = Vec::new();
+                for att in &raw_pointers {
                     let is_sentinel_body = att.mime_type == SENTINEL_BODY_MIME
                         || (body_text.is_empty()
                             && att.filename == "body.md"
@@ -1107,9 +1159,32 @@ impl AppState {
                 if kind != FrameKind::CrdtSync {
                     continue;
                 }
-                let Ok(op) = ciborium::de::from_reader::<EncryptedCrdtOp, _>(payload.as_slice())
-                else {
-                    continue;
+                let op = match ciborium::de::from_reader::<EncryptedCrdtOp, _>(payload.as_slice()) {
+                    Ok(op) => op,
+                    Err(_) => {
+                        let Ok(ptr) =
+                            ciborium::de::from_reader::<CrdtOverflowPtr, _>(payload.as_slice())
+                        else {
+                            continue;
+                        };
+                        if !ptr.fsmp_crdt_blob_v1 {
+                            continue;
+                        }
+                        let Ok(chunks) = self.fetch_blob_chunks_any_relay(&ptr.locators).await
+                        else {
+                            continue;
+                        };
+                        let Ok(op_bytes) = fsmp_wire::decrypt_blob_chunks(&ptr.k_blob, &chunks)
+                        else {
+                            continue;
+                        };
+                        let Ok(op) =
+                            ciborium::de::from_reader::<EncryptedCrdtOp, _>(op_bytes.as_slice())
+                        else {
+                            continue;
+                        };
+                        op
+                    }
                 };
                 let mut crdt = self.crdt.write().await;
                 if let Ok(true) = crdt.apply_remote_op(op, now_ms, &self.sync_key) {
