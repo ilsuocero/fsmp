@@ -27,6 +27,7 @@ export class RelayStorage {
 
     this.state = {
       claims: {}, // address -> { claim, claimHashHex, addressHashHex, updatedAtMs, expiresAtMs }
+      orgs: {}, // org -> { orgClaim, claimHashHex, updatedAtMs, expiresAtMs }
       mailboxes: {}, // mailboxTagHex -> [ { seq, file, frameKind, coarseTtlDay } ]
       passes: {}, // mailboxTagHex -> { commitmentHex -> { spent: boolean, registeredAtMs } }
       nextSeq: 1,
@@ -35,6 +36,9 @@ export class RelayStorage {
     if (fs.existsSync(this.statePath)) {
       const raw = fs.readFileSync(this.statePath, 'utf8');
       this.state = JSON.parse(raw);
+      if (!this.state.orgs) {
+        this.state.orgs = {};
+      }
     } else {
       this.#flush();
     }
@@ -56,6 +60,20 @@ export class RelayStorage {
 
   putClaim(record) {
     this.state.claims[record.claim.address] = record;
+    this.#flush();
+  }
+
+  getOrgs() {
+    return Object.values(this.state.orgs ?? {});
+  }
+
+  getOrg(org) {
+    return (this.state.orgs ?? {})[org] ?? null;
+  }
+
+  putOrg(record) {
+    if (!this.state.orgs) this.state.orgs = {};
+    this.state.orgs[record.orgClaim.org] = record;
     this.#flush();
   }
 
@@ -119,15 +137,15 @@ export class RelayStorage {
       return;
     }
 
-    const existing = fs
+    const names = fs
       .readdirSync(this.blobsDir)
-      .filter((name) => name.endsWith('.bin'))
-      .map((name) => {
+      .filter((name) => name.endsWith('.bin'));
+
+    if (names.length >= this.maxTotalBlobs) {
+      const existing = names.map((name) => {
         const p = path.join(this.blobsDir, name);
         return { p, mtimeMs: fs.statSync(p).mtimeMs };
       });
-
-    if (existing.length >= this.maxTotalBlobs) {
       existing.sort((a, b) => a.mtimeMs - b.mtimeMs);
       const toRemove = existing.length - this.maxTotalBlobs + 1;
       for (let i = 0; i < toRemove; i++) {
@@ -155,6 +173,13 @@ export class RelayStorage {
     for (const [addr, rec] of Object.entries(this.state.claims)) {
       if (typeof rec.expiresAtMs === 'number' && nowMs > rec.expiresAtMs) {
         delete this.state.claims[addr];
+        expiredClaims++;
+      }
+    }
+
+    for (const [org, rec] of Object.entries(this.state.orgs ?? {})) {
+      if (typeof rec.expiresAtMs === 'number' && nowMs > rec.expiresAtMs) {
+        delete this.state.orgs[org];
         expiredClaims++;
       }
     }
@@ -214,9 +239,12 @@ export class RelayStorage {
     }
     return {
       claimCount: Object.keys(this.state.claims).length,
+      orgCount: Object.keys(this.state.orgs ?? {}).length,
       mailboxCount: Object.keys(this.state.mailboxes).length,
       totalStoredFrames: totalFrames,
       blobCount: fs.readdirSync(this.blobsDir).length,
+      maxTotalBlobs: this.maxTotalBlobs,
+      blobCapacityMiB: Math.round((this.maxTotalBlobs * 262144) / 1048576),
     };
   }
 }

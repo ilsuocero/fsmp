@@ -14,22 +14,49 @@ import {
   computeBlobStampHash,
   computeClaimHash,
   computeFrameStampHash,
+  computeOrgCertCanonical,
+  computeOrgRootHash,
   hasLeadingZeroBits,
   utf8,
   verifyMerkleProof,
 } from '../src/crypto.js';
 import { createFsmpRelayServer } from '../src/server.js';
 
-function mineClaim(address, powBits) {
+function mineOrgClaim(org, powBits, defaultPolicyTag = 'model-a') {
+  const priv = ed25519.utils.randomPrivateKey();
+  const orgRootPkHex = bytesToHex(ed25519.getPublicKey(priv));
+  const base = {
+    org,
+    orgRootPkHex,
+    defaultPolicyTag,
+    epoch: 1,
+    powNonce: 0,
+  };
+  for (let nonce = 0; ; nonce++) {
+    const candidate = { ...base, powNonce: nonce };
+    const hash = computeOrgRootHash(candidate);
+    if (hasLeadingZeroBits(hash, powBits)) {
+      const sig = ed25519.sign(hash, priv);
+      return {
+        priv,
+        orgRootPkHex,
+        orgClaim: { ...candidate, sigHex: bytesToHex(sig) },
+      };
+    }
+  }
+}
+
+function mineClaim(address, powBits, orgSigner = null) {
   const priv = ed25519.utils.randomPrivateKey();
   const edPk = ed25519.getPublicKey(priv);
+  const ed25519PkHex = bytesToHex(edPk);
   const xPk = crypto.randomBytes(32);
   const mlPk = crypto.randomBytes(1184);
   const mailboxTag = blake3(utf8(`box:${address}`));
 
   const base = {
     address,
-    ed25519PkHex: bytesToHex(edPk),
+    ed25519PkHex,
     x25519PkHex: bytesToHex(xPk),
     mlkem768PkHex: bytesToHex(mlPk),
     mailboxTagHex: bytesToHex(mailboxTag),
@@ -43,10 +70,25 @@ function mineClaim(address, powBits) {
     const hash = computeClaimHash(candidate);
     if (hasLeadingZeroBits(hash, powBits)) {
       const sig = ed25519.sign(hash, priv);
+      const claim = { ...candidate, sigHex: bytesToHex(sig) };
+      if (orgSigner) {
+        const certDigest = blake3(
+          utf8(
+            computeOrgCertCanonical(
+              address,
+              ed25519PkHex,
+              orgSigner.orgRootPkHex,
+              claim.policyTag,
+            ),
+          ),
+        );
+        claim.orgRootPkHex = orgSigner.orgRootPkHex;
+        claim.orgCertSigHex = bytesToHex(ed25519.sign(certDigest, orgSigner.priv));
+      }
       return {
         priv,
         mailboxTag,
-        claim: { ...candidate, sigHex: bytesToHex(sig) },
+        claim,
       };
     }
   }
@@ -91,9 +133,25 @@ test('FSMP Relay: PoW claim, Merkle proof, 16-bit bucket, 4096B frames, blind pa
   const baseUrl = `http://127.0.0.1:${addrInfo.port}`;
 
   try {
-    // 1. Claim personal & organizational identities
+    // 1. Register acme org root authority & claim personal + authorized organizational identities
+    const acmeOrg = mineOrgClaim('acme', 12);
+    const orgRes = await fetch(`${baseUrl}/api/v1/ledger/org-claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(acmeOrg.orgClaim),
+    });
+    assert.equal(orgRes.status, 200);
+
+    const unauthorized = mineClaim('o:hacker@acme', 10);
+    const unauthRes = await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(unauthorized.claim),
+    });
+    assert.equal(unauthRes.status, 403);
+
     const alice = mineClaim('p:alice', 10);
-    const bob = mineClaim('o:bob@acme', 10);
+    const bob = mineClaim('o:bob@acme', 10, acmeOrg);
 
     const resA = await fetch(`${baseUrl}/api/v1/ledger/claim`, {
       method: 'POST',

@@ -34,6 +34,25 @@ fn parse_seed_hex(hex_str: &str) -> [u8; 32] {
     *blake3::hash(hex_str.as_bytes()).as_bytes()
 }
 
+fn parse_opt_seed_hex(raw: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(raw.trim()).ok()?;
+    bytes.try_into().ok()
+}
+
+fn parse_org_cert(raw: &str) -> Option<(String, String)> {
+    let cleaned = raw.trim().to_lowercase();
+    let (rpk, sig) = cleaned.split_once(':')?;
+    if rpk.len() == 64
+        && sig.len() == 128
+        && rpk.bytes().all(|b| b.is_ascii_hexdigit())
+        && sig.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Some((rpk.to_string(), sig.to_string()))
+    } else {
+        None
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt()
@@ -66,6 +85,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         imap_addr: env_or("FSMP_IMAP_ADDR", "0.0.0.0:1143"),
         smtp_addr: env_or("FSMP_SMTP_ADDR", "0.0.0.0:1025"),
         cover_traffic_secs: env_or("FSMP_COVER_SECS", "30").parse().unwrap_or(30),
+        org_cert: std::env::var("FSMP_ORG_CERT").ok().and_then(|s| parse_org_cert(&s)),
+        org_root_seed: std::env::var("FSMP_ORG_ROOT_SEED_HEX")
+            .ok()
+            .and_then(|s| parse_opt_seed_hex(&s)),
+        claim_epoch: env_or("FSMP_CLAIM_EPOCH", "1").parse().unwrap_or(1).max(1),
     };
 
     let state = AppState::init(config.clone()).await?;

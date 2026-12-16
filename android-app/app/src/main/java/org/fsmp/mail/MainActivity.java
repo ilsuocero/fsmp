@@ -131,6 +131,7 @@ public class MainActivity extends Activity {
                 out.put("seedHex", prefs.getString("seedHex", ""));
                 out.put("relayUrl", prefs.getString("relayUrl", "http://fsmp.lan"));
                 out.put("lanIp", prefs.getString("lanIp", "192.168.11.59"));
+                out.put("orgCert", prefs.getString("orgCert", ""));
                 out.put("processAlive", FsmpBridgeService.isDaemonAlive());
                 out.put("batteryUnrestricted", isBatteryOptimizationIgnored());
                 out.put("isXiaomi", isXiaomiFamily());
@@ -148,7 +149,7 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public String saveAndStart(String address, String seedHex, String relayUrl, String lanIp) {
+        public String saveAndStart(String address, String seedHex, String relayUrl, String lanIp, String orgCert) {
             try {
                 String cleanAddr = address.trim().toLowerCase(Locale.ROOT);
                 if (!cleanAddr.startsWith("p:") && !cleanAddr.startsWith("o:")) {
@@ -177,6 +178,7 @@ public class MainActivity extends Activity {
                         .putString("seedHex", cleanSeed)
                         .putString("relayUrl", cleanRelay)
                         .putString("lanIp", lanIp == null ? "" : lanIp.trim())
+                        .putString("orgCert", orgCert == null ? "" : orgCert.trim().toLowerCase(Locale.ROOT))
                         .apply();
 
                 FsmpKeepaliveJobService.schedule(MainActivity.this);

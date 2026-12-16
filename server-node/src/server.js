@@ -12,9 +12,11 @@ import {
   hasLeadingZeroBits,
   hexToBytes,
   normalizeAddress,
+  normalizeOrgName,
   parseFrameHeader,
   verifyClaimSignatureAndPow,
   verifyHeartbeatSignature,
+  verifyOrgRootClaim,
 } from './crypto.js';
 import { RelayStorage } from './storage.js';
 
@@ -34,6 +36,7 @@ function normalizePeerUrl(rawUrl) {
 export function createFsmpRelayServer(options = {}) {
   const dataDir = options.dataDir ?? process.env.FSMP_DATA_DIR ?? './data';
   const claimPowBits = Number(options.claimPowBits ?? process.env.FSMP_POW_BITS ?? 14);
+  const orgPowBits = claimPowBits + 2;
   const stampPowBits = Number(options.stampPowBits ?? process.env.FSMP_STAMP_BITS ?? 12);
   const selfUrl = normalizePeerUrl(options.selfUrl ?? process.env.FSMP_SELF_URL ?? '') ?? '';
   const rawPeers =
@@ -89,26 +92,98 @@ export function createFsmpRelayServer(options = {}) {
     return bucket.count > rateLimitPer10s;
   }
 
+  function importExternalOrgClaim(rawOrgClaim) {
+    const { normalizedOrgClaim, claimHashHex } = verifyOrgRootClaim(rawOrgClaim, orgPowBits);
+    const now = Date.now();
+    const existing = storage.getOrg(normalizedOrgClaim.org);
+    if (existing) {
+      if (existing.claimHashHex === claimHashHex) {
+        return { changed: false, normalizedOrgClaim, claimHashHex };
+      }
+      const isExpired = now > existing.expiresAtMs;
+      const sameOwner = existing.orgClaim.orgRootPkHex === normalizedOrgClaim.orgRootPkHex;
+      if (!isExpired && !sameOwner) {
+        const err = new Error('Organization already claimed by another root key');
+        err.statusCode = 409;
+        throw err;
+      }
+      if (sameOwner && normalizedOrgClaim.epoch < existing.orgClaim.epoch) {
+        const err = new Error('Organization epoch rollback rejected');
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+
+    storage.putOrg({
+      orgClaim: normalizedOrgClaim,
+      claimHashHex,
+      updatedAtMs: now,
+      expiresAtMs: now + CLAIM_EXPIRY_DAYS * MS_PER_DAY,
+    });
+    return { changed: true, normalizedOrgClaim, claimHashHex };
+  }
+
+  function gossipOrgClaimToPeers(orgClaim) {
+    for (const peer of knownPeers) {
+      fetch(`${peer}/api/v1/ledger/org-claim?gossip=1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(orgClaim),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
+  }
+
   function importExternalClaim(rawClaim) {
     const { normalizedClaim, claimHashHex, addressHashHex } = verifyClaimSignatureAndPow(
       rawClaim,
       claimPowBits,
     );
 
+    if (normalizedClaim.address.startsWith('o:')) {
+      const atIdx = normalizedClaim.address.indexOf('@');
+      const org = atIdx >= 0 ? normalizedClaim.address.slice(atIdx + 1) : '';
+      const orgRecord = storage.getOrg(org);
+      if (!orgRecord) {
+        const err = new Error(
+          `Organization '${org}' root authority is not registered on the ledger`,
+        );
+        err.statusCode = 403;
+        throw err;
+      }
+      if (
+        !normalizedClaim.orgRootPkHex ||
+        !normalizedClaim.orgCertSigHex ||
+        normalizedClaim.orgRootPkHex !== orgRecord.orgClaim.orgRootPkHex
+      ) {
+        const err = new Error(
+          `Organizational mailbox ${normalizedClaim.address} lacks a valid delegation certificate from ${org} root key`,
+        );
+        err.statusCode = 403;
+        throw err;
+      }
+    }
+
     const now = Date.now();
     const existing = storage.getClaim(normalizedClaim.address);
     if (existing) {
-      if (existing.claimHashHex === claimHashHex) {
+      if (
+        existing.claimHashHex === claimHashHex &&
+        existing.claim.orgCertSigHex === normalizedClaim.orgCertSigHex
+      ) {
         return { changed: false, normalizedClaim, claimHashHex };
       }
       const isExpired = now > existing.expiresAtMs;
       const sameOwner = existing.claim.ed25519PkHex === normalizedClaim.ed25519PkHex;
-      if (!isExpired && !sameOwner) {
+      const orgAuthorizedRotation =
+        normalizedClaim.address.startsWith('o:') &&
+        normalizedClaim.epoch > existing.claim.epoch;
+      if (!isExpired && !sameOwner && !orgAuthorizedRotation) {
         const err = new Error('Address already claimed by another key');
         err.statusCode = 409;
         throw err;
       }
-      if (sameOwner && normalizedClaim.epoch < existing.claim.epoch) {
+      if (normalizedClaim.epoch < existing.claim.epoch && !isExpired) {
         const err = new Error('Epoch rollback rejected');
         err.statusCode = 409;
         throw err;
@@ -150,6 +225,15 @@ export function createFsmpRelayServer(options = {}) {
         });
         if (exRes.ok) {
           const exJson = await exRes.json();
+          if (Array.isArray(exJson.orgs)) {
+            for (const o of exJson.orgs) {
+              try {
+                importExternalOrgClaim(o);
+              } catch {
+                // Ignore invalid or conflicting external org claims
+              }
+            }
+          }
           if (Array.isArray(exJson.claims)) {
             for (const c of exJson.claims) {
               try {
@@ -321,7 +405,33 @@ export function createFsmpRelayServer(options = {}) {
       if (req.method === 'GET' && pathname === '/api/v1/ledger/export') {
         return sendJson(res, 200, {
           merkleRoot: merkleState.rootHex,
+          orgs: storage.getOrgs().map((r) => r.orgClaim),
           claims: storage.getClaims().map((r) => r.claim),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/ledger/org-claim') {
+        const body = await readJson(req, 16 * 1024);
+        const { changed, normalizedOrgClaim, claimHashHex } = importExternalOrgClaim(body);
+        if (changed && url.searchParams.get('gossip') !== '1') {
+          gossipOrgClaimToPeers(normalizedOrgClaim);
+        }
+        return sendJson(res, 200, {
+          status: 'registered',
+          org: normalizedOrgClaim.org,
+          orgRootPkHex: normalizedOrgClaim.orgRootPkHex,
+          claimHashHex,
+        });
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/v1/ledger/org/')) {
+        const rawOrg = decodeURIComponent(pathname.slice('/api/v1/ledger/org/'.length));
+        const org = normalizeOrgName(rawOrg);
+        const record = storage.getOrg(org);
+        if (!record) return sendJson(res, 404, { error: 'Organization not found' });
+        return sendJson(res, 200, {
+          orgClaim: record.orgClaim,
+          claimHashHex: record.claimHashHex,
         });
       }
 

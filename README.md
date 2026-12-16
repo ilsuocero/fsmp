@@ -83,4 +83,4 @@ Once running, open the native FSMP Web Dashboards in your browser:
 
 - **Public Testnet Seed #1:** [`https://fsmp.narrasite.com`](https://fsmp.narrasite.com) (sponsored by [Narrasite](https://narrasite.com))
 
-See [server-node/deploy/DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md) for step-by-step instructions to deploy the Node.js Seed & Blind Relay behind Nginx + Let's Encrypt TLS (`wss://`) on your own VPS (e.g. `fsmp.narrasite.com`).
+See [server-node/deploy/DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md) for step-by-step instructions to deploy the Node.js Seed & Blind Relay behind Nginx + Let's Encrypt TLS (`wss://`) on your own VPS (e.g. `fsmp.narrasite.com`), and read the **[Enterprise Organization Guide](docs/ENTERPRISE_GUIDE.md)** (`fsmp-org init` / `issue`) to anchor `K_org_root` and provision `o:<user>@<org>` mailboxes.

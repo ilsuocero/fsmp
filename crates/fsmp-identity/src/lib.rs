@@ -250,6 +250,158 @@ impl EnterprisePolicy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OrgRootClaim {
+    pub org: String,
+    pub org_root_pk_hex: String,
+    pub default_policy_tag: String,
+    pub epoch: u64,
+    pub pow_nonce: u64,
+    pub sig_hex: String,
+}
+
+impl OrgRootClaim {
+    pub fn canonical_string(&self) -> Result<String, IdentityError> {
+        let clean_org = self.org.trim().to_lowercase();
+        if !is_valid_label(&clean_org) {
+            return Err(IdentityError::InvalidAddress(self.org.clone()));
+        }
+        Ok(format!(
+            "FSMP-ORG-ROOT-v1|{}|{}|{}|{}|{}",
+            clean_org,
+            self.org_root_pk_hex.to_lowercase(),
+            self.default_policy_tag,
+            self.epoch,
+            self.pow_nonce
+        ))
+    }
+
+    pub fn claim_hash(&self) -> Result<[u8; 32], IdentityError> {
+        let canon = self.canonical_string()?;
+        Ok(*blake3::hash(canon.as_bytes()).as_bytes())
+    }
+
+    pub fn mine_and_sign(
+        org: &str,
+        signing_key: &SigningKey,
+        default_policy_tag: &str,
+        epoch: u64,
+        difficulty_bits: u32,
+    ) -> Result<Self, IdentityError> {
+        let clean_org = org.trim().to_lowercase();
+        if !is_valid_label(&clean_org) {
+            return Err(IdentityError::InvalidAddress(org.to_string()));
+        }
+        let mut claim = Self {
+            org: clean_org,
+            org_root_pk_hex: hex::encode(signing_key.verifying_key().to_bytes()),
+            default_policy_tag: default_policy_tag.to_string(),
+            epoch,
+            pow_nonce: 0,
+            sig_hex: String::new(),
+        };
+
+        let prefix = format!(
+            "FSMP-ORG-ROOT-v1|{}|{}|{}|{}|",
+            claim.org, claim.org_root_pk_hex, claim.default_policy_tag, claim.epoch
+        );
+
+        let mut nonce = 0u64;
+        loop {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(prefix.as_bytes());
+            hasher.update(nonce.to_string().as_bytes());
+            let hash = hasher.finalize();
+            if has_leading_zero_bits(hash.as_bytes(), difficulty_bits) {
+                claim.pow_nonce = nonce;
+                let sig: Signature = signing_key.sign(hash.as_bytes());
+                claim.sig_hex = hex::encode(sig.to_bytes());
+                return Ok(claim);
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+    }
+
+    pub fn verify(&self, required_pow_bits: u32) -> Result<[u8; 32], IdentityError> {
+        let hash = self.claim_hash()?;
+        if !has_leading_zero_bits(&hash, required_pow_bits) {
+            return Err(IdentityError::InsufficientPow);
+        }
+        let pk_bytes = hex::decode(&self.org_root_pk_hex)
+            .map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+        let sig_bytes =
+            hex::decode(&self.sig_hex).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+        let pk_arr: [u8; 32] = pk_bytes
+            .try_into()
+            .map_err(|_| IdentityError::InvalidSignature)?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| IdentityError::InvalidSignature)?;
+
+        let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| IdentityError::InvalidSignature)?;
+        let sig = Signature::from_bytes(&sig_arr);
+        vk.verify(&hash, &sig)
+            .map_err(|_| IdentityError::InvalidSignature)?;
+        Ok(hash)
+    }
+}
+
+pub fn compute_org_cert_digest(
+    address: &FsmpAddress,
+    mailbox_ed25519_pk_hex: &str,
+    org_root_pk_hex: &str,
+    policy_tag: &str,
+) -> Result<[u8; 32], IdentityError> {
+    if !matches!(address, FsmpAddress::Organizational { .. }) {
+        return Err(IdentityError::InvalidAddress(address.canonical()));
+    }
+    let canon = format!(
+        "FSMP-ORG-CERT-v1|{}|{}|{}|{}",
+        address.canonical(),
+        mailbox_ed25519_pk_hex.to_lowercase(),
+        org_root_pk_hex.to_lowercase(),
+        policy_tag
+    );
+    Ok(*blake3::hash(canon.as_bytes()).as_bytes())
+}
+
+pub fn sign_org_delegation_cert(
+    org_root_sk: &SigningKey,
+    address: &FsmpAddress,
+    mailbox_ed25519_pk_hex: &str,
+    policy_tag: &str,
+) -> Result<(String, String), IdentityError> {
+    let org_root_pk_hex = hex::encode(org_root_sk.verifying_key().to_bytes());
+    let digest = compute_org_cert_digest(address, mailbox_ed25519_pk_hex, &org_root_pk_hex, policy_tag)?;
+    let sig: Signature = org_root_sk.sign(&digest);
+    Ok((org_root_pk_hex, hex::encode(sig.to_bytes())))
+}
+
+pub fn verify_org_delegation_cert(
+    address: &FsmpAddress,
+    mailbox_ed25519_pk_hex: &str,
+    org_root_pk_hex: &str,
+    policy_tag: &str,
+    org_cert_sig_hex: &str,
+) -> Result<(), IdentityError> {
+    let digest = compute_org_cert_digest(address, mailbox_ed25519_pk_hex, org_root_pk_hex, policy_tag)?;
+    let pk_bytes =
+        hex::decode(org_root_pk_hex).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+    let sig_bytes =
+        hex::decode(org_cert_sig_hex).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .try_into()
+        .map_err(|_| IdentityError::InvalidSignature)?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| IdentityError::InvalidSignature)?;
+    let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| IdentityError::InvalidSignature)?;
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify(&digest, &sig)
+        .map_err(|_| IdentityError::InvalidSignature)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NameClaim {
     pub address: String,
     pub ed25519_pk_hex: String,
@@ -260,6 +412,10 @@ pub struct NameClaim {
     pub epoch: u64,
     pub pow_nonce: u64,
     pub sig_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_root_pk_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_cert_sig_hex: Option<String>,
 }
 
 impl NameClaim {
@@ -303,6 +459,8 @@ impl NameClaim {
             epoch,
             pow_nonce: 0,
             sig_hex: String::new(),
+            org_root_pk_hex: None,
+            org_cert_sig_hex: None,
         };
 
         let prefix = format!(
@@ -332,7 +490,14 @@ impl NameClaim {
         }
     }
 
+    pub fn with_org_cert(mut self, org_root_pk_hex: String, org_cert_sig_hex: String) -> Self {
+        self.org_root_pk_hex = Some(org_root_pk_hex);
+        self.org_cert_sig_hex = Some(org_cert_sig_hex);
+        self
+    }
+
     pub fn verify(&self, required_pow_bits: u32) -> Result<[u8; 32], IdentityError> {
+        let addr = FsmpAddress::parse(&self.address)?;
         let hash = self.claim_hash()?;
         if !has_leading_zero_bits(&hash, required_pow_bits) {
             return Err(IdentityError::InsufficientPow);
@@ -352,6 +517,24 @@ impl NameClaim {
         let sig = Signature::from_bytes(&sig_arr);
         vk.verify(&hash, &sig)
             .map_err(|_| IdentityError::InvalidSignature)?;
+
+        if self.org_root_pk_hex.is_some() || self.org_cert_sig_hex.is_some() {
+            let root_pk = self
+                .org_root_pk_hex
+                .as_deref()
+                .ok_or(IdentityError::InvalidSignature)?;
+            let cert_sig = self
+                .org_cert_sig_hex
+                .as_deref()
+                .ok_or(IdentityError::InvalidSignature)?;
+            verify_org_delegation_cert(
+                &addr,
+                &self.ed25519_pk_hex,
+                root_pk,
+                &self.policy_tag,
+                cert_sig,
+            )?;
+        }
         Ok(hash)
     }
 }
@@ -494,5 +677,37 @@ mod tests {
         .unwrap();
 
         assert!(claim.verify(10).is_ok());
+    }
+
+    #[test]
+    fn mines_and_verifies_org_root_and_delegation_cert() {
+        let org_sk = SigningKey::from_bytes(&[9u8; 32]);
+        let org_claim =
+            OrgRootClaim::mine_and_sign("narrasite", &org_sk, "model-a", 1, 10).unwrap();
+        assert!(org_claim.verify(10).is_ok());
+
+        let emp_sk = SigningKey::from_bytes(&[11u8; 32]);
+        let emp_addr = FsmpAddress::parse("o:info@narrasite").unwrap();
+        let emp_pk_hex = hex::encode(emp_sk.verifying_key().to_bytes());
+        let (root_pk_hex, cert_sig_hex) =
+            sign_org_delegation_cert(&org_sk, &emp_addr, &emp_pk_hex, "model-a").unwrap();
+
+        let claim = NameClaim::mine_and_sign(
+            &emp_addr,
+            &emp_sk,
+            &[1u8; 32],
+            &[2u8; 1184],
+            &[3u8; 32],
+            &EnterprisePolicy::ModelAPureZk,
+            1,
+            10,
+        )
+        .unwrap()
+        .with_org_cert(root_pk_hex, cert_sig_hex);
+        assert!(claim.verify(10).is_ok());
+
+        let mut tampered = claim;
+        tampered.policy_tag = "model-b:2-of-3:00:00".to_string();
+        assert!(tampered.verify(10).is_err());
     }
 }

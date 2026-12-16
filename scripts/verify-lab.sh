@@ -352,4 +352,65 @@ assert status.get("cachedContactsCount", 0) >= 1, status
 print(f"PASS Federation API & Client Key Pinning Cache verified (pinnedKeys={status['cachedContactsCount']}, claims={len(exported['claims'])})")
 PY
 
+echo "=== 8. Organization Root Authority (OrgRootClaim & Mandatory o: Delegation) ==="
+python3 - <<PY
+import json, urllib.parse, urllib.request
+
+org_info = json.loads(urllib.request.urlopen("${RELAY_URL}/api/v1/ledger/org/acme", timeout=5).read())
+assert org_info["orgClaim"]["org"] == "acme", org_info
+org_pk = org_info["orgClaim"]["orgRootPkHex"]
+
+bob = json.loads(
+    urllib.request.urlopen(
+        "${RELAY_URL}/api/v1/ledger/resolve/" + urllib.parse.quote("o:bob@acme", safe=""),
+        timeout=5,
+    ).read()
+)
+assert bob["claim"].get("orgRootPkHex") == org_pk, bob
+assert bob["claim"].get("orgCertSigHex"), bob
+print(f"PASS OrgRootClaim & signed delegation verified for acme (rootPk={org_pk[:16]}...)")
+PY
+
+if [ -d "server-node/node_modules/@noble/curves" ] && command -v node >/dev/null 2>&1; then
+  RELAY_URL="${RELAY_URL}" node --input-type=module - <<'JS'
+import crypto from 'node:crypto';
+import { ed25519 } from './server-node/node_modules/@noble/curves/ed25519.js';
+import { blake3, bytesToHex, computeClaimHash, hasLeadingZeroBits, utf8 } from './server-node/src/crypto.js';
+
+const relayUrl = process.env.RELAY_URL;
+const health = await (await fetch(`${relayUrl}/health`)).json();
+const powBits = health.claimPowBits ?? 14;
+const priv = ed25519.utils.randomPrivateKey();
+const edPk = ed25519.getPublicKey(priv);
+const base = {
+  address: 'o:intruder@acme',
+  ed25519PkHex: bytesToHex(edPk),
+  x25519PkHex: bytesToHex(crypto.randomBytes(32)),
+  mlkem768PkHex: bytesToHex(crypto.randomBytes(1184)),
+  mailboxTagHex: bytesToHex(blake3(utf8('box:intruder@acme'))),
+  policyTag: 'model-a',
+  epoch: 1,
+  powNonce: 0,
+};
+let claim;
+for (let nonce = 0; ; nonce++) {
+  const cand = { ...base, powNonce: nonce };
+  const h = computeClaimHash(cand);
+  if (hasLeadingZeroBits(h, powBits)) {
+    claim = { ...cand, sigHex: bytesToHex(ed25519.sign(h, priv)) };
+    break;
+  }
+}
+const res = await fetch(`${relayUrl}/api/v1/ledger/claim`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(claim),
+});
+if (res.status !== 403) {
+  throw new Error(`Expected 403 for unsigned o:intruder@acme claim, got ${res.status}`);
+}
+console.log('PASS Unauthorized o:intruder@acme claim rejected with HTTP 403');
+JS
+fi
+
 echo "=== ALL FSMP LAB E2E CHECKS PASSED ==="

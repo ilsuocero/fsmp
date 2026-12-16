@@ -54,6 +54,26 @@ export function hasLeadingZeroBits(bytes, bits) {
   return true;
 }
 
+export function isValidLabel(s) {
+  return (
+    typeof s === 'string' &&
+    s.length >= 1 &&
+    s.length <= 64 &&
+    /^[a-z0-9._-]+$/.test(s) &&
+    !s.startsWith('.') &&
+    !s.endsWith('.')
+  );
+}
+
+export function normalizeOrgName(org) {
+  if (typeof org !== 'string') throw new Error('Organization name must be a string');
+  const trimmed = org.trim().toLowerCase();
+  if (!isValidLabel(trimmed)) {
+    throw new Error('Invalid organization name');
+  }
+  return trimmed;
+}
+
 export function normalizeAddress(addr) {
   if (typeof addr !== 'string') throw new Error('Address must be a string');
   const trimmed = addr.trim().toLowerCase();
@@ -64,6 +84,103 @@ export function normalizeAddress(addr) {
     throw new Error('Address length out of bounds');
   }
   return trimmed;
+}
+
+export function computeOrgRootCanonical(orgClaim) {
+  const org = normalizeOrgName(orgClaim.org);
+  return [
+    'FSMP-ORG-ROOT-v1',
+    org,
+    orgClaim.orgRootPkHex.toLowerCase(),
+    orgClaim.defaultPolicyTag,
+    String(orgClaim.epoch),
+    String(orgClaim.powNonce),
+  ].join('|');
+}
+
+export function computeOrgRootHash(orgClaim) {
+  return blake3(utf8(computeOrgRootCanonical(orgClaim)));
+}
+
+export function verifyOrgRootClaim(orgClaim, requiredOrgPowBits) {
+  if (!orgClaim || typeof orgClaim !== 'object') {
+    throw new Error('Org claim must be an object');
+  }
+  const org = normalizeOrgName(orgClaim.org);
+  const orgRootPk = hexToBytes(orgClaim.orgRootPkHex);
+  const sig = hexToBytes(orgClaim.sigHex);
+  if (orgRootPk.length !== 32) throw new Error('orgRootPkHex must be 32 bytes');
+  if (sig.length !== 64) throw new Error('sigHex must be 64 bytes');
+  if (typeof orgClaim.defaultPolicyTag !== 'string' || orgClaim.defaultPolicyTag.length === 0) {
+    throw new Error('defaultPolicyTag is required');
+  }
+  if (!Number.isInteger(orgClaim.epoch) || orgClaim.epoch < 1) {
+    throw new Error('epoch must be a positive integer');
+  }
+  if (!Number.isInteger(orgClaim.powNonce) || orgClaim.powNonce < 0) {
+    throw new Error('powNonce must be a non-negative integer');
+  }
+
+  const normalized = { ...orgClaim, org };
+  const claimHash = computeOrgRootHash(normalized);
+  if (!hasLeadingZeroBits(claimHash, requiredOrgPowBits)) {
+    throw new Error(`Insufficient org PoW difficulty (requires ${requiredOrgPowBits} leading zero bits)`);
+  }
+  if (!ed25519.verify(sig, claimHash, orgRootPk)) {
+    throw new Error('Invalid Ed25519 org root claim signature');
+  }
+
+  return {
+    normalizedOrgClaim: {
+      org,
+      orgRootPkHex: bytesToHex(orgRootPk),
+      defaultPolicyTag: orgClaim.defaultPolicyTag,
+      epoch: orgClaim.epoch,
+      powNonce: Number(orgClaim.powNonce),
+      sigHex: bytesToHex(sig),
+    },
+    claimHashHex: bytesToHex(claimHash),
+  };
+}
+
+export function computeOrgCertCanonical(address, ed25519PkHex, orgRootPkHex, policyTag) {
+  return [
+    'FSMP-ORG-CERT-v1',
+    normalizeAddress(address),
+    ed25519PkHex.toLowerCase(),
+    orgRootPkHex.toLowerCase(),
+    policyTag,
+  ].join('|');
+}
+
+export function verifyOrgDelegationCert(
+  address,
+  ed25519PkHex,
+  orgRootPkHex,
+  policyTag,
+  orgCertSigHex,
+) {
+  const addr = normalizeAddress(address);
+  if (!addr.startsWith('o:')) {
+    throw new Error('Org delegation certificate is only valid for o: addresses');
+  }
+  const edPk = hexToBytes(ed25519PkHex);
+  const orgRootPk = hexToBytes(orgRootPkHex);
+  const sig = hexToBytes(orgCertSigHex);
+  if (edPk.length !== 32) throw new Error('ed25519PkHex must be 32 bytes');
+  if (orgRootPk.length !== 32) throw new Error('orgRootPkHex must be 32 bytes');
+  if (sig.length !== 64) throw new Error('orgCertSigHex must be 64 bytes');
+
+  const digest = blake3(
+    utf8(computeOrgCertCanonical(addr, bytesToHex(edPk), bytesToHex(orgRootPk), policyTag)),
+  );
+  if (!ed25519.verify(sig, digest, orgRootPk)) {
+    throw new Error('Invalid Ed25519 org delegation certificate signature');
+  }
+  return {
+    orgRootPkHex: bytesToHex(orgRootPk),
+    orgCertSigHex: bytesToHex(sig),
+  };
 }
 
 export function computeClaimCanonical(claim) {
@@ -115,18 +232,35 @@ export function verifyClaimSignatureAndPow(claim, requiredPowBits) {
     throw new Error('Invalid Ed25519 claim signature');
   }
 
+  const normalizedClaim = {
+    address: addr,
+    ed25519PkHex: bytesToHex(edPk),
+    x25519PkHex: bytesToHex(xPk),
+    mlkem768PkHex: bytesToHex(mlPk),
+    mailboxTagHex: bytesToHex(mailboxTag),
+    policyTag: claim.policyTag,
+    epoch: claim.epoch,
+    powNonce: Number(claim.powNonce),
+    sigHex: bytesToHex(sig),
+  };
+
+  if (claim.orgRootPkHex !== undefined || claim.orgCertSigHex !== undefined) {
+    if (!claim.orgRootPkHex || !claim.orgCertSigHex) {
+      throw new Error('Both orgRootPkHex and orgCertSigHex must be supplied together');
+    }
+    const cert = verifyOrgDelegationCert(
+      addr,
+      normalizedClaim.ed25519PkHex,
+      claim.orgRootPkHex,
+      normalizedClaim.policyTag,
+      claim.orgCertSigHex,
+    );
+    normalizedClaim.orgRootPkHex = cert.orgRootPkHex;
+    normalizedClaim.orgCertSigHex = cert.orgCertSigHex;
+  }
+
   return {
-    normalizedClaim: {
-      address: addr,
-      ed25519PkHex: bytesToHex(edPk),
-      x25519PkHex: bytesToHex(xPk),
-      mlkem768PkHex: bytesToHex(mlPk),
-      mailboxTagHex: bytesToHex(mailboxTag),
-      policyTag: claim.policyTag,
-      epoch: claim.epoch,
-      powNonce: Number(claim.powNonce),
-      sigHex: bytesToHex(sig),
-    },
+    normalizedClaim,
     claimHashHex: bytesToHex(claimHash),
     addressHashHex: bytesToHex(blake3(utf8(addr))),
   };

@@ -15,6 +15,8 @@ module.exports = {
         FSMP_TRUST_PROXY: '1',
         FSMP_SELF_URL: 'https://fsmp.narrasite.com',
         FSMP_DATA_DIR: path.resolve(__dirname, '../data'),
+        FSMP_MAX_BLOBS: '65536',
+        FSMP_MAX_FRAMES_PER_MAILBOX: '10000',
       },
     },
   ],

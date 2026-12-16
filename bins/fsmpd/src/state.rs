@@ -13,8 +13,8 @@ use fsmp_crdt::{
     CrdtMutation, EncryptedCrdtOp, Folder, MailboxCrdtEngine, StoredAttachmentMeta, StoredMessage,
 };
 use fsmp_identity::{
-    derive_mnemonic_tag, parse_bridge_recipient, verify_merkle_proof, EnterprisePolicy,
-    FsmpAddress, InclusionProof, NameClaim, RouteTarget,
+    derive_mnemonic_tag, parse_bridge_recipient, sign_org_delegation_cert, verify_merkle_proof,
+    EnterprisePolicy, FsmpAddress, InclusionProof, NameClaim, OrgRootClaim, RouteTarget,
 };
 use fsmp_recovery::{split_secret, VerifiableShare};
 use fsmp_wire::{
@@ -74,6 +74,9 @@ pub struct DaemonConfig {
     pub imap_addr: String,
     pub smtp_addr: String,
     pub cover_traffic_secs: u64,
+    pub org_cert: Option<(String, String)>,
+    pub org_root_seed: Option<[u8; 32]>,
+    pub claim_epoch: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -370,14 +373,14 @@ impl AppState {
     }
 
     pub async fn register_claim_with_retry(&self) {
-        let claim = match NameClaim::mine_and_sign(
+        let mut claim = match NameClaim::mine_and_sign(
             &self.config.address,
             &self.master_sk,
             &self.xwing_kp.x25519_pk,
             &self.xwing_kp.mlkem_ek,
             &self.mailbox_tag,
             &self.policy,
-            1,
+            self.config.claim_epoch.max(1),
             self.config.claim_pow_bits,
         ) {
             Ok(c) => c,
@@ -387,10 +390,43 @@ impl AppState {
             }
         };
 
+        let mut pending_org_claim: Option<OrgRootClaim> = None;
+        if let FsmpAddress::Organizational { org, .. } = &self.config.address {
+            if let Some(root_seed) = self.config.org_root_seed {
+                let root_sk = SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &root_seed));
+                let org_pow = self.config.claim_pow_bits.saturating_add(2);
+                match OrgRootClaim::mine_and_sign(org, &root_sk, "model-a", 1, org_pow) {
+                    Ok(oc) => {
+                        pending_org_claim = Some(oc);
+                        if let Ok((rpk, rsig)) = sign_org_delegation_cert(
+                            &root_sk,
+                            &self.config.address,
+                            &claim.ed25519_pk_hex,
+                            &claim.policy_tag,
+                        ) {
+                            claim = claim.with_org_cert(rpk, rsig);
+                        }
+                    }
+                    Err(e) => warn!("failed mining OrgRootClaim for {org}: {e}"),
+                }
+            } else if let Some((rpk, rsig)) = &self.config.org_cert {
+                claim = claim.with_org_cert(rpk.clone(), rsig.clone());
+            } else {
+                warn!(
+                    "FSMP_ALERT: Organizational address {} requires FSMP_ORG_CERT",
+                    self.config.address
+                );
+            }
+        }
+
         for attempt in 1..=15 {
             let relays = self.active_relays().await;
             let mut registered_any = false;
             for relay_url in &relays {
+                if let Some(ref org_claim) = pending_org_claim {
+                    let org_url = format!("{relay_url}/api/v1/ledger/org-claim");
+                    let _ = self.http.post(&org_url).json(org_claim).send().await;
+                }
                 let url = format!("{relay_url}/api/v1/ledger/claim");
                 match self.http.post(&url).json(&claim).send().await {
                     Ok(resp) if resp.status().is_success() => {

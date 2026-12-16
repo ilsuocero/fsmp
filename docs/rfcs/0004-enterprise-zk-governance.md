@@ -5,9 +5,12 @@
 
 ## 1. Organizational Authority & Key Transparency
 
-Organizational identities (`o:<handle>@<org>`) derive authority from an organization's root key `K_org_root`, which is held **offline** (recommended **FROST `M`-of-`N` threshold signatures**, RFC 9591).
+Organizational identities (`o:<handle>@<org>`) derive authority from an organization's root key `K_org_root`, which is held **offline** (3-of-5 Shamir shares via `fsmp-org init`, or **FROST `M`-of-`N` threshold signatures**, RFC 9591).
 
-The online **Enterprise `ZK-Relay`** never holds `K_org_root` and never holds employee private decryption keys. To prevent split-view MITM substitution attacks by a compromised server, all employee claims and enterprise policy flags are anchored in a signed Merkle Tree (`NameLedger` / Key Transparency Tree) audited continuously by client devices.
+1. **Root Claim (`FSMP-ORG-ROOT-v1`):** The organization publishes an `OrgRootClaim` (`POST /api/v1/ledger/org-claim`) binding `<org>` to `orgRootPkHex` with higher PoW (`claim_pow_bits + 2`).
+2. **Mandatory Mailbox Delegation (`FSMP-ORG-CERT-v1`):** Relays MUST reject (`403 Forbidden`) any `o:<handle>@<org>` `NameClaim` that lacks a valid `Ed25519` signature from `K_org_root` over `FSMP-ORG-CERT-v1|<canonical_address>|<ed25519_pk_hex>|<org_root_pk_hex>|<policy_tag>`.
+
+The online **Enterprise `ZK-Relay`** never holds `K_org_root` and never holds employee private decryption keys. To prevent split-view MITM substitution attacks by a compromised server, all employee claims and enterprise policy flags are anchored in a signed Merkle Tree (`NameLedger` / Key Transparency Tree) audited continuously by client devices. See [../ENTERPRISE_GUIDE.md](../ENTERPRISE_GUIDE.md) for operator deployment instructions.
 
 ## 2. Two Explicit Governance Models
 

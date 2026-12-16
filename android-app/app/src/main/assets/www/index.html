@@ -68,6 +68,8 @@
       </div>
       <label>256-Bit Master Seed (64 hex chars — paste existing seed to sync CRDT with PC)</label>
       <input id="obSeed" />
+      <label>Org Delegation Cert (optional, only for <code>o:user@org</code>)</label>
+      <input id="obOrgCert" placeholder="orgRootPkHex:orgCertSigHex" />
       <button class="secondary" type="button" onclick="regenSeed('obSeed')">Generate Fresh Random Seed</button>
       <button type="button" onclick="initAndStart('ob')">Initialize Identity &amp; Start Bridge</button>
     </div>
@@ -123,6 +125,8 @@
         </div>
         <label>Master Seed (64 hex chars)</label>
         <input id="cfgSeed" />
+        <label>Org Delegation Cert (only for <code>o:user@org</code>)</label>
+        <input id="cfgOrgCert" placeholder="orgRootPkHex:orgCertSigHex" />
         <button type="button" onclick="initAndStart('cfg')">Save &amp; Restart Bridge</button>
         <button class="danger" type="button" onclick="stopDaemon()">Stop Bridge Service</button>
       </div>
@@ -189,9 +193,10 @@ function initAndStart(prefix) {
   const seed = document.getElementById(`${prefix}Seed`).value;
   const relay = document.getElementById(`${prefix}Relay`).value;
   const lanIp = document.getElementById(`${prefix}LanIp`).value;
+  const orgCert = document.getElementById(`${prefix}OrgCert`).value;
   setBanner('Starting native Rust fsmpd & mining PoW claim...');
   setTimeout(() => {
-    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(addr, seed, relay, lanIp));
+    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(addr, seed, relay, lanIp, orgCert));
     if (res.error) {
       setBanner(res.error, true);
     } else {
@@ -307,6 +312,7 @@ function applyState(st) {
     document.getElementById('cfgRelay').value = st.relayUrl || '';
     document.getElementById('cfgLanIp').value = st.lanIp || '';
     document.getElementById('cfgSeed').value = st.seedHex || '';
+    document.getElementById('cfgOrgCert').value = st.orgCert || '';
   }
   document.getElementById('logsOut').textContent = (st.logs || []).join('\n') || '(no logs yet)';
 }
