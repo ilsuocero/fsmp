@@ -913,7 +913,23 @@ impl AppState {
                 )
                 .map_err(|e| e.to_string())?;
 
-                self.post_frame(&frame).await?;
+                if let Err(e) = self.post_frame(&frame).await {
+                    if maybe_pass.is_some() && e.contains("402") {
+                        warn!("Blind contact pass rejected with 402; retrying with micro-PoW stamp");
+                        let fallback = pack_fixed_frame(
+                            frame_kind,
+                            &dest_mailbox_tag,
+                            coarse_ttl_day,
+                            None,
+                            &sealed,
+                            self.config.stamp_pow_bits,
+                        )
+                        .map_err(|err| err.to_string())?;
+                        self.post_frame(&fallback).await?;
+                    } else {
+                        return Err(e);
+                    }
+                }
 
                 let stored = StoredMessage {
                     msg_id,
@@ -1075,13 +1091,6 @@ impl AppState {
                     }
                 }
 
-                if let Some(pass) = authed.content.reply_pass_token {
-                    let mut map = self.contact_passes.write().await;
-                    map.entry(authed.content.sender_address.clone())
-                        .or_default()
-                        .push(pass);
-                }
-
                 // Deduplicate both multi-relay fan-out copies and CRDT multi-device sync
                 let already_known = {
                     let crdt = self.crdt.read().await;
@@ -1090,6 +1099,12 @@ impl AppState {
                 };
 
                 if !already_known {
+                    if let Some(pass) = authed.content.reply_pass_token {
+                        let mut map = self.contact_passes.write().await;
+                        map.entry(authed.content.sender_address.clone())
+                            .or_default()
+                            .push(pass);
+                    }
                     let stored = StoredMessage {
                         msg_id: authed.content.msg_id,
                         thread_id: authed.content.thread_id,

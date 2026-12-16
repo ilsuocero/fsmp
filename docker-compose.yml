@@ -27,7 +27,8 @@ services:
     environment:
       FSMP_ADDRESS: "p:alice"
       FSMP_SELF_SYNC_SEED_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
-      FSMP_RELAY_URL: "http://fsmp.lan"
+      FSMP_RELAY_URL: "https://fsmp.narrasite.com"
+      FSMP_RELAYS: "https://fsmp.narrasite.com,http://fsmp.lan"
       FSMP_POW_BITS: "14"
       FSMP_STAMP_BITS: "12"
       FSMP_ORG_POLICY: "model-a"
@@ -53,7 +54,8 @@ services:
     environment:
       FSMP_ADDRESS: "p:alice"
       FSMP_SELF_SYNC_SEED_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
-      FSMP_RELAY_URL: "http://fsmp.lan"
+      FSMP_RELAY_URL: "https://fsmp.narrasite.com"
+      FSMP_RELAYS: "https://fsmp.narrasite.com,http://fsmp.lan"
       FSMP_POW_BITS: "14"
       FSMP_STAMP_BITS: "12"
       FSMP_ORG_POLICY: "model-a"
@@ -77,7 +79,8 @@ services:
     environment:
       FSMP_ADDRESS: "o:bob@acme"
       FSMP_SELF_SYNC_SEED_HEX: "2222222222222222222222222222222222222222222222222222222222222222"
-      FSMP_RELAY_URL: "http://fsmp.lan"
+      FSMP_RELAY_URL: "https://fsmp.narrasite.com"
+      FSMP_RELAYS: "https://fsmp.narrasite.com,http://fsmp.lan"
       FSMP_POW_BITS: "14"
       FSMP_STAMP_BITS: "12"
       FSMP_ORG_POLICY: "model-a"
