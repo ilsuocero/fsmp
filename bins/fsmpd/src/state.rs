@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XStaticSecret};
@@ -35,6 +36,15 @@ const SENTINEL_BODY_MIME: &str = "application/x.fsmp-body-markdown";
 const SENTINEL_MANIFEST_MIME: &str = "application/x.fsmp-manifest+json";
 const MAX_FANOUT_RELAYS: usize = 3;
 const MAX_KNOWN_RELAYS: usize = 16;
+const BLOB_UPLOAD_CONCURRENCY: usize = 6;
+const BLOB_UPLOAD_MAX_ATTEMPTS: u32 = 3;
+const FRAME_POST_MAX_ATTEMPTS: u32 = 2;
+
+fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OverflowManifest {
@@ -272,7 +282,7 @@ impl AppState {
 
         let mut client_builder = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(6))
-            .timeout(std::time::Duration::from_secs(25));
+            .timeout(std::time::Duration::from_secs(45));
         for res_spec in &config.relay_resolve {
             let parts: Vec<&str> = res_spec.split(':').collect();
             if parts.len() == 3 {
@@ -651,25 +661,54 @@ impl AppState {
             .await
     }
 
-    async fn upload_blob_chunk_fanout(&self, loc: &[u8; 32], chunk: &[u8]) -> Result<String, String> {
-        let nonce = mine_blob_stamp(loc, self.config.stamp_pow_bits);
+    async fn upload_blob_chunk_fanout_with(
+        http: &reqwest::Client,
+        relays: &[String],
+        stamp_pow_bits: u32,
+        loc: &[u8; 32],
+        chunk: Vec<u8>,
+    ) -> Result<String, String> {
+        let nonce = mine_blob_stamp(loc, stamp_pow_bits);
         let loc_hex = hex::encode(loc);
-        let relays = self.active_relays().await;
         let mut successes = 0usize;
         let mut last_err = String::from("no relays available for blob upload");
 
         for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
-            match self
-                .http
-                .post(format!("{relay}/api/v1/blobs"))
-                .header("X-FSMP-Blob-Nonce", nonce.to_string())
-                .body(chunk.to_vec())
-                .send()
-                .await
-            {
-                Ok(res) if res.status().is_success() => successes += 1,
-                Ok(res) => last_err = format!("blob upload rejected ({relay}): {}", res.status()),
-                Err(e) => last_err = format!("blob upload failed ({relay}): {e}"),
+            for attempt in 1..=BLOB_UPLOAD_MAX_ATTEMPTS {
+                match http
+                    .post(format!("{relay}/api/v1/blobs"))
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-FSMP-Blob-Nonce", nonce.to_string())
+                    .body(chunk.clone())
+                    .send()
+                    .await
+                {
+                    Ok(res) if res.status().is_success() => {
+                        successes += 1;
+                        break;
+                    }
+                    Ok(res) => {
+                        let status = res.status();
+                        last_err = format!("blob upload rejected ({relay}): {status}");
+                        if is_transient_http_status(status) && attempt < BLOB_UPLOAD_MAX_ATTEMPTS {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                350 * u64::from(attempt),
+                            ))
+                            .await;
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("blob upload failed ({relay}): {e}");
+                        if attempt < BLOB_UPLOAD_MAX_ATTEMPTS {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                350 * u64::from(attempt),
+                            ))
+                            .await;
+                        }
+                    }
+                }
             }
         }
         if successes == 0 {
@@ -678,28 +717,90 @@ impl AppState {
         Ok(loc_hex)
     }
 
+    async fn upload_blob_chunks_parallel(
+        &self,
+        chunks: Vec<([u8; 32], Vec<u8>)>,
+    ) -> Result<Vec<String>, String> {
+        let total = chunks.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let relays = self.active_relays().await;
+        let sem = Arc::new(Semaphore::new(BLOB_UPLOAD_CONCURRENCY));
+        let mut join_set = JoinSet::new();
+
+        for (idx, (loc, chunk)) in chunks.into_iter().enumerate() {
+            let http = self.http.clone();
+            let relays_cloned = relays.clone();
+            let stamp_pow_bits = self.config.stamp_pow_bits;
+            let sem_cloned = sem.clone();
+            join_set.spawn(async move {
+                let _permit = sem_cloned
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| format!("blob semaphore closed: {e}"))?;
+                let loc_hex = Self::upload_blob_chunk_fanout_with(
+                    &http,
+                    &relays_cloned,
+                    stamp_pow_bits,
+                    &loc,
+                    chunk,
+                )
+                .await?;
+                Ok::<(usize, String), String>((idx, loc_hex))
+            });
+        }
+
+        let mut locators = vec![String::new(); total];
+        while let Some(joined) = join_set.join_next().await {
+            let (idx, loc_hex) = joined.map_err(|e| format!("blob upload task failed: {e}"))??;
+            locators[idx] = loc_hex;
+        }
+        Ok(locators)
+    }
+
     pub async fn post_frame(&self, frame: &[u8; FRAME_SIZE]) -> Result<(), String> {
         let relays = self.active_relays().await;
         let mut successes = 0usize;
         let mut last_err = String::from("no relays available");
 
         for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
-            match self
-                .http
-                .post(format!("{relay}/api/v1/relay/frame"))
-                .header("Content-Type", "application/octet-stream")
-                .body(frame.to_vec())
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => successes += 1,
-                Ok(resp) => {
-                    let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
-                    last_err = format!("relay ({relay}) rejected frame ({status}): {text}");
-                }
-                Err(e) => {
-                    last_err = format!("relay post ({relay}) failed: {e}");
+            for attempt in 1..=FRAME_POST_MAX_ATTEMPTS {
+                match self
+                    .http
+                    .post(format!("{relay}/api/v1/relay/frame"))
+                    .header("Content-Type", "application/octet-stream")
+                    .body(frame.to_vec())
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        successes += 1;
+                        break;
+                    }
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let text = resp.text().await.unwrap_or_default();
+                        last_err = format!("relay ({relay}) rejected frame ({status}): {text}");
+                        // Do not retry 402 so caller can fall back from Blind Contact Pass to micro-PoW
+                        if is_transient_http_status(status) && attempt < FRAME_POST_MAX_ATTEMPTS {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                350 * u64::from(attempt),
+                            ))
+                            .await;
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("relay post ({relay}) failed: {e}");
+                        if attempt < FRAME_POST_MAX_ATTEMPTS {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                350 * u64::from(attempt),
+                            ))
+                            .await;
+                        }
+                    }
                 }
             }
         }
@@ -808,11 +909,7 @@ impl AppState {
                     let (k_blob, chunks) =
                         fsmp_wire::encrypt_blob_chunks(&att.data).map_err(|e| e.to_string())?;
                     self.save_local_attachment(&k_blob, &att.data)?;
-                    let mut locators = Vec::with_capacity(chunks.len());
-                    for (loc, chunk) in chunks {
-                        let loc_hex = self.upload_blob_chunk_fanout(&loc, &chunk).await?;
-                        locators.push(loc_hex);
-                    }
+                    let locators = self.upload_blob_chunks_parallel(chunks).await?;
                     wire_attachments.push(fsmp_wire::AttachmentPointer {
                         filename: att.filename.clone(),
                         mime_type: att.mime_type.clone(),
@@ -865,11 +962,7 @@ impl AppState {
                         serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
                     let (k_blob, chunks) =
                         fsmp_wire::encrypt_blob_chunks(&manifest_bytes).map_err(|e| e.to_string())?;
-                    let mut locators = Vec::with_capacity(chunks.len());
-                    for (loc, chunk) in chunks {
-                        let loc_hex = self.upload_blob_chunk_fanout(&loc, &chunk).await?;
-                        locators.push(loc_hex);
-                    }
+                    let locators = self.upload_blob_chunks_parallel(chunks).await?;
                     env_content.body_markdown = String::new();
                     env_content.attachments = vec![fsmp_wire::AttachmentPointer {
                         filename: "__fsmp_manifest__.json".to_string(),
@@ -975,11 +1068,7 @@ impl AppState {
         } else {
             let (k_blob, chunks) =
                 fsmp_wire::encrypt_blob_chunks(&op_cbor).map_err(|e| e.to_string())?;
-            let mut locators = Vec::with_capacity(chunks.len());
-            for (loc, chunk) in chunks {
-                let loc_hex = self.upload_blob_chunk_fanout(&loc, &chunk).await?;
-                locators.push(loc_hex);
-            }
+            let locators = self.upload_blob_chunks_parallel(chunks).await?;
             let ptr = CrdtOverflowPtr {
                 fsmp_crdt_blob_v1: true,
                 k_blob,

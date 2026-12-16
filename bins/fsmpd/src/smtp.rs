@@ -135,7 +135,7 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
         if upper.starts_with("EHLO") {
             let _ = writer
                 .write_all(
-                    b"250-fsmpd.localhost\r\n250-AUTH PLAIN LOGIN\r\n250-SIZE 26214400\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n",
+                    b"250-fsmpd.localhost\r\n250-AUTH PLAIN LOGIN\r\n250-SIZE 268435456\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n",
                 )
                 .await;
         } else if upper.starts_with("HELO") {
