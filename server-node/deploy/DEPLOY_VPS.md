@@ -1,9 +1,9 @@
-# Deploying FSMP Public Seed & Blind ZK-Relay on a VPS (`fsmp.robertomantega.com`)
+# Deploying FSMP Public Seed & Blind ZK-Relay on a VPS (`fsmp.narrasite.com`)
 
 This guide deploys the Node.js `FSMP` Seed + PoW Name Ledger + Blind Zero-Knowledge Relay on an Ubuntu/Debian VPS without exposing plaintext or storing access logs.
 
 ## 1. DNS Setup
-Create an `A` (and optionally `AAAA`) DNS record pointing `fsmp.robertomantega.com` to your VPS public IP.
+Create an `A` record pointing `fsmp.narrasite.com` to your VPS public IPv4 address (and delete any default parking `AAAA` IPv6 record if your VPS does not serve IPv6).
 
 ## 2. Start `server-node` as an Unprivileged User (`127.0.0.1:7700`)
 
@@ -22,11 +22,11 @@ npx pm2 save
 Run once from your VPS terminal:
 
 ```bash
-sudo bash server-node/deploy/setup-nginx-ssl.sh fsmp.robertomantega.com
+sudo bash server-node/deploy/setup-nginx-ssl.sh fsmp.narrasite.com
 ```
 
 Verify health:
 
 ```bash
-curl -s https://fsmp.robertomantega.com/health
+curl -s https://fsmp.narrasite.com/health
 ```

@@ -372,7 +372,7 @@ window.addEventListener('DOMContentLoaded', () => {
     document.getElementById('cfgLanIp').value = '192.168.11.59';
   });
   document.getElementById('btnPresetVps').addEventListener('click', () => {
-    document.getElementById('cfgRelay').value = 'https://fsmp.robertomantega.com';
+    document.getElementById('cfgRelay').value = 'https://fsmp.narrasite.com';
     document.getElementById('cfgLanIp').value = '';
   });
   document.getElementById('btnClaimNow').addEventListener('click', registerIdentity);

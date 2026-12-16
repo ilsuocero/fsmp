@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DOMAIN="${1:-fsmp.robertomantega.com}"
+DOMAIN="${1:-fsmp.narrasite.com}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -12,8 +12,8 @@ fi
 apt-get update -y
 apt-get install -y nginx certbot python3-certbot-nginx
 
-cp "${SCRIPT_DIR}/fsmp.robertomantega.com.nginx.conf" "/etc/nginx/sites-available/${DOMAIN}.conf"
-sed -i "s/fsmp.robertomantega.com/${DOMAIN}/g" "/etc/nginx/sites-available/${DOMAIN}.conf"
+cp "${SCRIPT_DIR}/fsmp.narrasite.com.nginx.conf" "/etc/nginx/sites-available/${DOMAIN}.conf"
+sed -i "s/fsmp.narrasite.com/${DOMAIN}/g" "/etc/nginx/sites-available/${DOMAIN}.conf"
 
 ln -sf "/etc/nginx/sites-available/${DOMAIN}.conf" "/etc/nginx/sites-enabled/${DOMAIN}.conf"
 nginx -t

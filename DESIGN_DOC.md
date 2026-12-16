@@ -143,7 +143,7 @@ sequenceDiagram
 ## 7. Client Adoption Strategy & Multi-Language Implementation
 
 1. **Multi-Language Standard Proof (Node.js + Rust):**
-   - `server-node/`: Lightweight **Node.js 22** public Seed + PoW Name Ledger + Blind Zero-Knowledge Relay (`HTTP` + `WebSocket`), ready to deploy on VPS hosts such as `fsmp.robertomantega.com`.
+   - `server-node/`: Lightweight **Node.js 22** public Seed + PoW Name Ledger + Blind Zero-Knowledge Relay (`HTTP` + `WebSocket`), ready to deploy on VPS hosts such as `fsmp.narrasite.com`.
    - `crates/*` + `bins/fsmpd`: **Rust** protocol core (`fsmp-identity`, `fsmp-wire`, `fsmp-crdt`, `fsmp-recovery`) and local daemon (`fsmpd`).
 2. **Immediate Compatibility with Existing Clients (Thunderbird Desktop & Android):**
    - `fsmpd` exposes a loopback `IMAP (:1143)` / `SMTP (:1025)` bridge on `127.0.0.1`, mapping Thunderbird-valid addresses seamlessly:

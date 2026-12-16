@@ -75,4 +75,6 @@ Once running, open the native FSMP Web Dashboards in your browser:
 
 ## Deploying a Public Seed & Blind ZK-Relay (`server-node`)
 
-See [server-node/deploy/DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md) for step-by-step instructions to deploy the Node.js Seed & Blind Relay behind Nginx + Let's Encrypt TLS (`wss://`) on your own VPS (e.g. `fsmp.robertomantega.com`).
+- **Public Testnet Seed #1:** [`https://fsmp.narrasite.com`](https://fsmp.narrasite.com) (sponsored by [Narrasite](https://narrasite.com))
+
+See [server-node/deploy/DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md) for step-by-step instructions to deploy the Node.js Seed & Blind Relay behind Nginx + Let's Encrypt TLS (`wss://`) on your own VPS (e.g. `fsmp.narrasite.com`).
