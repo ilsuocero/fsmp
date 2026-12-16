@@ -197,7 +197,9 @@ impl AppState {
             }
         };
 
-        let mut client_builder = reqwest::Client::builder();
+        let mut client_builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(6))
+            .timeout(std::time::Duration::from_secs(25));
         if let Some(ref res_spec) = config.relay_resolve {
             let parts: Vec<&str> = res_spec.split(':').collect();
             if parts.len() == 3 {

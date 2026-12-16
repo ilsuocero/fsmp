@@ -3,8 +3,10 @@ package org.fsmp.mail;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -12,6 +14,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.WindowManager;
@@ -32,6 +35,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.Locale;
 import java.util.UUID;
 
 public class MainActivity extends Activity {
@@ -53,10 +57,11 @@ public class MainActivity extends Activity {
             }
         }
 
-        // Auto-start foreground bridge only if user already completed onboarding
+        // Auto-start foreground bridge + persisted keepalive job if user already completed onboarding
         SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
-        if (prefs.getBoolean("configured", false) && !FsmpBridgeService.isDaemonAlive()) {
-            startBridgeService();
+        if (prefs.getBoolean("configured", false)) {
+            FsmpKeepaliveJobService.schedule(this);
+            FsmpBridgeService.ensureRunningSafely(this, "activity_open");
         }
 
         webView = new WebView(this);
@@ -71,7 +76,7 @@ public class MainActivity extends Activity {
         webView.loadUrl("file:///android_asset/www/index.html");
     }
 
-    private void startBridgeService() {
+    private void forceStartOrRestartBridgeService() {
         Intent svc = new Intent(this, FsmpBridgeService.class);
         svc.setAction(FsmpBridgeService.ACTION_START_OR_RESTART);
         if (Build.VERSION.SDK_INT >= 26) {
@@ -79,6 +84,22 @@ public class MainActivity extends Activity {
         } else {
             startService(svc);
         }
+    }
+
+    private boolean isBatteryOptimizationIgnored() {
+        if (Build.VERSION.SDK_INT >= 23) {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                return pm.isIgnoringBatteryOptimizations(getPackageName());
+            }
+        }
+        return true;
+    }
+
+    private static boolean isXiaomiFamily() {
+        String m = (Build.MANUFACTURER != null ? Build.MANUFACTURER : "").toLowerCase(Locale.ROOT);
+        String b = (Build.BRAND != null ? Build.BRAND : "").toLowerCase(Locale.ROOT);
+        return m.contains("xiaomi") || b.contains("xiaomi") || b.contains("redmi") || b.contains("poco");
     }
 
     @Override
@@ -111,6 +132,9 @@ public class MainActivity extends Activity {
                 out.put("relayUrl", prefs.getString("relayUrl", "http://fsmp.lan"));
                 out.put("lanIp", prefs.getString("lanIp", "192.168.11.59"));
                 out.put("processAlive", FsmpBridgeService.isDaemonAlive());
+                out.put("batteryUnrestricted", isBatteryOptimizationIgnored());
+                out.put("isXiaomi", isXiaomiFamily());
+                out.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
                 out.put("logs", new JSONArray(FsmpBridgeService.getLogsSnapshot()));
 
                 JSONObject daemonStatus = httpGetJson("http://127.0.0.1:7780/api/status");
@@ -126,11 +150,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String saveAndStart(String address, String seedHex, String relayUrl, String lanIp) {
             try {
-                String cleanAddr = address.trim().toLowerCase();
+                String cleanAddr = address.trim().toLowerCase(Locale.ROOT);
                 if (!cleanAddr.startsWith("p:") && !cleanAddr.startsWith("o:")) {
                     return "{\"error\":\"Address must start with p: or o:\"}";
                 }
-                String cleanSeed = seedHex.trim().toLowerCase();
+                String cleanSeed = seedHex.trim().toLowerCase(Locale.ROOT);
                 if (!cleanSeed.matches("^[0-9a-f]{64}$")) {
                     return "{\"error\":\"Master Seed must be 64 hex characters\"}";
                 }
@@ -145,7 +169,8 @@ public class MainActivity extends Activity {
                         .putString("lanIp", lanIp == null ? "" : lanIp.trim())
                         .apply();
 
-                startBridgeService();
+                FsmpKeepaliveJobService.schedule(MainActivity.this);
+                forceStartOrRestartBridgeService();
                 for (int i = 0; i < 15; i++) {
                     Thread.sleep(200);
                     if (httpGetJson("http://127.0.0.1:7780/api/status") != null) break;
@@ -295,6 +320,26 @@ public class MainActivity extends Activity {
                     startActivity(i);
                 }
             } catch (Exception ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public void openAutostartSettings() {
+            Intent[] candidates = new Intent[]{
+                    new Intent("miui.intent.action.OP_AUTO_START").addCategory(Intent.CATEGORY_DEFAULT),
+                    new Intent().setComponent(new ComponentName(
+                            "com.miui.securitycenter",
+                            "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+                    new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                            .setData(Uri.parse("package:" + getPackageName()))
+            };
+            for (Intent candidate : candidates) {
+                try {
+                    candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(candidate);
+                    return;
+                } catch (Exception ignored) {
+                }
             }
         }
     }

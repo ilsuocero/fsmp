@@ -1,15 +1,19 @@
 package org.fsmp.mail;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.SystemClock;
+import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -25,14 +29,33 @@ import java.util.concurrent.TimeUnit;
 
 public class FsmpBridgeService extends Service {
     public static final String ACTION_START_OR_RESTART = "org.fsmp.mail.START_OR_RESTART";
+    public static final String ACTION_ENSURE_RUNNING = "org.fsmp.mail.ENSURE_RUNNING";
     public static final String ACTION_STOP = "org.fsmp.mail.STOP";
     public static final String PREFS_NAME = "fsmp_bridge";
+
+    private static final String LOG_TAG = "FSMPBridge";
     private static final String CHANNEL_ID = "fsmp_bridge_channel";
     private static final int NOTIF_ID = 101;
     private static final LinkedList<String> LOG_RING = new LinkedList<>();
 
     private static volatile Process daemonProcess = null;
-    private Thread logThread = null;
+    private static volatile boolean shouldRun = false;
+    private static volatile long daemonGeneration = 0L;
+    private static volatile String activeConfigSignature = "";
+
+    public static void ensureRunningSafely(Context ctx, String reason) {
+        try {
+            Intent svc = new Intent(ctx, FsmpBridgeService.class);
+            svc.setAction(ACTION_ENSURE_RUNNING);
+            if (Build.VERSION.SDK_INT >= 26) {
+                ctx.startForegroundService(svc);
+            } else {
+                ctx.startService(svc);
+            }
+        } catch (Throwable t) {
+            appendLog("[warn] Background start (" + reason + ") deferred: " + t.getMessage());
+        }
+    }
 
     public static boolean isDaemonAlive() {
         Process p = daemonProcess;
@@ -51,9 +74,10 @@ public class FsmpBridgeService extends Service {
         }
     }
 
-    private static void appendLog(String line) {
+    static void appendLog(String line) {
+        Log.i(LOG_TAG, line);
         synchronized (LOG_RING) {
-            if (LOG_RING.size() >= 60) {
+            if (LOG_RING.size() >= 100) {
                 LOG_RING.removeFirst();
             }
             LOG_RING.addLast(line);
@@ -68,8 +92,13 @@ public class FsmpBridgeService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent != null ? intent.getAction() : ACTION_START_OR_RESTART;
+        String action = intent != null && intent.getAction() != null
+                ? intent.getAction()
+                : ACTION_ENSURE_RUNNING;
+
         if (ACTION_STOP.equals(action)) {
+            shouldRun = false;
+            FsmpKeepaliveJobService.cancel(this);
             stopDaemon();
             stopForeground(true);
             stopSelf();
@@ -84,9 +113,13 @@ public class FsmpBridgeService extends Service {
         String lanIp = prefs.getString("lanIp", "192.168.11.59");
 
         if (!configured || address.isEmpty() || seedHex.isEmpty()) {
+            shouldRun = false;
             stopSelf();
             return START_NOT_STICKY;
         }
+
+        shouldRun = true;
+        FsmpKeepaliveJobService.schedule(this);
 
         Notification notif = buildNotification(address);
         if (Build.VERSION.SDK_INT >= 29) {
@@ -95,13 +128,30 @@ public class FsmpBridgeService extends Service {
             startForeground(NOTIF_ID, notif);
         }
 
-        restartDaemon(address, seedHex, relayUrl, lanIp);
+        String cfgSig = address + "|" + seedHex + "|" + relayUrl + "|" + lanIp;
+        if (ACTION_ENSURE_RUNNING.equals(action) && isDaemonAlive() && cfgSig.equals(activeConfigSignature)) {
+            return START_STICKY;
+        }
+
+        restartDaemon(address, seedHex, relayUrl, lanIp, cfgSig);
         return START_STICKY;
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        if (shouldRun) {
+            scheduleImmediateRevival();
+        }
+    }
+
+    @Override
     public void onDestroy() {
+        boolean revive = shouldRun;
         stopDaemon();
+        if (revive) {
+            scheduleImmediateRevival();
+        }
         super.onDestroy();
     }
 
@@ -110,7 +160,26 @@ public class FsmpBridgeService extends Service {
         return null;
     }
 
+    private void scheduleImmediateRevival() {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            Intent restartIntent = new Intent(getApplicationContext(), FsmpBridgeService.class);
+            restartIntent.setAction(ACTION_ENSURE_RUNNING);
+            int piFlags = PendingIntent.FLAG_ONE_SHOT
+                    | PendingIntent.FLAG_UPDATE_CURRENT
+                    | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent pi = (Build.VERSION.SDK_INT >= 26)
+                    ? PendingIntent.getForegroundService(getApplicationContext(), 7702, restartIntent, piFlags)
+                    : PendingIntent.getService(getApplicationContext(), 7702, restartIntent, piFlags);
+            am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1500L, pi);
+        } catch (Throwable t) {
+            appendLog("[warn] Revival alarm skipped: " + t.getMessage());
+        }
+    }
+
     private synchronized void stopDaemon() {
+        daemonGeneration++;
         Process p = daemonProcess;
         daemonProcess = null;
         if (p != null) {
@@ -124,14 +193,25 @@ public class FsmpBridgeService extends Service {
                     p.destroy();
                 }
             } catch (InterruptedException ignored) {
-                p.destroyForcibly();
+                if (Build.VERSION.SDK_INT >= 26) {
+                    p.destroyForcibly();
+                }
             }
             appendLog("[bridge] Stopped native fsmpd daemon");
         }
     }
 
-    private synchronized void restartDaemon(String address, String seedHex, String relayUrl, String lanIp) {
+    private synchronized void restartDaemon(
+            String address,
+            String seedHex,
+            String relayUrl,
+            String lanIp,
+            String cfgSig
+    ) {
         stopDaemon();
+        final long myGen = ++daemonGeneration;
+        activeConfigSignature = cfgSig;
+
         try {
             File binFile = new File(getApplicationInfo().nativeLibraryDir, "libfsmpd.so");
             if (!binFile.exists()) {
@@ -169,10 +249,10 @@ public class FsmpBridgeService extends Service {
             }
 
             appendLog("[bridge] Starting native ARM64 fsmpd for " + address + " -> " + relayUrl);
-            Process p = pb.start();
+            final Process p = pb.start();
             daemonProcess = p;
 
-            logThread = new Thread(() -> {
+            Thread logThread = new Thread(() -> {
                 try (BufferedReader br = new BufferedReader(
                         new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
@@ -185,6 +265,22 @@ public class FsmpBridgeService extends Service {
             }, "fsmpd-logs");
             logThread.setDaemon(true);
             logThread.start();
+
+            Thread watchdogThread = new Thread(() -> {
+                try {
+                    int exitCode = p.waitFor();
+                    if (shouldRun && myGen == daemonGeneration) {
+                        appendLog("[watchdog] Native fsmpd exited unexpectedly (code " + exitCode + "); respawning in 2s...");
+                        Thread.sleep(2000L);
+                        if (shouldRun && myGen == daemonGeneration) {
+                            restartDaemon(address, seedHex, relayUrl, lanIp, cfgSig);
+                        }
+                    }
+                } catch (InterruptedException ignored) {
+                }
+            }, "fsmpd-watchdog");
+            watchdogThread.setDaemon(true);
+            watchdogThread.start();
         } catch (Exception e) {
             appendLog("[error] Failed starting fsmpd: " + e.getMessage());
         }

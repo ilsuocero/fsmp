@@ -99,7 +99,11 @@
           Ledger Root: <code id="kvMerkle">Pending PoW...</code><br/>
           CRDT Ops: <code id="kvCrdt">0</code> | Messages: <code id="kvMsgs">0</code>
         </div>
-        <button class="secondary" type="button" onclick="allowBattery()">Allow Unrestricted Background Battery</button>
+        <button id="btnBattery" class="secondary" type="button" onclick="allowBattery()">Allow Unrestricted Background Battery</button>
+        <button id="btnAutostart" class="secondary" type="button" onclick="openAutostart()">Enable Background Autostart (Xiaomi / OEM)</button>
+        <div id="oemHint" class="sub" style="margin-top:8px;display:none;color:var(--warn)">
+          Xiaomi HyperOS/MIUI detected: enable <b>Background Autostart</b> once so the local IMAP/SMTP bridge starts automatically after phone reboots.
+        </div>
       </div>
     </div>
 
@@ -215,6 +219,10 @@ function allowBattery() {
   FsmpBridgeCtl.requestBatteryUnrestricted();
 }
 
+function openAutostart() {
+  FsmpBridgeCtl.openAutostartSettings();
+}
+
 function shamirSplit() {
   const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/shamir/split', JSON.stringify({ threshold: 3, total: 5 })));
   if (r.error) return setBanner(r.error, true);
@@ -276,6 +284,17 @@ function applyState(st) {
     pill.textContent = 'STOPPED';
     pill.className = 'pill warn';
     setBanner('Bridge service is stopped', true);
+  }
+
+  const btnBat = document.getElementById('btnBattery');
+  if (btnBat) {
+    btnBat.textContent = st.batteryUnrestricted
+      ? 'Background Battery: Unrestricted (OK)'
+      : 'Allow Unrestricted Background Battery';
+  }
+  const oemHint = document.getElementById('oemHint');
+  if (oemHint) {
+    oemHint.style.display = st.isXiaomi ? 'block' : 'none';
   }
 
   if (document.activeElement.tagName !== 'INPUT') {
