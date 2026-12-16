@@ -1,9 +1,11 @@
+const path = require('node:path');
+
 module.exports = {
   apps: [
     {
       name: 'fsmp-relay',
       script: 'src/index.js',
-      cwd: __dirname + '/..',
+      cwd: path.resolve(__dirname, '..'),
       env: {
         NODE_ENV: 'production',
         HOST: '127.0.0.1',
@@ -12,7 +14,7 @@ module.exports = {
         FSMP_STAMP_BITS: '12',
         FSMP_TRUST_PROXY: '1',
         FSMP_SELF_URL: 'https://fsmp.narrasite.com',
-        FSMP_DATA_DIR: '/var/lib/fsmp-relay',
+        FSMP_DATA_DIR: path.resolve(__dirname, '../data'),
       },
     },
   ],
