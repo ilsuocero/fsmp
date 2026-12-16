@@ -64,6 +64,15 @@ pub enum Folder {
     Drafts,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredAttachmentMeta {
+    pub filename: String,
+    pub mime_type: String,
+    pub real_size: u64,
+    pub k_blob: [u8; 32],
+    pub locators: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub msg_id: String,
@@ -82,6 +91,8 @@ pub struct StoredMessage {
     pub labels: BTreeSet<String>,
     pub legacy_downgraded: bool,
     pub shredded: bool,
+    #[serde(default)]
+    pub attachments: Vec<StoredAttachmentMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,6 +425,7 @@ mod tests {
             labels: BTreeSet::new(),
             legacy_downgraded: false,
             shredded: false,
+            attachments: Vec::new(),
         }
     }
 

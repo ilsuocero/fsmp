@@ -1,11 +1,17 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    XChaCha20Poly1305, XNonce,
+};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use fips203::{
     ml_kem_768,
     traits::{KeyGen, SerDes},
 };
-use fsmp_crdt::{CrdtMutation, EncryptedCrdtOp, Folder, MailboxCrdtEngine, StoredMessage};
+use fsmp_crdt::{
+    CrdtMutation, EncryptedCrdtOp, Folder, MailboxCrdtEngine, StoredAttachmentMeta, StoredMessage,
+};
 use fsmp_identity::{
     derive_mnemonic_tag, parse_bridge_recipient, verify_merkle_proof, EnterprisePolicy,
     FsmpAddress, InclusionProof, NameClaim, RouteTarget,
@@ -25,11 +31,15 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XStaticSecret};
 
+const SENTINEL_BODY_MIME: &str = "application/x.fsmp-body-markdown";
+const MAX_FANOUT_RELAYS: usize = 3;
+const MAX_KNOWN_RELAYS: usize = 16;
+
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
     pub address: FsmpAddress,
-    pub relay_url: String,
-    pub relay_resolve: Option<String>,
+    pub relay_urls: Vec<String>,
+    pub relay_resolve: Vec<String>,
     pub data_dir: PathBuf,
     pub self_sync_seed: [u8; 32],
     pub claim_pow_bits: u32,
@@ -39,6 +49,20 @@ pub struct DaemonConfig {
     pub imap_addr: String,
     pub smtp_addr: String,
     pub cover_traffic_secs: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct OutgoingAttachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedVerifiedClaim {
+    pub claim: NameClaim,
+    pub verified_at_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +90,12 @@ struct RelayBucketResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RelayPeersResponse {
+    peers: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RelayPullFrame {
     #[allow(dead_code)]
     seq: u64,
@@ -89,9 +119,18 @@ struct PersistedDevice {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedSyncState {
+    #[serde(default)]
     mail_cursor: u64,
+    #[serde(default)]
     crdt_cursor: u64,
+    #[serde(default)]
+    mail_cursors_by_relay: HashMap<String, u64>,
+    #[serde(default)]
+    crdt_cursors_by_relay: HashMap<String, u64>,
+    #[serde(default)]
+    verified_claims: HashMap<String, CachedVerifiedClaim>,
     crdt: MailboxCrdtEngine,
+    #[serde(default)]
     legacy_outbox: Vec<LegacyOutboxItem>,
 }
 
@@ -118,8 +157,10 @@ pub struct AppState {
     pub mnemonic_tag: String,
     pub merkle_root: RwLock<Option<String>>,
     pub crdt: RwLock<MailboxCrdtEngine>,
-    pub mail_cursor: RwLock<u64>,
-    pub crdt_cursor: RwLock<u64>,
+    pub known_relays: RwLock<Vec<String>>,
+    pub verified_claims: RwLock<HashMap<String, CachedVerifiedClaim>>,
+    pub mail_cursors: RwLock<HashMap<String, u64>>,
+    pub crdt_cursors: RwLock<HashMap<String, u64>>,
     pub contact_passes: RwLock<HashMap<String, Vec<[u8; 32]>>>,
     pub legacy_outbox: RwLock<Vec<LegacyOutboxItem>>,
 }
@@ -127,6 +168,7 @@ pub struct AppState {
 impl AppState {
     pub async fn init(config: DaemonConfig) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         std::fs::create_dir_all(&config.data_dir)?;
+        std::fs::create_dir_all(config.data_dir.join("attachments"))?;
 
         let master_sk_bytes = derive_key(b"FSMP-MASTER-SK-v1", &config.self_sync_seed);
         let master_sk = SigningKey::from_bytes(&master_sk_bytes);
@@ -186,21 +228,38 @@ impl AppState {
 
         let state_path = config.data_dir.join("mailbox.json");
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        let persisted_state: PersistedSyncState = if state_path.exists() {
+        let mut persisted_state: PersistedSyncState = if state_path.exists() {
             serde_json::from_slice(&std::fs::read(&state_path)?)?
         } else {
             PersistedSyncState {
                 mail_cursor: 0,
                 crdt_cursor: 0,
+                mail_cursors_by_relay: HashMap::new(),
+                crdt_cursors_by_relay: HashMap::new(),
+                verified_claims: HashMap::new(),
                 crdt: MailboxCrdtEngine::new(persisted_dev.device_id, now_ms),
                 legacy_outbox: Vec::new(),
             }
         };
 
+        // Migrate single-relay cursors seamlessly without re-pulling old frames
+        if let Some(primary) = config.relay_urls.first() {
+            if persisted_state.mail_cursors_by_relay.is_empty() && persisted_state.mail_cursor > 0 {
+                persisted_state
+                    .mail_cursors_by_relay
+                    .insert(primary.clone(), persisted_state.mail_cursor);
+            }
+            if persisted_state.crdt_cursors_by_relay.is_empty() && persisted_state.crdt_cursor > 0 {
+                persisted_state
+                    .crdt_cursors_by_relay
+                    .insert(primary.clone(), persisted_state.crdt_cursor);
+            }
+        }
+
         let mut client_builder = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(6))
             .timeout(std::time::Duration::from_secs(25));
-        if let Some(ref res_spec) = config.relay_resolve {
+        for res_spec in &config.relay_resolve {
             let parts: Vec<&str> = res_spec.split(':').collect();
             if parts.len() == 3 {
                 if let Ok(sock) =
@@ -211,6 +270,12 @@ impl AppState {
             }
         }
         let http = client_builder.build()?;
+
+        let initial_relays = if config.relay_urls.is_empty() {
+            vec!["http://127.0.0.1:7700".to_string()]
+        } else {
+            config.relay_urls.clone()
+        };
 
         let app = Arc::new(Self {
             config,
@@ -227,8 +292,10 @@ impl AppState {
             mnemonic_tag,
             merkle_root: RwLock::new(None),
             crdt: RwLock::new(persisted_state.crdt),
-            mail_cursor: RwLock::new(persisted_state.mail_cursor),
-            crdt_cursor: RwLock::new(persisted_state.crdt_cursor),
+            known_relays: RwLock::new(initial_relays),
+            verified_claims: RwLock::new(persisted_state.verified_claims),
+            mail_cursors: RwLock::new(persisted_state.mail_cursors_by_relay),
+            crdt_cursors: RwLock::new(persisted_state.crdt_cursors_by_relay),
             contact_passes: RwLock::new(HashMap::new()),
             legacy_outbox: RwLock::new(persisted_state.legacy_outbox),
         });
@@ -236,14 +303,35 @@ impl AppState {
         Ok(app)
     }
 
+    pub async fn active_relays(&self) -> Vec<String> {
+        self.known_relays.read().await.clone()
+    }
+
     pub async fn persist_state(&self) {
         let crdt = self.crdt.read().await.clone();
-        let mail_cursor = *self.mail_cursor.read().await;
-        let crdt_cursor = *self.crdt_cursor.read().await;
+        let mail_cursors_by_relay = self.mail_cursors.read().await.clone();
+        let crdt_cursors_by_relay = self.crdt_cursors.read().await.clone();
+        let verified_claims = self.verified_claims.read().await.clone();
         let legacy_outbox = self.legacy_outbox.read().await.clone();
+        let primary_mail = self
+            .config
+            .relay_urls
+            .first()
+            .and_then(|u| mail_cursors_by_relay.get(u).copied())
+            .unwrap_or(0);
+        let primary_crdt = self
+            .config
+            .relay_urls
+            .first()
+            .and_then(|u| crdt_cursors_by_relay.get(u).copied())
+            .unwrap_or(0);
+
         let snapshot = PersistedSyncState {
-            mail_cursor,
-            crdt_cursor,
+            mail_cursor: primary_mail,
+            crdt_cursor: primary_crdt,
+            mail_cursors_by_relay,
+            crdt_cursors_by_relay,
+            verified_claims,
             crdt,
             legacy_outbox,
         };
@@ -274,78 +362,338 @@ impl AppState {
             }
         };
 
-        let url = format!("{}/api/v1/ledger/claim", self.config.relay_url);
         for attempt in 1..=15 {
-            match self.http.post(&url).json(&claim).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(body) = resp.json::<RelayClaimResponse>().await {
-                        if verify_merkle_proof(
-                            &self.config.address.canonical(),
-                            &body.claim_hash_hex,
-                            &body.proof,
-                        )
-                        .is_ok()
-                        {
-                            *self.merkle_root.write().await = Some(body.proof.root_hex);
-                            info!(
-                                "Registered {} on PoW ledger (mnemonic tag #{})",
-                                self.config.address, self.mnemonic_tag
-                            );
-                            return;
+            let relays = self.active_relays().await;
+            let mut registered_any = false;
+            for relay_url in &relays {
+                let url = format!("{relay_url}/api/v1/ledger/claim");
+                match self.http.post(&url).json(&claim).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(body) = resp.json::<RelayClaimResponse>().await {
+                            if verify_merkle_proof(
+                                &self.config.address.canonical(),
+                                &body.claim_hash_hex,
+                                &body.proof,
+                            )
+                            .is_ok()
+                            {
+                                *self.merkle_root.write().await = Some(body.proof.root_hex);
+                                registered_any = true;
+                            }
                         }
                     }
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let text = resp.text().await.unwrap_or_default();
+                        warn!("ledger claim ({relay_url}) attempt {attempt} status {status}: {text}");
+                    }
+                    Err(e) => {
+                        warn!("ledger claim ({relay_url}) attempt {attempt} waiting: {e}");
+                    }
                 }
-                Ok(resp) => {
-                    let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
-                    warn!("ledger claim attempt {attempt} status {status}: {text}");
-                }
-                Err(e) => {
-                    warn!("ledger claim attempt {attempt} waiting for relay: {e}");
-                }
+            }
+            if registered_any {
+                info!(
+                    "Registered {} on PoW ledger (mnemonic tag #{}, relays={})",
+                    self.config.address,
+                    self.mnemonic_tag,
+                    relays.len()
+                );
+                return;
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     }
 
-    /// Resolves a recipient using 16-bit prefix-bucket k-anonymity + Merkle inclusion proof check.
+    pub async fn refresh_peers(&self) {
+        let current = self.active_relays().await;
+        let mut discovered: Vec<String> = Vec::new();
+        for relay in &current {
+            let url = format!("{relay}/api/v1/peers");
+            if let Ok(resp) = self.http.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<RelayPeersResponse>().await {
+                        for p in body.peers {
+                            let clean = p.trim().trim_end_matches('/').to_string();
+                            if (clean.starts_with("http://") || clean.starts_with("https://"))
+                                && !clean.contains("127.0.0.1")
+                                && !discovered.contains(&clean)
+                            {
+                                discovered.push(clean);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !discovered.is_empty() {
+            let mut w = self.known_relays.write().await;
+            for p in discovered {
+                if w.len() >= MAX_KNOWN_RELAYS {
+                    break;
+                }
+                if !w.contains(&p) {
+                    info!("Discovered peer relay via gossip: {p}");
+                    w.push(p);
+                }
+            }
+        }
+    }
+
+    /// Resolves a recipient using 16-bit prefix-bucket k-anonymity + Merkle inclusion proof check
+    /// + Client-side Key Pinning cache across all known relays.
     pub async fn resolve_k_anon(
         &self,
         target: &FsmpAddress,
     ) -> Result<(NameClaim, EnterprisePolicy), String> {
         let prefix = target.prefix_bucket_hex();
-        let url = format!("{}/api/v1/ledger/bucket/{prefix}", self.config.relay_url);
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("relay lookup failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("ledger lookup error: {}", resp.status()));
-        }
-        let bucket: RelayBucketResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("invalid bucket json: {e}"))?;
-
         let canonical = target.canonical();
-        let entry = bucket
-            .entries
-            .into_iter()
-            .find(|e| e.claim.address == canonical)
-            .ok_or_else(|| format!("address {canonical} not found in ledger"))?;
+        let relays = self.active_relays().await;
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
 
-        entry
-            .claim
-            .verify(self.config.claim_pow_bits)
-            .map_err(|e| format!("claim signature/PoW invalid: {e}"))?;
-        verify_merkle_proof(&entry.claim.address, &entry.claim_hash_hex, &entry.proof)
-            .map_err(|e| format!("Merkle inclusion proof invalid: {e}"))?;
+        let mut any_relay_responded = false;
+        let mut last_err = String::from("no relays configured");
 
-        let policy = EnterprisePolicy::from_policy_tag(&entry.claim.policy_tag)
-            .map_err(|e| format!("invalid enterprise policy: {e}"))?;
-        Ok((entry.claim, policy))
+        for relay in relays {
+            let url = format!("{relay}/api/v1/ledger/bucket/{prefix}");
+            let resp = match self.http.get(&url).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("relay lookup ({relay}) failed: {e}");
+                    continue;
+                }
+            };
+            if !resp.status().is_success() {
+                last_err = format!("ledger lookup ({relay}) error: {}", resp.status());
+                continue;
+            }
+            let bucket: RelayBucketResponse = match resp.json().await {
+                Ok(b) => b,
+                Err(e) => {
+                    last_err = format!("invalid bucket json ({relay}): {e}");
+                    continue;
+                }
+            };
+            any_relay_responded = true;
+
+            let mut target_claim: Option<NameClaim> = None;
+            let mut cache_updated = false;
+            {
+                let mut cache = self.verified_claims.write().await;
+                for entry in bucket.entries {
+                    if entry.claim.verify(self.config.claim_pow_bits).is_err() {
+                        continue;
+                    }
+                    if verify_merkle_proof(&entry.claim.address, &entry.claim_hash_hex, &entry.proof)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if let Some(existing) = cache.get(&entry.claim.address) {
+                        if existing.claim.ed25519_pk_hex != entry.claim.ed25519_pk_hex {
+                            if entry.claim.address == canonical {
+                                return Err(format!(
+                                    "key-pinning mismatch for {canonical}: relay returned differing Ed25519 public key"
+                                ));
+                            }
+                            continue;
+                        }
+                        if entry.claim.epoch >= existing.claim.epoch {
+                            cache.insert(
+                                entry.claim.address.clone(),
+                                CachedVerifiedClaim {
+                                    claim: entry.claim.clone(),
+                                    verified_at_ms: now_ms,
+                                },
+                            );
+                            cache_updated = true;
+                        }
+                    } else {
+                        cache.insert(
+                            entry.claim.address.clone(),
+                            CachedVerifiedClaim {
+                                claim: entry.claim.clone(),
+                                verified_at_ms: now_ms,
+                            },
+                        );
+                        cache_updated = true;
+                    }
+
+                    if entry.claim.address == canonical {
+                        target_claim = Some(entry.claim);
+                    }
+                }
+            }
+            if cache_updated {
+                self.persist_state().await;
+            }
+
+            if let Some(claim) = target_claim {
+                let policy = EnterprisePolicy::from_policy_tag(&claim.policy_tag)
+                    .map_err(|e| format!("invalid enterprise policy: {e}"))?;
+                return Ok((claim, policy));
+            }
+        }
+
+        // Offline / relay-outage fallback to locally pinned client key cache
+        if !any_relay_responded {
+            let cached = self.verified_claims.read().await.get(&canonical).cloned();
+            if let Some(c) = cached {
+                let policy = EnterprisePolicy::from_policy_tag(&c.claim.policy_tag)
+                    .map_err(|e| format!("invalid cached policy: {e}"))?;
+                warn!("Using client-side pinned key cache for {canonical} (all relays offline)");
+                return Ok((c.claim, policy));
+            }
+            return Err(last_err);
+        }
+
+        Err(format!("address {canonical} not found in ledger"))
+    }
+
+    fn local_attachment_path(&self, k_blob: &[u8; 32]) -> PathBuf {
+        let id = hex::encode(blake3::hash(k_blob).as_bytes());
+        self.config.data_dir.join("attachments").join(format!("{id}.enc"))
+    }
+
+    pub fn save_local_attachment(&self, k_blob: &[u8; 32], plaintext: &[u8]) -> Result<(), String> {
+        let path = self.local_attachment_path(k_blob);
+        if path.exists() {
+            return Ok(());
+        }
+        let mut nonce = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let cipher = XChaCha20Poly1305::new((&self.sync_key).into());
+        let ct = cipher
+            .encrypt(XNonce::from_slice(&nonce), plaintext)
+            .map_err(|_| "local attachment encryption failed".to_string())?;
+        let mut out = Vec::with_capacity(24 + ct.len());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        let tmp = path.with_extension("enc.tmp");
+        std::fs::write(&tmp, out).map_err(|e| format!("write attachment cache failed: {e}"))?;
+        std::fs::rename(tmp, path).map_err(|e| format!("rename attachment cache failed: {e}"))?;
+        Ok(())
+    }
+
+    fn read_local_attachment(&self, k_blob: &[u8; 32]) -> Option<Vec<u8>> {
+        let path = self.local_attachment_path(k_blob);
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() < 24 {
+            return None;
+        }
+        let cipher = XChaCha20Poly1305::new((&self.sync_key).into());
+        cipher
+            .decrypt(XNonce::from_slice(&bytes[..24]), &bytes[24..])
+            .ok()
+    }
+
+    pub async fn fetch_blob_chunks_any_relay(&self, locators: &[String]) -> Result<Vec<Vec<u8>>, String> {
+        let relays = self.active_relays().await;
+        let mut chunks = Vec::with_capacity(locators.len());
+        for loc in locators {
+            let mut got: Option<Vec<u8>> = None;
+            for relay in &relays {
+                let url = format!("{relay}/api/v1/blobs/{loc}");
+                if let Ok(r) = self.http.get(&url).send().await {
+                    if r.status().is_success() {
+                        if let Ok(bytes) = r.bytes().await {
+                            got = Some(bytes.to_vec());
+                            break;
+                        }
+                    }
+                }
+            }
+            match got {
+                Some(c) => chunks.push(c),
+                None => return Err(format!("blob locator {loc} unavailable on relays")),
+            }
+        }
+        Ok(chunks)
+    }
+
+    pub async fn load_attachment_bytes(&self, meta: &StoredAttachmentMeta) -> Result<Vec<u8>, String> {
+        if let Some(cached) = self.read_local_attachment(&meta.k_blob) {
+            return Ok(cached);
+        }
+        let chunks = self.fetch_blob_chunks_any_relay(&meta.locators).await?;
+        let plain = fsmp_wire::decrypt_blob_chunks(&meta.k_blob, &chunks)
+            .map_err(|e| format!("blob decrypt failed: {e}"))?;
+        let _ = self.save_local_attachment(&meta.k_blob, &plain);
+        Ok(plain)
+    }
+
+    pub async fn shred_message_and_attachments(&self, msg_id: String) -> Result<(), String> {
+        let k_blobs: Vec<[u8; 32]> = {
+            let crdt = self.crdt.read().await;
+            crdt.messages
+                .get(&msg_id)
+                .map(|m| m.attachments.iter().map(|a| a.k_blob).collect())
+                .unwrap_or_default()
+        };
+        for kb in k_blobs {
+            let _ = std::fs::remove_file(self.local_attachment_path(&kb));
+        }
+        self.apply_and_broadcast_mutation(CrdtMutation::ShredMessage { msg_id })
+            .await
+    }
+
+    async fn upload_blob_chunk_fanout(&self, loc: &[u8; 32], chunk: &[u8]) -> Result<String, String> {
+        let nonce = mine_blob_stamp(loc, self.config.stamp_pow_bits);
+        let loc_hex = hex::encode(loc);
+        let relays = self.active_relays().await;
+        let mut successes = 0usize;
+        let mut last_err = String::from("no relays available for blob upload");
+
+        for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
+            match self
+                .http
+                .post(format!("{relay}/api/v1/blobs"))
+                .header("X-FSMP-Blob-Nonce", nonce.to_string())
+                .body(chunk.to_vec())
+                .send()
+                .await
+            {
+                Ok(res) if res.status().is_success() => successes += 1,
+                Ok(res) => last_err = format!("blob upload rejected ({relay}): {}", res.status()),
+                Err(e) => last_err = format!("blob upload failed ({relay}): {e}"),
+            }
+        }
+        if successes == 0 {
+            return Err(last_err);
+        }
+        Ok(loc_hex)
+    }
+
+    pub async fn post_frame(&self, frame: &[u8; FRAME_SIZE]) -> Result<(), String> {
+        let relays = self.active_relays().await;
+        let mut successes = 0usize;
+        let mut last_err = String::from("no relays available");
+
+        for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
+            match self
+                .http
+                .post(format!("{relay}/api/v1/relay/frame"))
+                .header("Content-Type", "application/octet-stream")
+                .body(frame.to_vec())
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => successes += 1,
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    last_err = format!("relay ({relay}) rejected frame ({status}): {text}");
+                }
+                Err(e) => {
+                    last_err = format!("relay post ({relay}) failed: {e}");
+                }
+            }
+        }
+
+        if successes == 0 {
+            return Err(last_err);
+        }
+        Ok(())
     }
 
     pub async fn send_message(
@@ -353,6 +701,18 @@ impl AppState {
         raw_recipient: &str,
         subject: &str,
         body_markdown: &str,
+        auth_mode: AuthMode,
+    ) -> Result<StoredMessage, String> {
+        self.send_message_with_attachments(raw_recipient, subject, body_markdown, Vec::new(), auth_mode)
+            .await
+    }
+
+    pub async fn send_message_with_attachments(
+        &self,
+        raw_recipient: &str,
+        subject: &str,
+        body_markdown: &str,
+        outgoing_attachments: Vec<OutgoingAttachment>,
         auth_mode: AuthMode,
     ) -> Result<StoredMessage, String> {
         let route = parse_bridge_recipient(raw_recipient).map_err(|e| e.to_string())?;
@@ -389,6 +749,7 @@ impl AppState {
                     labels: BTreeSet::new(),
                     legacy_downgraded: true,
                     shredded: false,
+                    attachments: Vec::new(),
                 };
                 self.apply_and_broadcast_mutation(CrdtMutation::RecordMessage {
                     msg: stored.clone(),
@@ -408,19 +769,51 @@ impl AppState {
                     .try_into()
                     .map_err(|_| "invalid mailbox tag len".to_string())?;
 
-                // Generate and pre-register a single-use Blind Contact Pass for Bob's reply
+                // Pre-register a single-use Blind Contact Pass across active relays
                 let mut reply_pass = [0u8; 32];
                 rand::thread_rng().fill_bytes(&mut reply_pass);
                 let reply_commit = hex::encode(blake3::hash(&reply_pass).as_bytes());
-                let _ = self
-                    .http
-                    .post(format!("{}/api/v1/passes/register", self.config.relay_url))
-                    .json(&serde_json::json!({
-                        "mailboxTagHex": hex::encode(self.mailbox_tag),
-                        "commitmentsHex": [reply_commit],
-                    }))
-                    .send()
-                    .await;
+                let relays = self.active_relays().await;
+                let pass_body = serde_json::json!({
+                    "mailboxTagHex": hex::encode(self.mailbox_tag),
+                    "commitmentsHex": [reply_commit],
+                });
+                for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
+                    let _ = self
+                        .http
+                        .post(format!("{relay}/api/v1/passes/register"))
+                        .json(&pass_body)
+                        .send()
+                        .await;
+                }
+
+                // Encrypt real attachments into PADMÉ 256 KiB blind blob chunks
+                let mut wire_attachments = Vec::with_capacity(outgoing_attachments.len());
+                let mut stored_attachments = Vec::with_capacity(outgoing_attachments.len());
+                for att in outgoing_attachments {
+                    let (k_blob, chunks) =
+                        fsmp_wire::encrypt_blob_chunks(&att.data).map_err(|e| e.to_string())?;
+                    self.save_local_attachment(&k_blob, &att.data)?;
+                    let mut locators = Vec::with_capacity(chunks.len());
+                    for (loc, chunk) in chunks {
+                        let loc_hex = self.upload_blob_chunk_fanout(&loc, &chunk).await?;
+                        locators.push(loc_hex);
+                    }
+                    wire_attachments.push(fsmp_wire::AttachmentPointer {
+                        filename: att.filename.clone(),
+                        mime_type: att.mime_type.clone(),
+                        real_size: att.data.len() as u64,
+                        k_blob,
+                        locators: locators.clone(),
+                    });
+                    stored_attachments.push(StoredAttachmentMeta {
+                        filename: att.filename,
+                        mime_type: att.mime_type,
+                        real_size: att.data.len() as u64,
+                        k_blob,
+                        locators,
+                    });
+                }
 
                 let mut env_content = EnvelopeContent {
                     msg_id: msg_id.clone(),
@@ -433,7 +826,7 @@ impl AppState {
                     subject: subject.to_string(),
                     body_markdown: body_markdown.to_string(),
                     reply_pass_token: Some(reply_pass),
-                    attachments: Vec::new(),
+                    attachments: wire_attachments,
                     compliance_audited: false,
                     compliance_notice: None,
                 };
@@ -448,36 +841,26 @@ impl AppState {
                 )
                 .map_err(|e| e.to_string())?;
 
-                let mut frame_kind = FrameKind::MailEnvelope;
-                // Automatically offload oversized payloads into PADMÉ 256 KiB blind blob chunks
-                if sealed.len() > MAX_INLINE_CIPHERTEXT {
+                // Offload oversized body text into a sentinel PADMÉ blind blob if needed
+                if sealed.len() > MAX_INLINE_CIPHERTEXT && !body_markdown.is_empty() {
                     let (k_blob, chunks) = fsmp_wire::encrypt_blob_chunks(body_markdown.as_bytes())
                         .map_err(|e| e.to_string())?;
                     let mut locators = Vec::with_capacity(chunks.len());
                     for (loc, chunk) in chunks {
-                        let nonce = mine_blob_stamp(&loc, self.config.stamp_pow_bits);
-                        let loc_hex = hex::encode(loc);
-                        let res = self
-                            .http
-                            .post(format!("{}/api/v1/blobs", self.config.relay_url))
-                            .header("X-FSMP-Blob-Nonce", nonce.to_string())
-                            .body(chunk)
-                            .send()
-                            .await
-                            .map_err(|e| format!("blob upload failed: {e}"))?;
-                        if !res.status().is_success() {
-                            return Err(format!("blob upload rejected: {}", res.status()));
-                        }
+                        let loc_hex = self.upload_blob_chunk_fanout(&loc, &chunk).await?;
                         locators.push(loc_hex);
                     }
                     env_content.body_markdown = String::new();
-                    env_content.attachments.push(fsmp_wire::AttachmentPointer {
-                        filename: "body.md".to_string(),
-                        mime_type: "text/markdown".to_string(),
-                        real_size: body_markdown.len() as u64,
-                        k_blob,
-                        locators,
-                    });
+                    env_content.attachments.insert(
+                        0,
+                        fsmp_wire::AttachmentPointer {
+                            filename: "__fsmp_body__.md".to_string(),
+                            mime_type: SENTINEL_BODY_MIME.to_string(),
+                            real_size: body_markdown.len() as u64,
+                            k_blob,
+                            locators,
+                        },
+                    );
                     sealed = seal_envelope(
                         env_content.clone(),
                         auth_mode,
@@ -487,10 +870,14 @@ impl AppState {
                         &policy,
                     )
                     .map_err(|e| e.to_string())?;
-                    frame_kind = FrameKind::BlobManifest;
                 }
 
-                // Use stored single-use Blind Contact Pass if available, otherwise Micro-PoW stamp
+                let frame_kind = if env_content.attachments.is_empty() {
+                    FrameKind::MailEnvelope
+                } else {
+                    FrameKind::BlobManifest
+                };
+
                 let maybe_pass = {
                     let mut passes = self.contact_passes.write().await;
                     passes
@@ -528,6 +915,7 @@ impl AppState {
                     labels: BTreeSet::new(),
                     legacy_downgraded: false,
                     shredded: false,
+                    attachments: stored_attachments,
                 };
                 self.apply_and_broadcast_mutation(CrdtMutation::RecordMessage {
                     msg: stored.clone(),
@@ -536,23 +924,6 @@ impl AppState {
                 Ok(stored)
             }
         }
-    }
-
-    pub async fn post_frame(&self, frame: &[u8; FRAME_SIZE]) -> Result<(), String> {
-        let resp = self
-            .http
-            .post(format!("{}/api/v1/relay/frame", self.config.relay_url))
-            .header("Content-Type", "application/octet-stream")
-            .body(frame.to_vec())
-            .send()
-            .await
-            .map_err(|e| format!("relay post failed: {e}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("relay rejected frame ({status}): {text}"));
-        }
-        Ok(())
     }
 
     pub async fn apply_and_broadcast_mutation(&self, mutation: CrdtMutation) -> Result<(), String> {
@@ -588,145 +959,173 @@ impl AppState {
     }
 
     async fn poll_mail_queue(&self) {
-        let after = *self.mail_cursor.read().await;
-        let url = format!(
-            "{}/api/v1/relay/pull/{}?after={after}",
-            self.config.relay_url,
-            hex::encode(self.mailbox_tag)
-        );
-        let Ok(resp) = self.http.get(&url).send().await else {
-            return;
-        };
-        let Ok(pull) = resp.json::<RelayPullResponse>().await else {
-            return;
-        };
-
+        let relays = self.active_relays().await;
+        let tag_hex = hex::encode(self.mailbox_tag);
         let mut updated = false;
-        for f in pull.frames {
-            let Ok(raw) = B64.decode(&f.data_base64) else {
+
+        for relay in relays {
+            let after = {
+                let r = self.mail_cursors.read().await;
+                r.get(&relay).copied().unwrap_or(0)
+            };
+            let url = format!("{relay}/api/v1/relay/pull/{tag_hex}?after={after}");
+            let Ok(resp) = self.http.get(&url).send().await else {
                 continue;
             };
-            let Ok((kind, _, payload)) = unpack_fixed_frame(&raw) else {
-                continue;
-            };
-            if !matches!(kind, FrameKind::MailEnvelope | FrameKind::BlobManifest) {
-                continue;
-            }
-            let Ok((authed, _)) = open_envelope(&payload, &self.xwing_kp) else {
+            let Ok(pull) = resp.json::<RelayPullResponse>().await else {
                 continue;
             };
 
-            let mut body_text = authed.content.body_markdown.clone();
-            if body_text.is_empty() && !authed.content.attachments.is_empty() {
-                let att = &authed.content.attachments[0];
-                let mut chunks = Vec::new();
-                for loc in &att.locators {
-                    if let Ok(r) = self
-                        .http
-                        .get(format!("{}/api/v1/blobs/{loc}", self.config.relay_url))
-                        .send()
-                        .await
-                    {
-                        if let Ok(bytes) = r.bytes().await {
-                            chunks.push(bytes.to_vec());
-                        }
-                    }
-                }
-                if chunks.len() == att.locators.len() {
-                    if let Ok(plain) = fsmp_wire::decrypt_blob_chunks(&att.k_blob, &chunks) {
-                        body_text = String::from_utf8_lossy(&plain).to_string();
-                    }
-                }
-            }
-
-            if let Some(pass) = authed.content.reply_pass_token {
-                let mut map = self.contact_passes.write().await;
-                map.entry(authed.content.sender_address.clone())
-                    .or_default()
-                    .push(pass);
-            }
-
-            // Skip recording if another of our own devices already recorded this msg_id
-            let already_known = {
-                let crdt = self.crdt.read().await;
-                crdt.messages.contains_key(&authed.content.msg_id)
-                    || crdt.shredded_ids.contains(&authed.content.msg_id)
-            };
-
-            if !already_known {
-                let stored = StoredMessage {
-                    msg_id: authed.content.msg_id,
-                    thread_id: authed.content.thread_id,
-                    from: authed.content.sender_address,
-                    to: authed.content.recipient_address,
-                    subject: authed.content.subject,
-                    body_markdown: body_text,
-                    sent_at_utc: authed.content.sent_at_utc,
-                    auth_mode: authed.auth_mode,
-                    compliance_audited: authed.content.compliance_audited,
-                    compliance_notice: authed.content.compliance_notice,
-                    folder: Folder::Inbox,
-                    read: false,
-                    starred: false,
-                    labels: BTreeSet::new(),
-                    legacy_downgraded: false,
-                    shredded: false,
+            for f in pull.frames {
+                let Ok(raw) = B64.decode(&f.data_base64) else {
+                    continue;
                 };
-                let _ = self
-                    .apply_and_broadcast_mutation(CrdtMutation::RecordMessage { msg: stored })
-                    .await;
+                let Ok((kind, _, payload)) = unpack_fixed_frame(&raw) else {
+                    continue;
+                };
+                if !matches!(kind, FrameKind::MailEnvelope | FrameKind::BlobManifest) {
+                    continue;
+                }
+                let Ok((authed, _)) = open_envelope(&payload, &self.xwing_kp) else {
+                    continue;
+                };
+
+                let mut body_text = authed.content.body_markdown.clone();
+                let mut stored_attachments = Vec::new();
+
+                for att in &authed.content.attachments {
+                    let is_sentinel_body = att.mime_type == SENTINEL_BODY_MIME
+                        || (body_text.is_empty()
+                            && att.filename == "body.md"
+                            && att.mime_type == "text/markdown");
+
+                    if is_sentinel_body {
+                        if let Ok(chunks) = self.fetch_blob_chunks_any_relay(&att.locators).await {
+                            if let Ok(plain) = fsmp_wire::decrypt_blob_chunks(&att.k_blob, &chunks) {
+                                body_text = String::from_utf8_lossy(&plain).to_string();
+                            }
+                        }
+                    } else {
+                        let meta = StoredAttachmentMeta {
+                            filename: att.filename.clone(),
+                            mime_type: att.mime_type.clone(),
+                            real_size: att.real_size,
+                            k_blob: att.k_blob,
+                            locators: att.locators.clone(),
+                        };
+                        // Proactively cache decrypted attachments locally up to 20 MiB
+                        if meta.real_size <= 20 * 1024 * 1024 {
+                            if let Err(e) = self.load_attachment_bytes(&meta).await {
+                                warn!("Failed pre-fetching attachment {}: {e}", meta.filename);
+                            }
+                        }
+                        stored_attachments.push(meta);
+                    }
+                }
+
+                if let Some(pass) = authed.content.reply_pass_token {
+                    let mut map = self.contact_passes.write().await;
+                    map.entry(authed.content.sender_address.clone())
+                        .or_default()
+                        .push(pass);
+                }
+
+                // Deduplicate both multi-relay fan-out copies and CRDT multi-device sync
+                let already_known = {
+                    let crdt = self.crdt.read().await;
+                    crdt.messages.contains_key(&authed.content.msg_id)
+                        || crdt.shredded_ids.contains(&authed.content.msg_id)
+                };
+
+                if !already_known {
+                    let stored = StoredMessage {
+                        msg_id: authed.content.msg_id,
+                        thread_id: authed.content.thread_id,
+                        from: authed.content.sender_address,
+                        to: authed.content.recipient_address,
+                        subject: authed.content.subject,
+                        body_markdown: body_text,
+                        sent_at_utc: authed.content.sent_at_utc,
+                        auth_mode: authed.auth_mode,
+                        compliance_audited: authed.content.compliance_audited,
+                        compliance_notice: authed.content.compliance_notice,
+                        folder: Folder::Inbox,
+                        read: false,
+                        starred: false,
+                        labels: BTreeSet::new(),
+                        legacy_downgraded: false,
+                        shredded: false,
+                        attachments: stored_attachments,
+                    };
+                    let _ = self
+                        .apply_and_broadcast_mutation(CrdtMutation::RecordMessage { msg: stored })
+                        .await;
+                    updated = true;
+                }
+            }
+
+            if pull.next_cursor > after {
+                self.mail_cursors
+                    .write()
+                    .await
+                    .insert(relay, pull.next_cursor);
                 updated = true;
             }
         }
 
-        if pull.next_cursor > after {
-            *self.mail_cursor.write().await = pull.next_cursor;
-            updated = true;
-        }
         if updated {
             self.persist_state().await;
         }
     }
 
     async fn poll_crdt_queue(&self) {
-        let after = *self.crdt_cursor.read().await;
-        let url = format!(
-            "{}/api/v1/relay/pull/{}?after={after}",
-            self.config.relay_url,
-            hex::encode(self.crdt_sync_tag)
-        );
-        let Ok(resp) = self.http.get(&url).send().await else {
-            return;
-        };
-        let Ok(pull) = resp.json::<RelayPullResponse>().await else {
-            return;
-        };
-
+        let relays = self.active_relays().await;
+        let tag_hex = hex::encode(self.crdt_sync_tag);
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let mut applied_any = false;
-        for f in pull.frames {
-            let Ok(raw) = B64.decode(&f.data_base64) else {
+
+        for relay in relays {
+            let after = {
+                let r = self.crdt_cursors.read().await;
+                r.get(&relay).copied().unwrap_or(0)
+            };
+            let url = format!("{relay}/api/v1/relay/pull/{tag_hex}?after={after}");
+            let Ok(resp) = self.http.get(&url).send().await else {
                 continue;
             };
-            let Ok((kind, _, payload)) = unpack_fixed_frame(&raw) else {
+            let Ok(pull) = resp.json::<RelayPullResponse>().await else {
                 continue;
             };
-            if kind != FrameKind::CrdtSync {
-                continue;
+
+            for f in pull.frames {
+                let Ok(raw) = B64.decode(&f.data_base64) else {
+                    continue;
+                };
+                let Ok((kind, _, payload)) = unpack_fixed_frame(&raw) else {
+                    continue;
+                };
+                if kind != FrameKind::CrdtSync {
+                    continue;
+                }
+                let Ok(op) = ciborium::de::from_reader::<EncryptedCrdtOp, _>(payload.as_slice())
+                else {
+                    continue;
+                };
+                let mut crdt = self.crdt.write().await;
+                if let Ok(true) = crdt.apply_remote_op(op, now_ms, &self.sync_key) {
+                    applied_any = true;
+                }
             }
-            let Ok(op) = ciborium::de::from_reader::<EncryptedCrdtOp, _>(payload.as_slice()) else {
-                continue;
-            };
-            let mut crdt = self.crdt.write().await;
-            if let Ok(true) = crdt.apply_remote_op(op, now_ms, &self.sync_key) {
+
+            if pull.next_cursor > after {
+                self.crdt_cursors
+                    .write()
+                    .await
+                    .insert(relay, pull.next_cursor);
                 applied_any = true;
             }
         }
 
-        if pull.next_cursor > after {
-            *self.crdt_cursor.write().await = pull.next_cursor;
-            applied_any = true;
-        }
         if applied_any {
             self.persist_state().await;
         }

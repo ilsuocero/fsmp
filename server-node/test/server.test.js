@@ -234,3 +234,82 @@ test('FSMP Relay: PoW claim, Merkle proof, 16-bit bucket, 4096B frames, blind pa
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('FSMP Relay Federation: multi-relay ledger gossip & TTL/quota garbage collection', async () => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-relay-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-relay-b-'));
+
+  const relayA = createFsmpRelayServer({
+    dataDir: dirA,
+    claimPowBits: 10,
+    stampPowBits: 10,
+    maxFramesPerMailbox: 2,
+  });
+  await new Promise((resolve) => relayA.server.listen(0, '127.0.0.1', resolve));
+  const urlA = `http://127.0.0.1:${relayA.server.address().port}`;
+
+  const relayB = createFsmpRelayServer({
+    dataDir: dirB,
+    claimPowBits: 10,
+    stampPowBits: 10,
+    peers: [urlA],
+  });
+  await new Promise((resolve) => relayB.server.listen(0, '127.0.0.1', resolve));
+  const urlB = `http://127.0.0.1:${relayB.server.address().port}`;
+
+  try {
+    // Announce relayB to relayA -> bidirectional gossip active
+    const annRes = await fetch(`${urlA}/api/v1/peers/announce`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: urlB }),
+    });
+    assert.equal(annRes.status, 200);
+
+    // Register a claim only on relayA
+    const carol = mineClaim('p:carol', 10);
+    const claimRes = await fetch(`${urlA}/api/v1/ledger/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(carol.claim),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson = await claimRes.json();
+
+    // Sync relayB from relayA and verify identical Merkle root & proof
+    await relayB.syncWithPeersOnce();
+    const resolveB = await fetch(`${urlB}/api/v1/ledger/resolve/p:carol`);
+    assert.equal(resolveB.status, 200);
+    const resolveJson = await resolveB.json();
+    assert.equal(resolveJson.merkleRoot, claimJson.merkleRoot);
+    assert.equal(verifyMerkleProof('p:carol', resolveJson.claimHashHex, resolveJson.proof), true);
+
+    // Verify maxFramesPerMailbox=2 caps queue and deletes evicted .bin file
+    for (let i = 1; i <= 3; i++) {
+      const f = buildFrame({
+        kind: 0x01,
+        mailboxTag: carol.mailboxTag,
+        payloadText: `msg-${i}`,
+        stampBits: 10,
+      });
+      const r = await fetch(`${urlA}/api/v1/relay/frame`, { method: 'POST', body: f });
+      assert.equal(r.status, 202);
+    }
+    const pullAfterCap = await (
+      await fetch(`${urlA}/api/v1/relay/pull/${bytesToHex(carol.mailboxTag)}`)
+    ).json();
+    assert.equal(pullAfterCap.frames.length, 2);
+    assert.equal(fs.readdirSync(path.join(dirA, 'frames')).length, 2);
+
+    // Verify pruneExpired cleans up expired frames once CoarseTtlDay has passed
+    const futureMs = Date.now() + 20 * 86_400_000;
+    const pruned = relayA.storage.pruneExpired(futureMs);
+    assert.equal(pruned.expiredFrames, 2);
+    assert.equal(fs.readdirSync(path.join(dirA, 'frames')).length, 0);
+  } finally {
+    await new Promise((resolve) => relayB.server.close(resolve));
+    await new Promise((resolve) => relayA.server.close(resolve));
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});

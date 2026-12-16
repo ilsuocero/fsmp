@@ -1,5 +1,8 @@
+use crate::smtp::parse_rfc5322_full_bytes;
 use crate::state::AppState;
-use chrono::Utc;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use chrono::{DateTime, Utc};
 use fsmp_crdt::{CrdtMutation, Folder, StoredMessage};
 use fsmp_identity::{parse_bridge_recipient, FsmpAddress, RouteTarget};
 use fsmp_wire::AuthMode;
@@ -63,7 +66,51 @@ async fn folder_messages(state: &AppState, folder: Folder) -> Vec<(u32, StoredMe
         .collect()
 }
 
-fn format_rfc5322(msg: &StoredMessage) -> String {
+struct PreparedMimePart {
+    mime_headers: Vec<u8>,
+    body: Vec<u8>,
+}
+
+struct PreparedMimeMessage {
+    full_rfc5322: Vec<u8>,
+    headers_crlf: Vec<u8>,
+    body_full: Vec<u8>,
+    bodystructure: String,
+    parts: Vec<PreparedMimePart>,
+}
+
+fn wrap_base64_76(bytes: &[u8]) -> Vec<u8> {
+    let raw = B64.encode(bytes);
+    let mut out = Vec::with_capacity(raw.len() + (raw.len() / 76) * 2 + 4);
+    for chunk in raw.as_bytes().chunks(76) {
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\r\n");
+    }
+    if out.is_empty() {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+fn imap_quote(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ");
+    format!("\"{escaped}\"")
+}
+
+fn format_imap_internaldate(rfc3339: &str) -> String {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(rfc3339) {
+        return dt.format("%d-%b-%Y %H:%M:%S %z").to_string();
+    }
+    "16-Dec-2026 12:00:00 +0000".to_string()
+}
+
+fn build_prepared_mime_with_resolver(
+    msg: &StoredMessage,
+    resolved_attachments: Vec<Vec<u8>>,
+) -> PreparedMimeMessage {
     let from_bridge = FsmpAddress::parse(&msg.from)
         .map(|a| a.to_bridge_email())
         .unwrap_or_else(|_| msg.from.clone());
@@ -74,14 +121,153 @@ fn format_rfc5322(msg: &StoredMessage) -> String {
         AuthMode::SignedPecGrade => "SignedPecGrade",
         AuthMode::DeniableConfidential => "DeniableConfidential",
     };
-    let mut out = format!(
-        "From: {from_bridge}\r\nTo: {to_bridge}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: <{}@fsmp>\r\nX-FSMP-Sender: {}\r\nX-FSMP-Auth: {auth_hdr}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
-        msg.subject, msg.sent_at_utc, msg.msg_id, msg.from, msg.body_markdown
-    );
+
+    let mut hdr = String::new();
     if let Some(notice) = &msg.compliance_notice {
-        out = format!("X-FSMP-Compliance: {notice}\r\n{out}");
+        hdr.push_str(&format!("X-FSMP-Compliance: {notice}\r\n"));
     }
-    out
+    hdr.push_str(&format!(
+        "From: {from_bridge}\r\n\
+To: {to_bridge}\r\n\
+Subject: {}\r\n\
+Date: {}\r\n\
+Message-ID: <{}@fsmp>\r\n\
+MIME-Version: 1.0\r\n\
+X-FSMP-Sender: {}\r\n\
+X-FSMP-Auth: {auth_hdr}\r\n",
+        msg.subject.replace(['\r', '\n'], " "),
+        msg.sent_at_utc,
+        msg.msg_id,
+        msg.from
+    ));
+
+    let text_body_crlf = format!("{}\r\n", msg.body_markdown.replace("\r\n", "\n").replace('\n', "\r\n"));
+    let text_lines = text_body_crlf.matches('\n').count().max(1);
+
+    if msg.attachments.is_empty() {
+        hdr.push_str("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n");
+        let headers_crlf = hdr.into_bytes();
+        let body_full = text_body_crlf.into_bytes();
+        let mut full = Vec::with_capacity(headers_crlf.len() + body_full.len());
+        full.extend_from_slice(&headers_crlf);
+        full.extend_from_slice(&body_full);
+
+        let bodystructure = format!(
+            "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\") NIL NIL \"8BIT\" {} {} NIL NIL NIL)",
+            body_full.len(),
+            text_lines
+        );
+        return PreparedMimeMessage {
+            full_rfc5322: full,
+            headers_crlf: headers_crlf.clone(),
+            body_full: body_full.clone(),
+            bodystructure,
+            parts: vec![PreparedMimePart {
+                mime_headers: headers_crlf,
+                body: body_full,
+            }],
+        };
+    }
+
+    let boundary = format!("----FSMP-MIXED-{}", &msg.msg_id.replace('-', "")[..16.min(msg.msg_id.len())]);
+    hdr.push_str(&format!(
+        "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+    ));
+    let headers_crlf = hdr.into_bytes();
+
+    let mut parts = Vec::with_capacity(1 + msg.attachments.len());
+    let mut part1_hdrs = b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+    let part1_body = text_body_crlf.into_bytes();
+    let p1_bs = format!(
+        "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\") NIL NIL \"8BIT\" {} {} NIL NIL NIL)",
+        part1_body.len(),
+        text_lines
+    );
+    parts.push(PreparedMimePart {
+        mime_headers: std::mem::take(&mut part1_hdrs),
+        body: part1_body,
+    });
+
+    let mut att_bs = Vec::with_capacity(msg.attachments.len());
+    for (idx, meta) in msg.attachments.iter().enumerate() {
+        let raw_bytes = resolved_attachments.get(idx).cloned().unwrap_or_default();
+        let b64_body = wrap_base64_76(&raw_bytes);
+        let safe_name = meta.filename.replace(['\r', '\n', '"'], "_");
+        let part_hdrs = format!(
+            "Content-Type: {}; name=\"{safe_name}\"\r\n\
+Content-Disposition: attachment; filename=\"{safe_name}\"; size={}\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n",
+            meta.mime_type,
+            meta.real_size
+        )
+        .into_bytes();
+
+        let (m_type, m_sub) = meta
+            .mime_type
+            .split_once('/')
+            .unwrap_or(("application", "octet-stream"));
+        let type_up = imap_quote(&m_type.to_ascii_uppercase());
+        let sub_up = imap_quote(&m_sub.to_ascii_uppercase());
+        let name_q = imap_quote(&safe_name);
+        let real_sz_q = imap_quote(&meta.real_size.to_string());
+
+        let item_bs = if m_type.eq_ignore_ascii_case("text") {
+            let b64_lines = b64_body.iter().filter(|&&b| b == b'\n').count().max(1);
+            format!(
+                "({type_up} {sub_up} (\"NAME\" {name_q}) NIL NIL \"BASE64\" {} {b64_lines} NIL (\"ATTACHMENT\" (\"FILENAME\" {name_q} \"SIZE\" {real_sz_q})) NIL)",
+                b64_body.len()
+            )
+        } else {
+            format!(
+                "({type_up} {sub_up} (\"NAME\" {name_q}) NIL NIL \"BASE64\" {} NIL (\"ATTACHMENT\" (\"FILENAME\" {name_q} \"SIZE\" {real_sz_q})) NIL)",
+                b64_body.len()
+            )
+        };
+        att_bs.push(item_bs);
+        parts.push(PreparedMimePart {
+            mime_headers: part_hdrs,
+            body: b64_body,
+        });
+    }
+
+    let mut body_full = Vec::new();
+    for p in &parts {
+        body_full.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body_full.extend_from_slice(&p.mime_headers);
+        body_full.extend_from_slice(&p.body);
+        if !body_full.ends_with(b"\r\n") {
+            body_full.extend_from_slice(b"\r\n");
+        }
+    }
+    body_full.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let mut full_rfc5322 = Vec::with_capacity(headers_crlf.len() + body_full.len());
+    full_rfc5322.extend_from_slice(&headers_crlf);
+    full_rfc5322.extend_from_slice(&body_full);
+
+    let bodystructure = format!(
+        "({}{} \"MIXED\" (\"BOUNDARY\" {}) NIL NIL)",
+        p1_bs,
+        att_bs.join(""),
+        imap_quote(&boundary)
+    );
+
+    PreparedMimeMessage {
+        full_rfc5322,
+        headers_crlf,
+        body_full,
+        bodystructure,
+        parts,
+    }
+}
+
+async fn build_mime_message(state: &AppState, msg: &StoredMessage) -> PreparedMimeMessage {
+    let mut resolved = Vec::with_capacity(msg.attachments.len());
+    for att in &msg.attachments {
+        let data = state.load_attachment_bytes(att).await.unwrap_or_default();
+        resolved.push(data);
+    }
+    build_prepared_mime_with_resolver(msg, resolved)
 }
 
 fn flags_string(msg: &StoredMessage) -> String {
@@ -99,6 +285,73 @@ fn flags_string(msg: &StoredMessage) -> String {
         f.push("\\Draft");
     }
     f.join(" ")
+}
+
+fn extract_partial_range(section_tail: &str) -> Option<(usize, usize)> {
+    let lt = section_tail.find('<')?;
+    let gt = section_tail[lt + 1..].find('>')?;
+    let inside = &section_tail[lt + 1..lt + 1 + gt];
+    let (a, b) = inside.split_once('.')?;
+    let start = a.parse::<usize>().ok()?;
+    let len = b.parse::<usize>().ok()?;
+    Some((start, len))
+}
+
+fn append_literal_field(buf: &mut Vec<u8>, label: &str, data: &[u8]) {
+    buf.extend_from_slice(format!("{label} {{{}}}\r\n", data.len()).as_bytes());
+    buf.extend_from_slice(data);
+}
+
+fn has_rfc822_body_request(what_upper: &str) -> bool {
+    // Match standalone RFC822 token without matching RFC822.SIZE
+    let mut idx = 0;
+    let bytes = what_upper.as_bytes();
+    while let Some(rel) = what_upper[idx..].find("RFC822") {
+        let pos = idx + rel;
+        let after = pos + 6;
+        let next_is_dot_size = what_upper[after..].starts_with(".SIZE");
+        if !next_is_dot_size {
+            return true;
+        }
+        idx = after;
+        if idx >= bytes.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn find_body_requests(what_upper: &str) -> Vec<String> {
+    let mut specs = Vec::new();
+    let mut idx = 0;
+    while idx < what_upper.len() {
+        let Some(rel) = what_upper[idx..].find("BODY") else {
+            break;
+        };
+        let pos = idx + rel;
+        if what_upper[pos..].starts_with("BODYSTRUCTURE") {
+            idx = pos + "BODYSTRUCTURE".len();
+            continue;
+        }
+        let after_body = &what_upper[pos + 4..];
+        let after_peek = after_body.strip_prefix(".PEEK").unwrap_or(after_body);
+        if let Some(open_b) = after_peek.strip_prefix('[') {
+            if let Some(close_b) = open_b.find(']') {
+                let mut end = close_b + 1;
+                let rem = &open_b[close_b + 1..];
+                if rem.starts_with('<') {
+                    if let Some(gt) = rem.find('>') {
+                        end += gt + 1;
+                    }
+                }
+                specs.push(format!("[{}", &open_b[..end]));
+                idx = pos + 4 + (after_body.len() - after_peek.len()) + 1 + end;
+                continue;
+            }
+        }
+        idx = pos + 4;
+    }
+    specs
 }
 
 async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
@@ -250,44 +503,115 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
             "FETCH" => {
                 let mut sp = effective_rest.splitn(2, ' ');
                 let seq_set = sp.next().unwrap_or("1:*");
-                let what = sp.next().unwrap_or("FLAGS").to_ascii_uppercase();
+                let what_raw = sp.next().unwrap_or("FLAGS");
+                let what = what_raw.to_ascii_uppercase();
                 let msgs = folder_messages(&state, selected_folder).await;
-                let mut out = String::new();
+
+                let mut resp_bytes: Vec<u8> = Vec::new();
                 for (seq, m) in &msgs {
                     if !matches_seq_set(*seq, seq_set) {
                         continue;
                     }
-                    let raw_msg = format_rfc5322(m);
-                    let mut fields = Vec::new();
+                    let pm = build_mime_message(&state, m).await;
+                    let mut line_items: Vec<Vec<u8>> = Vec::new();
+
                     if what.contains("UID") || is_uid {
-                        fields.push(format!("UID {seq}"));
+                        line_items.push(format!("UID {seq}").into_bytes());
                     }
                     if what.contains("FLAGS") {
-                        fields.push(format!("FLAGS ({})", flags_string(m)));
+                        line_items.push(format!("FLAGS ({})", flags_string(m)).into_bytes());
                     }
                     if what.contains("RFC822.SIZE") {
-                        fields.push(format!("RFC822.SIZE {}", raw_msg.len()));
+                        line_items
+                            .push(format!("RFC822.SIZE {}", pm.full_rfc5322.len()).into_bytes());
                     }
                     if what.contains("INTERNALDATE") {
-                        fields.push("INTERNALDATE \"15-Dec-2026 12:00:00 +0000\"".to_string());
+                        line_items.push(
+                            format!("INTERNALDATE \"{}\"", format_imap_internaldate(&m.sent_at_utc))
+                                .into_bytes(),
+                        );
                     }
-                    if what.contains("BODY.PEEK[HEADER") || what.contains("BODY[HEADER") {
-                        let hdr = raw_msg.split("\r\n\r\n").next().unwrap_or("");
-                        let hdr_full = format!("{hdr}\r\n\r\n");
-                        fields.push(format!("BODY[HEADER] {{{}}}\r\n{hdr_full}", hdr_full.len()));
-                    } else if what.contains("BODY[]")
-                        || what.contains("BODY.PEEK[]")
-                        || what.contains("RFC822")
+                    if what.contains("BODYSTRUCTURE") {
+                        line_items
+                            .push(format!("BODYSTRUCTURE {}", pm.bodystructure).into_bytes());
+                    }
+
+                    let body_specs = find_body_requests(&what);
+                    for spec in &body_specs {
+                        let close_pos = spec.find(']').unwrap_or(spec.len() - 1);
+                        let inner = &spec[1..close_pos];
+                        let tail = &spec[close_pos + 1..];
+                        let partial = extract_partial_range(tail);
+
+                        let (label, source): (String, &[u8]) = if inner.starts_with("HEADER") {
+                            ("BODY[HEADER]".to_string(), &pm.headers_crlf)
+                        } else if inner == "TEXT" {
+                            ("BODY[TEXT]".to_string(), &pm.body_full)
+                        } else if inner.is_empty() {
+                            if let Some((start, _)) = partial {
+                                (format!("BODY[]<{start}>"), &pm.full_rfc5322)
+                            } else {
+                                ("BODY[]".to_string(), &pm.full_rfc5322)
+                            }
+                        } else if let Some(part_num_str) = inner.strip_suffix(".MIME") {
+                            let part_idx = part_num_str
+                                .split('.')
+                                .next()
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(1)
+                                .saturating_sub(1);
+                            let slice = pm
+                                .parts
+                                .get(part_idx)
+                                .map(|p| p.mime_headers.as_slice())
+                                .unwrap_or(b"\r\n");
+                            (format!("BODY[{inner}]"), slice)
+                        } else if let Ok(part_num) = inner.split('.').next().unwrap_or("").parse::<usize>() {
+                            let part_idx = part_num.saturating_sub(1);
+                            let slice = pm
+                                .parts
+                                .get(part_idx)
+                                .map(|p| p.body.as_slice())
+                                .unwrap_or(b"");
+                            (format!("BODY[{inner}]"), slice)
+                        } else {
+                            (format!("BODY[{inner}]"), &pm.full_rfc5322)
+                        };
+
+                        let final_slice = if let Some((start, count)) = partial {
+                            let s = start.min(source.len());
+                            let e = s.saturating_add(count).min(source.len());
+                            &source[s..e]
+                        } else {
+                            source
+                        };
+                        let mut item = Vec::new();
+                        append_literal_field(&mut item, &label, final_slice);
+                        line_items.push(item);
+                    }
+
+                    if has_rfc822_body_request(&what) && !body_specs.iter().any(|s| s.starts_with("[]"))
                     {
-                        fields.push(format!("BODY[] {{{}}}\r\n{raw_msg}", raw_msg.len()));
+                        let mut item = Vec::new();
+                        append_literal_field(&mut item, "RFC822", &pm.full_rfc5322);
+                        line_items.push(item);
                     }
-                    if fields.is_empty() {
-                        fields.push(format!("FLAGS ({})", flags_string(m)));
+
+                    if line_items.is_empty() {
+                        line_items.push(format!("FLAGS ({})", flags_string(m)).into_bytes());
                     }
-                    out.push_str(&format!("* {seq} FETCH ({})\r\n", fields.join(" ")));
+
+                    resp_bytes.extend_from_slice(format!("* {seq} FETCH (").as_bytes());
+                    for (i, item) in line_items.iter().enumerate() {
+                        if i > 0 {
+                            resp_bytes.push(b' ');
+                        }
+                        resp_bytes.extend_from_slice(item);
+                    }
+                    resp_bytes.extend_from_slice(b")\r\n");
                 }
-                out.push_str(&format!("{tag} OK FETCH completed\r\n"));
-                let _ = writer.write_all(out.as_bytes()).await;
+                resp_bytes.extend_from_slice(format!("{tag} OK FETCH completed\r\n").as_bytes());
+                let _ = writer.write_all(&resp_bytes).await;
             }
             "STORE" => {
                 let mut sp = effective_rest.splitn(3, ' ');
@@ -366,12 +690,12 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 if lit_len > 0 && reader.read_exact(&mut buf).await.is_err() {
                     break;
                 }
-                // Consume trailing CRLF following literal payload
                 let mut trailing = String::new();
                 let _ = reader.read_line(&mut trailing).await;
 
                 let raw_text = String::from_utf8_lossy(&buf).to_string();
-                let (subject, to_raw, body) = parse_appended_rfc5322(&raw_text);
+                let (_, to_raw) = parse_appended_headers(&raw_text);
+                let (subject, body, _atts) = parse_rfc5322_full_bytes(&buf);
                 let to_canonical = match parse_bridge_recipient(&to_raw) {
                     Ok(RouteTarget::Native(a)) => a.canonical(),
                     Ok(RouteTarget::LegacySmtpBridge(s)) => s,
@@ -408,6 +732,7 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                         labels: BTreeSet::new(),
                         legacy_downgraded: false,
                         shredded: false,
+                        attachments: Vec::new(),
                     };
                     let _ = state
                         .apply_and_broadcast_mutation(CrdtMutation::RecordMessage { msg: stored })
@@ -492,12 +817,9 @@ fn parse_imap_literal(s: &str) -> (usize, bool) {
     (0, false)
 }
 
-fn parse_appended_rfc5322(raw: &str) -> (String, String, String) {
+fn parse_appended_headers(raw: &str) -> (String, String) {
     let normalized = raw.replace("\r\n", "\n");
-    let (headers_part, body_part) = match normalized.split_once("\n\n") {
-        Some((h, b)) => (h, b),
-        None => ("", normalized.as_str()),
-    };
+    let headers_part = normalized.split("\n\n").next().unwrap_or("");
     let mut subject = "(no subject)".to_string();
     let mut to = String::new();
     for line in headers_part.lines() {
@@ -509,7 +831,7 @@ fn parse_appended_rfc5322(raw: &str) -> (String, String, String) {
             }
         }
     }
-    (subject, to, body_part.trim_end().to_string())
+    (subject, to)
 }
 
 fn matches_seq_set(seq: u32, spec: &str) -> bool {
@@ -531,4 +853,59 @@ fn matches_seq_set(seq: u32, spec: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fsmp_crdt::StoredAttachmentMeta;
+
+    #[test]
+    fn builds_multipart_mixed_rfc5322_and_bodystructure_for_attachments() {
+        let pdf_bytes = b"%PDF-1.4\nhello attachment\n%%EOF".to_vec();
+        let msg = StoredMessage {
+            msg_id: "msg-0123456789abcdef0123".to_string(),
+            thread_id: "thr-1".to_string(),
+            from: "p:alice".to_string(),
+            to: "o:bob@acme".to_string(),
+            subject: "With Attachment".to_string(),
+            body_markdown: "Hello Bob!".to_string(),
+            sent_at_utc: "2026-12-16T09:00:00Z".to_string(),
+            auth_mode: AuthMode::SignedPecGrade,
+            compliance_audited: false,
+            compliance_notice: None,
+            folder: Folder::Inbox,
+            read: false,
+            starred: false,
+            labels: BTreeSet::new(),
+            legacy_downgraded: false,
+            shredded: false,
+            attachments: vec![StoredAttachmentMeta {
+                filename: "report.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                real_size: pdf_bytes.len() as u64,
+                k_blob: [1u8; 32],
+                locators: vec!["00".repeat(32)],
+            }],
+        };
+
+        let pm = build_prepared_mime_with_resolver(&msg, vec![pdf_bytes.clone()]);
+        assert!(pm.bodystructure.contains("\"MIXED\""));
+        assert!(pm.bodystructure.contains("\"APPLICATION\" \"PDF\""));
+        assert!(pm.bodystructure.contains("\"FILENAME\" \"report.pdf\""));
+        assert_eq!(pm.parts.len(), 2);
+
+        let full_str = String::from_utf8_lossy(&pm.full_rfc5322);
+        assert!(full_str.contains("multipart/mixed"));
+        assert!(full_str.contains("filename=\"report.pdf\""));
+
+        let compact_b64: Vec<u8> = pm.parts[1]
+            .body
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        let decoded = B64.decode(&compact_b64).unwrap();
+        assert_eq!(decoded, pdf_bytes);
+    }
 }

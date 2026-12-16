@@ -58,7 +58,7 @@
       <div class="sub">Choose your personal (<code>p:name</code>) or organizational (<code>o:user@org</code>) address. Nothing is pre-claimed until you tap Initialize.</div>
       <label>Sovereign Address</label>
       <input id="obAddress" placeholder="e.g. p:roby or o:roby@acme" />
-      <label>Seed Relay Server</label>
+      <label>Seed Relay Server(s) (comma-separated for failover)</label>
       <input id="obRelay" value="http://fsmp.lan" />
       <label>LAN IP Override (for .lan on Android)</label>
       <input id="obLanIp" value="192.168.11.59" />
@@ -97,7 +97,8 @@
         </div>
         <div class="kv" style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
           Ledger Root: <code id="kvMerkle">Pending PoW...</code><br/>
-          CRDT Ops: <code id="kvCrdt">0</code> | Messages: <code id="kvMsgs">0</code>
+          CRDT Ops: <code id="kvCrdt">0</code> | Messages: <code id="kvMsgs">0</code><br/>
+          Relays: <code id="kvRelays">1</code> | Pinned Keys: <code id="kvPinned">0</code>
         </div>
         <button id="btnBattery" class="secondary" type="button" onclick="allowBattery()">Allow Unrestricted Background Battery</button>
         <button id="btnAutostart" class="secondary" type="button" onclick="openAutostart()">Enable Background Autostart (Xiaomi / OEM)</button>
@@ -112,7 +113,7 @@
         <h3>Identity &amp; Relay Configuration</h3>
         <label>Sovereign Address</label>
         <input id="cfgAddress" />
-        <label>Relay URL</label>
+        <label>Relay URL(s) (comma-separated for failover)</label>
         <input id="cfgRelay" />
         <label>LAN IP Override</label>
         <input id="cfgLanIp" />
@@ -275,6 +276,10 @@ function applyState(st) {
       st.daemon.merkleRoot ? st.daemon.merkleRoot.slice(0, 20) + '...' : 'Mining PoW...';
     document.getElementById('kvCrdt').textContent = st.daemon.crdtOpsCount;
     document.getElementById('kvMsgs').textContent = st.daemon.messageCount;
+    const relEl = document.getElementById('kvRelays');
+    if (relEl) relEl.textContent = (st.daemon.relays || []).length || 1;
+    const pinEl = document.getElementById('kvPinned');
+    if (pinEl) pinEl.textContent = st.daemon.cachedContactsCount || 0;
     setBanner('FSMP Bridge healthy (IMAP 127.0.0.1:1143 • SMTP 127.0.0.1:1025)');
   } else if (st.processAlive) {
     pill.textContent = 'STARTING...';

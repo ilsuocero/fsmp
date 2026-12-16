@@ -164,4 +164,108 @@ else:
     raise SystemExit("FAIL CRDT read flag did not sync to alice-phone")
 PY
 
+echo "=== 6. Binary PDF MIME Attachment E2E + 256 KiB PADMÉ Blob ZK Audit ==="
+PDF_SHA256=$(python3 - <<'PY'
+import base64, email, hashlib, imaplib, json, os, smtplib, time, urllib.request
+from email.message import EmailMessage
+
+pdf_bytes = b"%PDF-1.4\n%FSMP-ATTACHMENT-E2E-BIN-\x00\xff\x80\xaa\x13\x37\n" + os.urandom(4096) + b"\n%%EOF\n"
+expected_sha = hashlib.sha256(pdf_bytes).hexdigest()
+subject = f"PDF_E2E_{expected_sha[:12]}"
+
+msg = EmailMessage()
+msg["From"] = "alice@p.fsmp"
+msg["To"] = "bob@acme.o.fsmp"
+msg["Subject"] = subject
+msg.set_content("Attached signed PDF inside 256 KiB PADMÉ blind chunks.")
+msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="signed_contract.pdf")
+
+with smtplib.SMTP("127.0.0.1", 1025, timeout=15) as s:
+    s.ehlo("thunderbird.local")
+    s.send_message(msg)
+
+target_msg_id = None
+for _ in range(25):
+    msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7782/api/messages").read())
+    hit = [m for m in msgs if m.get("subject") == subject]
+    if hit:
+        atts = hit[0].get("attachments", [])
+        assert len(atts) == 1 and atts[0]["filename"] == "signed_contract.pdf", hit[0]
+        target_msg_id = hit[0]["msg_id"]
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("FAIL Bob did not receive PDF attachment message")
+
+dl = urllib.request.urlopen(f"http://127.0.0.1:7782/api/messages/{target_msg_id}/attachments/0").read()
+assert hashlib.sha256(dl).hexdigest() == expected_sha, "Web UI attachment SHA-256 mismatch"
+
+M = imaplib.IMAP4("127.0.0.1", 2143)
+M.login("bob@acme.o.fsmp", "local")
+typ, data = M.select("INBOX")
+assert typ == "OK"
+total = int(data[0])
+typ, bs_data = M.fetch(str(total), "(BODYSTRUCTURE BODY[2] RFC822)")
+assert typ == "OK", typ
+
+raw_bs = ""
+raw_part2 = b""
+raw_rfc822 = b""
+for item in bs_data:
+    if isinstance(item, tuple):
+        hdr_s = item[0].decode("latin1")
+        if "BODY[2]" in hdr_s:
+            raw_part2 = item[1]
+        elif "BODY[]" in hdr_s or "RFC822" in hdr_s:
+            raw_rfc822 = item[1]
+        raw_bs += hdr_s
+    elif isinstance(item, bytes):
+        raw_bs += item.decode("latin1")
+
+assert '"MIXED"' in raw_bs and '"APPLICATION" "PDF"' in raw_bs, raw_bs
+decoded_part2 = base64.b64decode(raw_part2)
+assert hashlib.sha256(decoded_part2).hexdigest() == expected_sha, "IMAP BODY[2] SHA-256 mismatch"
+
+parsed = email.message_from_bytes(raw_rfc822)
+att_payloads = [p.get_payload(decode=True) for p in parsed.walk() if p.get_filename() == "signed_contract.pdf"]
+assert len(att_payloads) == 1 and hashlib.sha256(att_payloads[0]).hexdigest() == expected_sha, "IMAP RFC822 MIME mismatch"
+M.logout()
+print(expected_sha)
+PY
+)
+echo "PASS Binary PDF attachment verified end-to-end (Web + IMAP BODYSTRUCTURE + BODY[2] + RFC822, sha256=${PDF_SHA256:0:16}...)"
+
+ssh -o BatchMode=yes roby@rpi4.local "docker exec fsmp-relay node -e '
+const fs = require(\"fs\");
+const path = require(\"path\");
+const blobsDir = \"/data/blobs\";
+const files = fs.readdirSync(blobsDir).filter(f => f.endsWith(\".bin\"));
+if (files.length === 0) throw new Error(\"No blobs stored on relay\");
+for (const f of files) {
+  const buf = fs.readFileSync(path.join(blobsDir, f));
+  if (buf.length !== 262144) throw new Error(\"Non-256KiB blob: \" + f + \" len=\" + buf.length);
+  const text = buf.toString(\"latin1\");
+  if (text.includes(\"FSMP-ATTACHMENT-E2E-BIN\") || text.includes(\"signed_contract.pdf\")) {
+    throw new Error(\"ZK LEAK in blob \" + f);
+  }
+}
+console.log(\"PASS Blob Zero-Knowledge verified across\", files.length, \"strict 262144B chunks on rpi4.local\");
+'"
+
+echo "=== 7. Multi-Relay Federation Endpoints & Client Key Pinning Cache ==="
+python3 - <<PY
+import json, urllib.request
+
+peers = json.loads(urllib.request.urlopen("${RELAY_URL}/api/v1/peers", timeout=5).read())
+assert "merkleRoot" in peers and isinstance(peers["peers"], list), peers
+
+exported = json.loads(urllib.request.urlopen("${RELAY_URL}/api/v1/ledger/export", timeout=5).read())
+assert len(exported.get("claims", [])) >= 2, exported
+
+status = json.loads(urllib.request.urlopen("http://127.0.0.1:7780/api/status", timeout=5).read())
+assert len(status.get("relays", [])) >= 1, status
+assert status.get("cachedContactsCount", 0) >= 1, status
+print(f"PASS Federation API & Client Key Pinning Cache verified (pinnedKeys={status['cachedContactsCount']}, claims={len(exported['claims'])})")
+PY
+
 echo "=== ALL FSMP LAB E2E CHECKS PASSED ==="

@@ -12,6 +12,17 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+fn parse_csv_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let cleaned = item.trim().trim_end_matches('/').to_string();
+        if !cleaned.is_empty() && !out.contains(&cleaned) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
 fn parse_seed_hex(hex_str: &str) -> [u8; 32] {
     if let Ok(bytes) = hex::decode(hex_str.trim()) {
         if bytes.len() == 32 {
@@ -32,13 +43,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let raw_addr = env_or("FSMP_ADDRESS", "p:alice");
     let address = FsmpAddress::parse(&raw_addr)?;
     let seed_input = env_or("FSMP_SELF_SYNC_SEED_HEX", &format!("default-seed:{raw_addr}"));
+    let raw_relays = std::env::var("FSMP_RELAYS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| env_or("FSMP_RELAY_URL", "http://127.0.0.1:7700"));
+    let relay_urls = parse_csv_list(&raw_relays);
     let relay_resolve = std::env::var("FSMP_RELAY_RESOLVE")
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .map(|s| parse_csv_list(&s))
+        .unwrap_or_default();
+
     let config = DaemonConfig {
         address,
-        relay_url: env_or("FSMP_RELAY_URL", "http://127.0.0.1:7700"),
+        relay_urls,
         relay_resolve,
         data_dir: PathBuf::from(env_or("FSMP_DATA_DIR", "./data/fsmpd")),
         self_sync_seed: parse_seed_hex(&seed_input),
@@ -53,10 +70,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let state = AppState::init(config.clone()).await?;
 
-    // Register PoW NameClaim asynchronously on startup
+    // Register PoW NameClaim asynchronously across configured relays
     let reg_state = state.clone();
     tokio::spawn(async move {
         reg_state.register_claim_with_retry().await;
+    });
+
+    // Background multi-relay peer gossip discovery
+    let peer_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        loop {
+            peer_state.refresh_peers().await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
     });
 
     // Background mail + CRDT sync loop

@@ -226,12 +226,17 @@ public class FsmpBridgeService extends Service {
                 dataDir.mkdirs();
             }
 
+            String[] relayParts = relayUrl.split(",");
+            String primaryRelay = relayParts.length > 0 ? relayParts[0].trim() : "http://fsmp.lan";
+            if (primaryRelay.isEmpty()) primaryRelay = "http://fsmp.lan";
+
             ProcessBuilder pb = new ProcessBuilder(binFile.getAbsolutePath());
             pb.redirectErrorStream(true);
             Map<String, String> env = pb.environment();
             env.put("FSMP_ADDRESS", address);
             env.put("FSMP_SELF_SYNC_SEED_HEX", seedHex);
-            env.put("FSMP_RELAY_URL", relayUrl);
+            env.put("FSMP_RELAY_URL", primaryRelay);
+            env.put("FSMP_RELAYS", relayUrl);
             env.put("FSMP_POW_BITS", "14");
             env.put("FSMP_STAMP_BITS", "12");
             env.put("FSMP_ORG_POLICY", "model-a");
@@ -286,19 +291,26 @@ public class FsmpBridgeService extends Service {
         }
     }
 
-    private static String buildResolveSpec(String relayUrl, String lanIp) {
-        if (lanIp == null || lanIp.trim().isEmpty()) return "";
-        try {
-            URL u = new URL(relayUrl);
-            String host = u.getHost();
-            if ("http".equalsIgnoreCase(u.getProtocol())
-                    && (host.endsWith(".lan") || host.endsWith(".local"))) {
-                int port = u.getPort() != -1 ? u.getPort() : 80;
-                return host + ":" + lanIp.trim() + ":" + port;
+    private static String buildResolveSpec(String relayUrlsCsv, String lanIp) {
+        if (lanIp == null || lanIp.trim().isEmpty() || relayUrlsCsv == null) return "";
+        String cleanIp = lanIp.trim();
+        StringBuilder sb = new StringBuilder();
+        for (String item : relayUrlsCsv.split(",")) {
+            String raw = item.trim();
+            if (raw.isEmpty()) continue;
+            try {
+                URL u = new URL(raw);
+                String host = u.getHost();
+                if ("http".equalsIgnoreCase(u.getProtocol())
+                        && (host.endsWith(".lan") || host.endsWith(".local"))) {
+                    int port = u.getPort() != -1 ? u.getPort() : 80;
+                    if (sb.length() > 0) sb.append(',');
+                    sb.append(host).append(':').append(cleanIp).append(':').append(port);
+                }
+            } catch (Exception ignored) {
             }
-        } catch (Exception ignored) {
         }
-        return "";
+        return sb.toString();
     }
 
     private static String shortHash(String input) {

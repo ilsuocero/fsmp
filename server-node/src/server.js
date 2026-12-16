@@ -20,20 +20,172 @@ import { RelayStorage } from './storage.js';
 
 const COVER_FRAME_KIND = 0xff;
 const MS_PER_DAY = 86_400_000;
+const MAX_KNOWN_PEERS = 64;
+
+function normalizePeerUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[a-zA-Z0-9._-]+(:\d+)?$/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
 
 export function createFsmpRelayServer(options = {}) {
   const dataDir = options.dataDir ?? process.env.FSMP_DATA_DIR ?? './data';
   const claimPowBits = Number(options.claimPowBits ?? process.env.FSMP_POW_BITS ?? 14);
   const stampPowBits = Number(options.stampPowBits ?? process.env.FSMP_STAMP_BITS ?? 12);
+  const selfUrl = normalizePeerUrl(options.selfUrl ?? process.env.FSMP_SELF_URL ?? '') ?? '';
+  const rawPeers =
+    options.peers ??
+    (process.env.FSMP_PEERS ? process.env.FSMP_PEERS.split(',') : []);
+  const rateLimitPer10s = Number(
+    options.rateLimitPer10s ?? process.env.FSMP_RATE_LIMIT_10S ?? 240,
+  );
+  const trustProxy = Boolean(options.trustProxy ?? process.env.FSMP_TRUST_PROXY === '1');
 
-  const storage = new RelayStorage(dataDir);
+  const storage = new RelayStorage(dataDir, options);
+  storage.pruneExpired();
   let merkleState = buildMerkleTree(storage.getClaims());
 
+  const knownPeers = new Set();
+  for (const p of rawPeers) {
+    const norm = normalizePeerUrl(p);
+    if (norm && norm !== selfUrl && knownPeers.size < MAX_KNOWN_PEERS) {
+      knownPeers.add(norm);
+    }
+  }
+
+  // Per-IP 10-second sliding bucket rate limiter
+  const ipWindowMap = new Map();
   // WebSocket subscribers: mailboxTagHex -> Set<WebSocket>
   const subscribers = new Map();
 
   function refreshMerkle() {
     merkleState = buildMerkleTree(storage.getClaims());
+  }
+
+  function getClientIp(req) {
+    if (trustProxy) {
+      const fwd = req.headers['x-forwarded-for'];
+      if (typeof fwd === 'string' && fwd.trim()) {
+        return fwd.split(',')[0].trim();
+      }
+    }
+    return req.socket?.remoteAddress ?? 'unknown';
+  }
+
+  function isRateLimited(req) {
+    if (!Number.isFinite(rateLimitPer10s) || rateLimitPer10s <= 0) return false;
+    const ip = getClientIp(req);
+    const now = Date.now();
+    let bucket = ipWindowMap.get(ip);
+    if (!bucket || now - bucket.windowStart >= 10_000) {
+      bucket = { windowStart: now, count: 1 };
+      ipWindowMap.set(ip, bucket);
+      return false;
+    }
+    bucket.count++;
+    return bucket.count > rateLimitPer10s;
+  }
+
+  function importExternalClaim(rawClaim) {
+    const { normalizedClaim, claimHashHex, addressHashHex } = verifyClaimSignatureAndPow(
+      rawClaim,
+      claimPowBits,
+    );
+
+    const now = Date.now();
+    const existing = storage.getClaim(normalizedClaim.address);
+    if (existing) {
+      if (existing.claimHashHex === claimHashHex) {
+        return { changed: false, normalizedClaim, claimHashHex };
+      }
+      const isExpired = now > existing.expiresAtMs;
+      const sameOwner = existing.claim.ed25519PkHex === normalizedClaim.ed25519PkHex;
+      if (!isExpired && !sameOwner) {
+        const err = new Error('Address already claimed by another key');
+        err.statusCode = 409;
+        throw err;
+      }
+      if (sameOwner && normalizedClaim.epoch < existing.claim.epoch) {
+        const err = new Error('Epoch rollback rejected');
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+
+    storage.putClaim({
+      claim: normalizedClaim,
+      claimHashHex,
+      addressHashHex,
+      updatedAtMs: now,
+      expiresAtMs: now + CLAIM_EXPIRY_DAYS * MS_PER_DAY,
+    });
+    refreshMerkle();
+    return { changed: true, normalizedClaim, claimHashHex };
+  }
+
+  function gossipClaimToPeers(claim) {
+    for (const peer of knownPeers) {
+      fetch(`${peer}/api/v1/ledger/claim?gossip=1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(claim),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
+  }
+
+  async function syncWithPeer(peerUrl) {
+    try {
+      const hRes = await fetch(`${peerUrl}/health`, { signal: AbortSignal.timeout(4000) });
+      if (!hRes.ok) return;
+      const hJson = await hRes.json();
+      if (hJson.protocol !== 'FSMP') return;
+
+      if (hJson.merkleRoot && hJson.merkleRoot !== merkleState.rootHex) {
+        const exRes = await fetch(`${peerUrl}/api/v1/ledger/export`, {
+          signal: AbortSignal.timeout(6000),
+        });
+        if (exRes.ok) {
+          const exJson = await exRes.json();
+          if (Array.isArray(exJson.claims)) {
+            for (const c of exJson.claims) {
+              try {
+                importExternalClaim(c);
+              } catch {
+                // Ignore invalid or conflicting external claims
+              }
+            }
+          }
+        }
+      }
+
+      const pRes = await fetch(`${peerUrl}/api/v1/peers`, {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (pRes.ok) {
+        const pJson = await pRes.json();
+        if (Array.isArray(pJson.peers)) {
+          for (const candidate of pJson.peers) {
+            const norm = normalizePeerUrl(candidate);
+            if (norm && norm !== selfUrl && knownPeers.size < MAX_KNOWN_PEERS) {
+              knownPeers.add(norm);
+            }
+          }
+        }
+      }
+    } catch {
+      // Peer temporarily unreachable
+    }
+  }
+
+  async function syncWithPeersOnce() {
+    const snapshot = [...knownPeers];
+    for (const peer of snapshot) {
+      await syncWithPeer(peer);
+    }
   }
 
   function subscribeSocket(ws, mailboxTags) {
@@ -111,13 +263,17 @@ export function createFsmpRelayServer(options = {}) {
 
   const server = http.createServer(async (req, res) => {
     try {
+      if (isRateLimited(req)) {
+        return sendJson(res, 429, { error: 'Rate limit exceeded' });
+      }
+
       const url = new URL(req.url ?? '/', 'http://localhost');
       const pathname = url.pathname;
 
       if (req.method === 'GET' && pathname === '/health') {
         return sendJson(res, 200, {
           protocol: 'FSMP',
-          version: '0.1',
+          version: '0.4',
           role: 'seed-ledger-zk-relay',
           zeroKnowledge: true,
           claimPowBits,
@@ -125,38 +281,56 @@ export function createFsmpRelayServer(options = {}) {
           frameSizeBytes: FRAME_SIZE,
           blobChunkBytes: BLOB_CHUNK_SIZE,
           merkleRoot: merkleState.rootHex,
+          peerCount: knownPeers.size,
           ...storage.stats(),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/v1/peers') {
+        return sendJson(res, 200, {
+          selfUrl: selfUrl || null,
+          peers: [...knownPeers],
+          merkleRoot: merkleState.rootHex,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/peers/announce') {
+        const body = await readJson(req, 8 * 1024);
+        const cleanUrl = normalizePeerUrl(body.url);
+        if (!cleanUrl || cleanUrl === selfUrl) {
+          return sendJson(res, 400, { error: 'Invalid or self peer URL' });
+        }
+        if (knownPeers.size >= MAX_KNOWN_PEERS && !knownPeers.has(cleanUrl)) {
+          return sendJson(res, 429, { error: 'Peer capacity reached' });
+        }
+        const probe = await fetch(`${cleanUrl}/health`, {
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!probe.ok) {
+          return sendJson(res, 400, { error: 'Peer health probe failed' });
+        }
+        const h = await probe.json();
+        if (h.protocol !== 'FSMP') {
+          return sendJson(res, 400, { error: 'Target is not an FSMP relay' });
+        }
+        knownPeers.add(cleanUrl);
+        syncWithPeer(cleanUrl).catch(() => {});
+        return sendJson(res, 200, { peers: [...knownPeers] });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/v1/ledger/export') {
+        return sendJson(res, 200, {
+          merkleRoot: merkleState.rootHex,
+          claims: storage.getClaims().map((r) => r.claim),
         });
       }
 
       if (req.method === 'POST' && pathname === '/api/v1/ledger/claim') {
         const body = await readJson(req, 64 * 1024);
-        const { normalizedClaim, claimHashHex, addressHashHex } = verifyClaimSignatureAndPow(
-          body,
-          claimPowBits,
-        );
-
-        const now = Date.now();
-        const existing = storage.getClaim(normalizedClaim.address);
-        if (existing) {
-          const isExpired = now > existing.expiresAtMs;
-          const sameOwner = existing.claim.ed25519PkHex === normalizedClaim.ed25519PkHex;
-          if (!isExpired && !sameOwner) {
-            return sendJson(res, 409, { error: 'Address already claimed by another key' });
-          }
-          if (sameOwner && normalizedClaim.epoch < existing.claim.epoch) {
-            return sendJson(res, 409, { error: 'Epoch rollback rejected' });
-          }
+        const { changed, normalizedClaim, claimHashHex } = importExternalClaim(body);
+        if (changed && url.searchParams.get('gossip') !== '1') {
+          gossipClaimToPeers(normalizedClaim);
         }
-
-        storage.putClaim({
-          claim: normalizedClaim,
-          claimHashHex,
-          addressHashHex,
-          updatedAtMs: now,
-          expiresAtMs: now + CLAIM_EXPIRY_DAYS * MS_PER_DAY,
-        });
-        refreshMerkle();
 
         return sendJson(res, 200, {
           status: 'registered',
@@ -333,7 +507,25 @@ export function createFsmpRelayServer(options = {}) {
     ws.on('close', () => unsubscribeSocket(ws));
   });
 
-  return { server, wss, storage };
+  setInterval(() => {
+    const res = storage.pruneExpired();
+    if (res.expiredClaims > 0) refreshMerkle();
+    const cutoff = Date.now() - 20_000;
+    for (const [ip, b] of ipWindowMap.entries()) {
+      if (b.windowStart < cutoff) ipWindowMap.delete(ip);
+    }
+  }, 10 * 60_000).unref();
+
+  if (knownPeers.size > 0) {
+    syncWithPeersOnce().catch(() => {});
+  }
+  setInterval(() => {
+    if (knownPeers.size > 0) {
+      syncWithPeersOnce().catch(() => {});
+    }
+  }, 20_000).unref();
+
+  return { server, wss, storage, syncWithPeersOnce, knownPeers };
 }
 
 function sendJson(res, status, obj) {

@@ -1,4 +1,4 @@
-use crate::state::AppState;
+use crate::state::{AppState, OutgoingAttachment};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use fsmp_wire::AuthMode;
@@ -59,10 +59,7 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
             break;
         }
 
-        // Strip trailing LF / CRLF while preserving arbitrary 8BITMIME bytes
-        while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
-            raw_line.pop();
-        }
+        let trimmed_bytes = trim_trailing_crlf(&raw_line);
 
         if auth_plain_step {
             auth_plain_step = false;
@@ -80,20 +77,27 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
         }
 
         if in_data {
-            if raw_line.as_slice() == b"." {
+            if trimmed_bytes == b"." {
                 in_data = false;
-                let raw_msg = String::from_utf8_lossy(&data_buf);
-                let (subject, body) = parse_rfc5322_subject_and_body(&raw_msg);
+                let (subject, body, attachments) = parse_rfc5322_full_bytes(&data_buf);
                 let mut err_msg = None;
                 for rcpt in &recipients {
                     match state
-                        .send_message(rcpt, &subject, &body, AuthMode::SignedPecGrade)
+                        .send_message_with_attachments(
+                            rcpt,
+                            &subject,
+                            &body,
+                            attachments.clone(),
+                            AuthMode::SignedPecGrade,
+                        )
                         .await
                     {
                         Ok(_) => {
                             info!(
-                                "SMTP loopback delivered message to {} (subject: \"{}\")",
-                                rcpt, subject
+                                "SMTP loopback delivered message to {} (subject: \"{}\", attachments: {})",
+                                rcpt,
+                                subject,
+                                attachments.len()
                             );
                         }
                         Err(e) => {
@@ -117,17 +121,16 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
             } else {
                 let unstuffed = raw_line.strip_prefix(b"..").unwrap_or(&raw_line);
                 data_buf.extend_from_slice(unstuffed);
-                data_buf.push(b'\n');
             }
             continue;
         }
 
-        let line = String::from_utf8_lossy(&raw_line);
+        let line = String::from_utf8_lossy(trimmed_bytes);
         let upper = line.to_ascii_uppercase();
         if upper.starts_with("EHLO") {
             let _ = writer
                 .write_all(
-                    b"250-fsmpd.localhost\r\n250-AUTH PLAIN LOGIN\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n",
+                    b"250-fsmpd.localhost\r\n250-AUTH PLAIN LOGIN\r\n250-SIZE 26214400\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n",
                 )
                 .await;
         } else if upper.starts_with("HELO") {
@@ -180,6 +183,14 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
     }
 }
 
+fn trim_trailing_crlf(slice: &[u8]) -> &[u8] {
+    let mut end = slice.len();
+    while end > 0 && matches!(slice[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &slice[..end]
+}
+
 fn extract_angle_or_token_addr(raw: &str) -> String {
     if let (Some(open), Some(close)) = (raw.find('<'), raw.find('>')) {
         if close > open {
@@ -193,16 +204,28 @@ fn extract_angle_or_token_addr(raw: &str) -> String {
         .to_string()
 }
 
+fn split_headers_body_bytes(raw: &[u8]) -> (&[u8], &[u8]) {
+    let crlf_pos = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf_pos = raw.windows(2).position(|w| w == b"\n\n");
+    match (crlf_pos, lf_pos) {
+        (Some(a), Some(b)) if a <= b => (&raw[..a], &raw[a + 4..]),
+        (Some(a), None) => (&raw[..a], &raw[a + 4..]),
+        (_, Some(b)) => (&raw[..b], &raw[b + 2..]),
+        (None, None) => (b"", raw),
+    }
+}
+
 fn unfold_headers(headers_part: &str) -> Vec<(String, String)> {
     let mut unfolded: Vec<String> = Vec::new();
     for line in headers_part.lines() {
-        if (line.starts_with(' ') || line.starts_with('\t')) && !unfolded.is_empty() {
+        let line_clean = line.trim_end_matches('\r');
+        if (line_clean.starts_with(' ') || line_clean.starts_with('\t')) && !unfolded.is_empty() {
             if let Some(last) = unfolded.last_mut() {
                 last.push(' ');
-                last.push_str(line.trim());
+                last.push_str(line_clean.trim());
             }
-        } else {
-            unfolded.push(line.to_string());
+        } else if !line_clean.is_empty() {
+            unfolded.push(line_clean.to_string());
         }
     }
     let mut out = Vec::with_capacity(unfolded.len());
@@ -236,7 +259,7 @@ fn decode_rfc2047(input: &str) -> String {
                 }
             } else if enc.eq_ignore_ascii_case("Q") {
                 let qp_norm = payload.replace('_', " ");
-                let bytes = decode_quoted_printable_bytes(&qp_norm);
+                let bytes = decode_quoted_printable_bytes(qp_norm.as_bytes());
                 out.push_str(&String::from_utf8_lossy(&bytes));
             } else {
                 out.push_str(payload);
@@ -251,8 +274,7 @@ fn decode_rfc2047(input: &str) -> String {
     out
 }
 
-fn decode_quoted_printable_bytes(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
+fn decode_quoted_printable_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -288,20 +310,74 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_transfer_body(body: &str, encoding: &str) -> String {
+fn decode_transfer_bytes(body: &[u8], encoding: &str) -> Vec<u8> {
     let enc = encoding.trim().to_ascii_lowercase();
     if enc == "quoted-printable" {
-        let decoded = decode_quoted_printable_bytes(body);
-        String::from_utf8_lossy(&decoded).to_string()
+        decode_quoted_printable_bytes(body)
     } else if enc == "base64" {
-        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-        match B64.decode(compact) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
-            Err(_) => body.to_string(),
-        }
+        let compact: Vec<u8> = body
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        B64.decode(&compact).unwrap_or_else(|_| body.to_vec())
     } else {
-        body.to_string()
+        body.to_vec()
     }
+}
+
+fn percent_decode_bytes(s: &str) -> String {
+    let raw = s.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn extract_param(header_val: &str, key: &str) -> Option<String> {
+    let key_eq = format!("{key}=");
+    let key_star = format!("{key}*=");
+    for seg in header_val.split(';').skip(1) {
+        let trimmed = seg.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with(&key_eq) {
+            let val = trimmed[key_eq.len()..].trim().trim_matches('"');
+            return Some(decode_rfc2047(val));
+        }
+        if lower.starts_with(&key_star) {
+            let val = trimmed[key_star.len()..].trim().trim_matches('"');
+            if let Some((_, encoded)) = val.rsplit_once("''") {
+                return Some(percent_decode_bytes(encoded));
+            }
+            return Some(percent_decode_bytes(val));
+        }
+    }
+    None
+}
+
+fn header_base_value(headers: &[(String, String)], name: &str) -> String {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn header_full_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
 }
 
 fn extract_boundary(content_type: &str) -> Option<String> {
@@ -314,69 +390,142 @@ fn extract_boundary(content_type: &str) -> Option<String> {
     None
 }
 
-fn extract_clean_text_body(headers: &[(String, String)], body_part: &str) -> String {
-    let content_type = headers
-        .iter()
-        .find(|(k, _)| k == "content-type")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("text/plain");
-    let transfer_enc = headers
-        .iter()
-        .find(|(k, _)| k == "content-transfer-encoding")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("8bit");
+fn split_multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    let dash_boundary = format!("--{boundary}");
+    let needle = dash_boundary.as_bytes();
+    let mut positions = Vec::new();
 
-    if content_type.to_ascii_lowercase().starts_with("multipart/") {
-        if let Some(boundary) = extract_boundary(content_type) {
-            let delim = format!("--{boundary}");
-            let end_delim = format!("--{boundary}--");
-            let mut plain_candidate: Option<String> = None;
-            for chunk in body_part.split(&delim).skip(1) {
-                let trimmed_chunk = chunk.trim_start_matches(['\r', '\n']);
-                if trimmed_chunk.starts_with("--") || chunk.contains(&end_delim) && trimmed_chunk.is_empty() {
-                    break;
-                }
-                let clean_chunk = trimmed_chunk
-                    .split(&end_delim)
-                    .next()
-                    .unwrap_or(trimmed_chunk);
-                if let Some((part_hdrs_raw, part_body)) = clean_chunk.split_once("\n\n") {
-                    let part_hdrs = unfold_headers(part_hdrs_raw);
-                    let part_ct = part_hdrs
-                        .iter()
-                        .find(|(k, _)| k == "content-type")
-                        .map(|(_, v)| v.to_ascii_lowercase())
-                        .unwrap_or_else(|| "text/plain".to_string());
-                    if part_ct.starts_with("text/plain") {
-                        plain_candidate = Some(extract_clean_text_body(&part_hdrs, part_body));
-                        break;
-                    } else if part_ct.starts_with("multipart/") {
-                        let nested = extract_clean_text_body(&part_hdrs, part_body);
-                        if !nested.is_empty() {
-                            plain_candidate = Some(nested);
-                            break;
-                        }
-                    }
-                }
+    let mut idx = 0;
+    while idx + needle.len() <= body.len() {
+        if let Some(rel) = body[idx..].windows(needle.len()).position(|w| w == needle) {
+            let pos = idx + rel;
+            let at_line_start = pos == 0 || body[pos - 1] == b'\n';
+            if at_line_start {
+                positions.push(pos);
             }
-            if let Some(txt) = plain_candidate {
-                return txt.trim_end().to_string();
-            }
+            idx = pos + needle.len();
+        } else {
+            break;
         }
     }
 
-    decode_transfer_body(body_part, transfer_enc)
-        .trim_end()
-        .to_string()
+    let mut parts = Vec::new();
+    for w in positions.windows(2) {
+        let start_delim = w[0] + needle.len();
+        if start_delim + 2 <= body.len() && &body[start_delim..start_delim + 2] == b"--" {
+            break;
+        }
+        let mut part_start = start_delim;
+        if body[part_start..].starts_with(b"\r\n") {
+            part_start += 2;
+        } else if body[part_start..].starts_with(b"\n") {
+            part_start += 1;
+        } else {
+            continue;
+        }
+        let mut part_end = w[1];
+        if part_end >= 2 && &body[part_end - 2..part_end] == b"\r\n" {
+            part_end -= 2;
+        } else if part_end >= 1 && body[part_end - 1] == b'\n' {
+            part_end -= 1;
+        }
+        if part_start <= part_end {
+            parts.push(&body[part_start..part_end]);
+        }
+    }
+    parts
 }
 
-fn parse_rfc5322_subject_and_body(raw: &str) -> (String, String) {
-    let normalized = raw.replace("\r\n", "\n");
-    let (headers_part, body_part) = match normalized.split_once("\n\n") {
-        Some((h, b)) => (h, b),
-        None => ("", normalized.as_str()),
+fn sanitize_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .replace(['\r', '\n', '\0'], "");
+    if base.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        base
+    }
+}
+
+fn strip_basic_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+fn walk_mime_part(
+    headers: &[(String, String)],
+    body_bytes: &[u8],
+    plain_body: &mut Option<String>,
+    html_fallback: &mut Option<String>,
+    attachments: &mut Vec<OutgoingAttachment>,
+) {
+    let ct_full = header_full_value(headers, "content-type").unwrap_or("text/plain");
+    let mime_type = {
+        let base = header_base_value(headers, "content-type");
+        if base.is_empty() {
+            "text/plain".to_string()
+        } else {
+            base
+        }
     };
-    let headers = unfold_headers(headers_part);
+    let disp_full = header_full_value(headers, "content-disposition").unwrap_or("");
+    let disp_base = header_base_value(headers, "content-disposition");
+    let transfer_enc = header_full_value(headers, "content-transfer-encoding").unwrap_or("8bit");
+
+    if mime_type.starts_with("multipart/") {
+        if let Some(boundary) = extract_boundary(ct_full) {
+            for part_raw in split_multipart_parts(body_bytes, &boundary) {
+                let (part_hdrs_raw, part_body) = split_headers_body_bytes(part_raw);
+                let part_hdrs = unfold_headers(&String::from_utf8_lossy(part_hdrs_raw));
+                walk_mime_part(&part_hdrs, part_body, plain_body, html_fallback, attachments);
+            }
+            return;
+        }
+    }
+
+    let filename_opt =
+        extract_param(disp_full, "filename").or_else(|| extract_param(ct_full, "name"));
+    let is_inline_text = mime_type == "text/plain" || mime_type == "text/html";
+    let is_attachment = disp_base == "attachment"
+        || (filename_opt.is_some() && !is_inline_text)
+        || !is_inline_text;
+
+    let decoded = decode_transfer_bytes(body_bytes, transfer_enc);
+
+    if is_attachment {
+        let filename = sanitize_filename(filename_opt.as_deref().unwrap_or("attachment.bin"));
+        attachments.push(OutgoingAttachment {
+            filename,
+            mime_type,
+            data: decoded,
+        });
+    } else if mime_type == "text/plain" {
+        if plain_body.is_none() {
+            *plain_body = Some(String::from_utf8_lossy(&decoded).trim_end().to_string());
+        }
+    } else if mime_type == "text/html" && html_fallback.is_none() {
+        let txt = strip_basic_html(&String::from_utf8_lossy(&decoded));
+        if !txt.is_empty() {
+            *html_fallback = Some(txt);
+        }
+    }
+}
+
+pub fn parse_rfc5322_full_bytes(raw_bytes: &[u8]) -> (String, String, Vec<OutgoingAttachment>) {
+    let (headers_raw, body_bytes) = split_headers_body_bytes(raw_bytes);
+    let headers = unfold_headers(&String::from_utf8_lossy(headers_raw));
     let subject = headers
         .iter()
         .find(|(k, _)| k == "subject")
@@ -384,8 +533,24 @@ fn parse_rfc5322_subject_and_body(raw: &str) -> (String, String) {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "(no subject)".to_string());
 
-    let clean_body = extract_clean_text_body(&headers, body_part);
-    (subject, clean_body)
+    let mut plain_body: Option<String> = None;
+    let mut html_fallback: Option<String> = None;
+    let mut attachments: Vec<OutgoingAttachment> = Vec::new();
+    walk_mime_part(
+        &headers,
+        body_bytes,
+        &mut plain_body,
+        &mut html_fallback,
+        &mut attachments,
+    );
+
+    let body = plain_body.or(html_fallback).unwrap_or_default();
+    (subject, body, attachments)
+}
+
+#[allow(dead_code)]
+pub fn parse_rfc5322_full(raw: &str) -> (String, String, Vec<OutgoingAttachment>) {
+    parse_rfc5322_full_bytes(raw.as_bytes())
 }
 
 #[cfg(test)]
@@ -411,8 +576,46 @@ Content-Transfer-Encoding: quoted-printable\n\
 <!DOCTYPE html><html><body>Ciao</body></html>\n\
 ------BFZCALXPHQZ1Y9O3HE9ZFIN6SZ6JY5--\n";
 
-        let (subj, body) = parse_rfc5322_subject_and_body(raw);
+        let (subj, body, atts) = parse_rfc5322_full(raw);
         assert_eq!(subj, "Prova da telefono è ok");
         assert_eq!(body, "Ciao Alice, questa è una riga pulita!");
+        assert!(atts.is_empty());
+    }
+
+    #[test]
+    fn parses_multipart_mixed_with_nested_alternative_and_pdf_attachment() {
+        let pdf_bytes = b"%PDF-1.4\n%FSMP-BINARY-\x00\xff\x13\x37\n%%EOF\n";
+        let pdf_b64 = B64.encode(pdf_bytes);
+        let raw = format!(
+            "From: alice@p.fsmp\r\n\
+To: bob@acme.o.fsmp\r\n\
+Subject: Document with PDF\r\n\
+Content-Type: multipart/mixed; boundary=\"MIX123\"\r\n\
+\r\n\
+--MIX123\r\n\
+Content-Type: multipart/alternative; boundary=\"ALT456\"\r\n\
+\r\n\
+--ALT456\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: 8bit\r\n\
+\r\n\
+Please find the signed PDF attached.\r\n\
+--ALT456--\r\n\
+--MIX123\r\n\
+Content-Type: application/pdf; name=\"contract_final.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"contract_final.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+{pdf_b64}\r\n\
+--MIX123--\r\n"
+        );
+
+        let (subj, body, atts) = parse_rfc5322_full(&raw);
+        assert_eq!(subj, "Document with PDF");
+        assert_eq!(body, "Please find the signed PDF attached.");
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].filename, "contract_final.pdf");
+        assert_eq!(atts[0].mime_type, "application/pdf");
+        assert_eq!(atts[0].data.as_slice(), pdf_bytes);
     }
 }

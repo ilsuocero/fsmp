@@ -158,7 +158,17 @@ public class MainActivity extends Activity {
                 if (!cleanSeed.matches("^[0-9a-f]{64}$")) {
                     return "{\"error\":\"Master Seed must be 64 hex characters\"}";
                 }
-                String cleanRelay = relayUrl.trim().replaceAll("/+$", "");
+                StringBuilder relayCsv = new StringBuilder();
+                if (relayUrl != null) {
+                    for (String part : relayUrl.split(",")) {
+                        String cleanPart = part.trim().replaceAll("/+$", "");
+                        if (!cleanPart.isEmpty()) {
+                            if (relayCsv.length() > 0) relayCsv.append(',');
+                            relayCsv.append(cleanPart);
+                        }
+                    }
+                }
+                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "http://fsmp.lan";
 
                 getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE)
                         .edit()

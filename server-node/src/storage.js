@@ -1,17 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+const MS_PER_DAY = 86_400_000;
+
 /**
  * File-backed blind Zero-Knowledge storage.
  * Only holds signed public NameClaims, opaque 4096-byte frames, blinded pass commitments,
  * and uniform 256 KiB ciphertext chunks. Never stores plaintext messages or sender metadata.
  */
 export class RelayStorage {
-  constructor(dataDir) {
+  constructor(dataDir, options = {}) {
     this.dataDir = path.resolve(dataDir);
     this.blobsDir = path.join(this.dataDir, 'blobs');
     this.framesDir = path.join(this.dataDir, 'frames');
     this.statePath = path.join(this.dataDir, 'state.json');
+
+    this.maxFramesPerMailbox = Number(
+      options.maxFramesPerMailbox ?? process.env.FSMP_MAX_FRAMES_PER_MAILBOX ?? 2000,
+    );
+    this.maxTotalBlobs = Number(options.maxTotalBlobs ?? process.env.FSMP_MAX_BLOBS ?? 8192);
+    this.blobTtlDays = Number(options.blobTtlDays ?? process.env.FSMP_BLOB_TTL_DAYS ?? 14);
+    this.passTtlDays = Number(options.passTtlDays ?? 30);
 
     fs.mkdirSync(this.blobsDir, { recursive: true });
     fs.mkdirSync(this.framesDir, { recursive: true });
@@ -80,8 +89,15 @@ export class RelayStorage {
     if (!this.state.mailboxes[mailboxTagHex]) {
       this.state.mailboxes[mailboxTagHex] = [];
     }
+    const queue = this.state.mailboxes[mailboxTagHex];
+    while (queue.length >= this.maxFramesPerMailbox) {
+      const oldest = queue.shift();
+      if (oldest) {
+        fs.rmSync(path.join(this.framesDir, oldest.file), { force: true });
+      }
+    }
     const entry = { seq, file, frameKind, coarseTtlDay };
-    this.state.mailboxes[mailboxTagHex].push(entry);
+    queue.push(entry);
     this.#flush();
     return entry;
   }
@@ -99,9 +115,27 @@ export class RelayStorage {
 
   putBlob(locatorHex, bytes) {
     const blobPath = path.join(this.blobsDir, `${locatorHex}.bin`);
-    if (!fs.existsSync(blobPath)) {
-      fs.writeFileSync(blobPath, bytes);
+    if (fs.existsSync(blobPath)) {
+      return;
     }
+
+    const existing = fs
+      .readdirSync(this.blobsDir)
+      .filter((name) => name.endsWith('.bin'))
+      .map((name) => {
+        const p = path.join(this.blobsDir, name);
+        return { p, mtimeMs: fs.statSync(p).mtimeMs };
+      });
+
+    if (existing.length >= this.maxTotalBlobs) {
+      existing.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const toRemove = existing.length - this.maxTotalBlobs + 1;
+      for (let i = 0; i < toRemove; i++) {
+        fs.rmSync(existing[i].p, { force: true });
+      }
+    }
+
+    fs.writeFileSync(blobPath, bytes);
   }
 
   getBlob(locatorHex) {
@@ -109,6 +143,68 @@ export class RelayStorage {
     const blobPath = path.join(this.blobsDir, `${locatorHex}.bin`);
     if (!fs.existsSync(blobPath)) return null;
     return fs.readFileSync(blobPath);
+  }
+
+  pruneExpired(nowMs = Date.now()) {
+    const currentUtcDay = Math.floor(nowMs / MS_PER_DAY);
+    let expiredClaims = 0;
+    let expiredFrames = 0;
+    let expiredBlobs = 0;
+    let expiredPasses = 0;
+
+    for (const [addr, rec] of Object.entries(this.state.claims)) {
+      if (typeof rec.expiresAtMs === 'number' && nowMs > rec.expiresAtMs) {
+        delete this.state.claims[addr];
+        expiredClaims++;
+      }
+    }
+
+    for (const [tag, queue] of Object.entries(this.state.mailboxes)) {
+      const kept = [];
+      for (const entry of queue) {
+        if (typeof entry.coarseTtlDay === 'number' && entry.coarseTtlDay < currentUtcDay) {
+          fs.rmSync(path.join(this.framesDir, entry.file), { force: true });
+          expiredFrames++;
+        } else {
+          kept.push(entry);
+        }
+      }
+      if (kept.length === 0) {
+        delete this.state.mailboxes[tag];
+      } else if (kept.length !== queue.length) {
+        this.state.mailboxes[tag] = kept;
+      }
+    }
+
+    for (const [tag, commitments] of Object.entries(this.state.passes)) {
+      for (const [c, info] of Object.entries(commitments)) {
+        const ageMs = nowMs - (info.registeredAtMs ?? nowMs);
+        if (ageMs > this.passTtlDays * MS_PER_DAY || (info.spent && ageMs > 7 * MS_PER_DAY)) {
+          delete commitments[c];
+          expiredPasses++;
+        }
+      }
+      if (Object.keys(commitments).length === 0) {
+        delete this.state.passes[tag];
+      }
+    }
+
+    const blobCutoffMs = this.blobTtlDays * MS_PER_DAY;
+    for (const name of fs.readdirSync(this.blobsDir)) {
+      if (!name.endsWith('.bin')) continue;
+      const p = path.join(this.blobsDir, name);
+      const stat = fs.statSync(p);
+      if (nowMs - stat.mtimeMs > blobCutoffMs) {
+        fs.rmSync(p, { force: true });
+        expiredBlobs++;
+      }
+    }
+
+    if (expiredClaims > 0 || expiredFrames > 0 || expiredPasses > 0) {
+      this.#flush();
+    }
+
+    return { expiredClaims, expiredFrames, expiredBlobs, expiredPasses };
   }
 
   stats() {

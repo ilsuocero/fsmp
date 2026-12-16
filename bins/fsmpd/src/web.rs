@@ -1,8 +1,8 @@
 use crate::state::AppState;
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
-    response::Html,
+    http::{header, StatusCode},
+    response::{Html, IntoResponse},
     routing::{get, post},
     Json, Router,
 };
@@ -28,6 +28,8 @@ struct StatusResponse {
     shredded_count: usize,
     imap_addr: String,
     smtp_addr: String,
+    relays: Vec<String>,
+    cached_contacts_count: usize,
     model_b_trustee_shares: Vec<VerifiableShare>,
 }
 
@@ -66,6 +68,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(index_html))
         .route("/api/status", get(get_status))
         .route("/api/messages", get(get_messages))
+        .route("/api/messages/:msg_id/attachments/:idx", get(get_attachment))
         .route("/api/send", post(post_send))
         .route("/api/messages/:msg_id/flag", post(post_flag))
         .route("/api/messages/:msg_id/shred", post(post_shred))
@@ -82,6 +85,8 @@ async fn index_html() -> Html<&'static str> {
 async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
     let crdt = state.crdt.read().await;
     let merkle_root = state.merkle_root.read().await.clone();
+    let relays = state.active_relays().await;
+    let cached_contacts_count = state.verified_claims.read().await.len();
     let policy_str = match &state.policy {
         EnterprisePolicy::ModelAPureZk => "Model A (Pure Zero-Knowledge)".to_string(),
         EnterprisePolicy::ModelBThresholdEscrow { threshold, total, .. } => {
@@ -89,7 +94,7 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
         }
     };
     Json(StatusResponse {
-        protocol: "FSMP v0.1",
+        protocol: "FSMP v0.4",
         address: state.config.address.canonical(),
         bridge_email: state.config.address.to_bridge_email(),
         mnemonic_tag: format!("#{}", state.mnemonic_tag),
@@ -101,6 +106,8 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
         shredded_count: crdt.shredded_ids.len(),
         imap_addr: state.config.imap_addr.clone(),
         smtp_addr: state.config.smtp_addr.clone(),
+        relays,
+        cached_contacts_count,
         model_b_trustee_shares: state.model_b_trustee_shares.clone(),
     })
 }
@@ -165,12 +172,46 @@ async fn post_flag(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+async fn get_attachment(
+    State(state): State<Arc<AppState>>,
+    Path((msg_id, idx)): Path<(String, usize)>,
+) -> impl IntoResponse {
+    let meta = {
+        let crdt = state.crdt.read().await;
+        crdt.messages
+            .get(&msg_id)
+            .and_then(|m| m.attachments.get(idx))
+            .cloned()
+    };
+    let Some(att) = meta else {
+        return (StatusCode::NOT_FOUND, "Attachment not found").into_response();
+    };
+    match state.load_attachment_bytes(&att).await {
+        Ok(bytes) => {
+            let safe_name = att.filename.replace(['"', '\r', '\n'], "_");
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, att.mime_type),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{safe_name}\""),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
 async fn post_shred(
     State(state): State<Arc<AppState>>,
     Path(msg_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     state
-        .apply_and_broadcast_mutation(CrdtMutation::ShredMessage { msg_id })
+        .shred_message_and_attachments(msg_id)
         .await
         .map(|_| Json(serde_json::json!({ "shredded": true })))
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
@@ -314,7 +355,7 @@ async function refresh() {
     `${st.address} (${st.mnemonicTag}) | Thunderbird: ${st.bridgeEmail} | Device: ${st.deviceIdHex.slice(0,8)}`;
   document.getElementById('policyPill').textContent = st.policy;
   document.getElementById('crdtStats').textContent =
-    `Ops in DAG: ${st.crdtOpsCount} | Active messages: ${st.messageCount} | Shredded tombstones: ${st.shreddedCount}`;
+    `Ops in DAG: ${st.crdtOpsCount} | Active messages: ${st.messageCount} | Shredded: ${st.shreddedCount} | Relays: ${(st.relays || []).length} | Pinned keys: ${st.cachedContactsCount || 0}`;
 
   const msgs = await (await fetch('/api/messages')).json();
   const root = document.getElementById('messagesList');
@@ -330,6 +371,7 @@ async function refresh() {
       </div>
       <div style="margin:6px 0;font-weight:600">${escapeHtml(m.subject)}</div>
       <div style="font-size:13px;white-space:pre-wrap">${escapeHtml(m.body_markdown)}</div>
+      ${(m.attachments && m.attachments.length) ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">${m.attachments.map((a, idx) => `<a class="badge" style="color:var(--accent);text-decoration:none" href="/api/messages/${encodeURIComponent(m.msg_id)}/attachments/${idx}">&#128206; ${escapeHtml(a.filename)} (${Math.max(1, Math.round(a.real_size / 1024))} KB)</a>`).join('')}</div>` : ''}
       <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
         <span class="badge ${m.auth_mode === 'SignedPecGrade' ? 'pec' : 'deniable'}">${m.auth_mode}</span>
         ${m.compliance_audited ? `<span class="badge warn">${escapeHtml(m.compliance_notice || 'Model B Escrow')}</span>` : ''}
