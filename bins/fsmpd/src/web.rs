@@ -439,7 +439,7 @@ async fn get_status(
     let Some(state) = state_opt else {
         if registry.accounts.read().await.is_empty() && q.account.is_none() {
             return Ok(Json(StatusResponse {
-                protocol: "FSMP v0.8.0",
+                protocol: "FSMP v0.8.1",
                 address: String::new(),
                 bridge_email: String::new(),
                 mnemonic_tag: String::new(),
@@ -478,7 +478,7 @@ async fn get_status(
         }
     };
     Ok(Json(StatusResponse {
-        protocol: "FSMP v0.8.0",
+        protocol: "FSMP v0.8.1",
         address: state.config.address.canonical(),
         bridge_email: state.config.address.to_bridge_email(),
         mnemonic_tag: format!("#{}", state.mnemonic_tag),
