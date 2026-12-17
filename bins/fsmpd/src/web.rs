@@ -348,7 +348,7 @@ async fn get_status(
         }
     };
     Ok(Json(StatusResponse {
-        protocol: "FSMP v0.7.1",
+        protocol: "FSMP v0.7.2",
         address: state.config.address.canonical(),
         bridge_email: state.config.address.to_bridge_email(),
         mnemonic_tag: format!("#{}", state.mnemonic_tag),

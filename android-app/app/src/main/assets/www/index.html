@@ -59,7 +59,7 @@
   </div>
   <div id="hdrIdentity" class="sub">Native ARM64 Rust Daemon (IMAP/SMTP Local Loopback)</div>
   <div class="badges">
-    <span class="pill ok">v0.7.1 • FSMP02</span>
+    <span id="hdrVerBadge" class="pill ok">v0.7.2 • FSMP02</span>
     <span class="pill ok">X-Wing PQXDH</span>
     <span class="pill ok">Multi-Identity</span>
   </div>
@@ -251,6 +251,14 @@
 
     <!-- TAB 4: LOGS -->
     <div id="tab-logs" class="tab-panel" style="display:none">
+      <div class="card">
+        <h3>Release &amp; Runtime Info</h3>
+        <div class="kv">
+          App Release: <code id="logAppVer">FSMP Sovereign Bridge v0.7.2 (build 16)</code><br/>
+          Core Protocol: <code id="logProtoVer">FSMP v0.7.2 • Wire FSMP02</code><br/>
+          Device: <code id="logDeviceMfg">ARM64 (arm64-v8a)</code>
+        </div>
+      </div>
       <div class="card">
         <h3>Native Rust Daemon Logs</h3>
         <button class="secondary" style="margin-top:0;margin-bottom:8px" type="button" onclick="refreshState()">Refresh Now</button>
@@ -1111,6 +1119,18 @@ function applyState(st) {
   renderBridgeQuickAccounts(accounts);
   renderIdentitiesAccordion(accounts);
   updateRecoveryAccountSelect(accounts);
+  const appVer = st.appVersionName || '0.7.2';
+  const appBuild = st.appVersionCode || 16;
+  const protoVer = (st.daemon && st.daemon.protocol) ? st.daemon.protocol : 'FSMP v0.7.2';
+  const mfg = st.manufacturer ? `${st.manufacturer} • ARM64 (arm64-v8a)` : 'ARM64 (arm64-v8a)';
+  const hdrVerEl = document.getElementById('hdrVerBadge');
+  if (hdrVerEl) hdrVerEl.textContent = `v${appVer} • FSMP02`;
+  const logAppEl = document.getElementById('logAppVer');
+  if (logAppEl) logAppEl.textContent = `FSMP Sovereign Bridge v${appVer} (build ${appBuild})`;
+  const logProtoEl = document.getElementById('logProtoVer');
+  if (logProtoEl) logProtoEl.textContent = `${protoVer} • Wire FSMP02`;
+  const logMfgEl = document.getElementById('logDeviceMfg');
+  if (logMfgEl) logMfgEl.textContent = mfg;
   document.getElementById('logsOut').textContent = (st.logs || []).join('\n') || '(no logs yet)';
 
   const isPrimaryPersonal = String(st.address || '').startsWith('p:');

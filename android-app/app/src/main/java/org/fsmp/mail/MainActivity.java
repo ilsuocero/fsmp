@@ -11,6 +11,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -174,6 +175,15 @@ public class MainActivity extends Activity {
                 out.put("batteryUnrestricted", isBatteryOptimizationIgnored());
                 out.put("isXiaomi", isXiaomiFamily());
                 out.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
+                try {
+                    PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+                    out.put("appVersionName", pInfo.versionName != null ? pInfo.versionName : "0.7.2");
+                    long vCode = Build.VERSION.SDK_INT >= 28 ? pInfo.getLongVersionCode() : pInfo.versionCode;
+                    out.put("appVersionCode", vCode);
+                } catch (Exception ignored) {
+                    out.put("appVersionName", "0.7.2");
+                    out.put("appVersionCode", 16);
+                }
                 out.put("logs", new JSONArray(FsmpBridgeService.getLogsSnapshot()));
 
                 String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
