@@ -118,6 +118,7 @@ public class FsmpBridgeService extends Service {
         String localPass = prefs.getString("localPass", "");
         String adminToken = ensureAdminToken(prefs);
         ensureDataDirName(prefs, address, seedHex);
+        int coverSecs = prefs.getInt("coverSecs", 300);
 
         if (!configured || address.isEmpty() || seedHex.isEmpty()) {
             shouldRun = false;
@@ -141,12 +142,12 @@ public class FsmpBridgeService extends Service {
             startForeground(NOTIF_ID, notif);
         }
 
-        String cfgSig = address + "|" + seedHex + "|" + relayUrl + "|" + lanIp + "|" + orgCert + "|" + localPass + "|" + adminToken;
+        String cfgSig = address + "|" + seedHex + "|" + relayUrl + "|" + lanIp + "|" + orgCert + "|" + localPass + "|" + adminToken + "|" + coverSecs;
         if (ACTION_ENSURE_RUNNING.equals(action) && isDaemonAlive() && cfgSig.equals(activeConfigSignature)) {
             return START_STICKY;
         }
 
-        restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, localPass, adminToken, cfgSig);
+        restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, localPass, adminToken, coverSecs, cfgSig);
         return START_STICKY;
     }
 
@@ -246,6 +247,7 @@ public class FsmpBridgeService extends Service {
             String orgCert,
             String localPass,
             String adminToken,
+            int coverSecs,
             String cfgSig
     ) {
         stopDaemon();
@@ -295,7 +297,7 @@ public class FsmpBridgeService extends Service {
             env.put("FSMP_HTTP_ADDR", "127.0.0.1:7780");
             env.put("FSMP_IMAP_ADDR", "127.0.0.1:1143");
             env.put("FSMP_SMTP_ADDR", "127.0.0.1:1025");
-            env.put("FSMP_COVER_SECS", "45");
+            env.put("FSMP_COVER_SECS", String.valueOf(Math.max(0, Math.min(3600, coverSecs))));
 
             String resolveSpec = buildResolveSpec(relayUrl, lanIp);
             if (!resolveSpec.isEmpty()) {
@@ -351,7 +353,7 @@ public class FsmpBridgeService extends Service {
                         appendLog("[watchdog] Native fsmpd exited unexpectedly (code " + exitCode + "); respawning in 2s...");
                         Thread.sleep(2000L);
                         if (shouldRun && myGen == daemonGeneration) {
-                            restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, localPass, adminToken, cfgSig);
+                            restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, localPass, adminToken, coverSecs, cfgSig);
                         }
                     }
                 } catch (InterruptedException ignored) {

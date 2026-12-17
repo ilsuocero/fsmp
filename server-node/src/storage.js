@@ -41,6 +41,9 @@ export class RelayStorage {
           : (process.env.FSMP_MAX_POW_FRAMES_PER_MAILBOX ?? 256)),
     );
     this.maxPassesPerMailbox = Number(options.maxPassesPerMailbox ?? 2048);
+    this.maxTotalFrames = Number(
+      options.maxTotalFrames ?? process.env.FSMP_MAX_TOTAL_FRAMES ?? 50_000,
+    );
     this.maxTotalBlobs = Number(options.maxTotalBlobs ?? process.env.FSMP_MAX_BLOBS ?? 8192);
     this.maxBlobsPerUploader = Number(options.maxBlobsPerUploader ?? 512);
     this.blobTtlDays = Number(options.blobTtlDays ?? process.env.FSMP_BLOB_TTL_DAYS ?? 14);
@@ -806,6 +809,22 @@ export class RelayStorage {
         }
       }
 
+      const { totalCnt } = this.db.prepare(`SELECT COUNT(*) AS totalCnt FROM frames`).get();
+      if (totalCnt >= this.maxTotalFrames) {
+        const globalOverflow = totalCnt - this.maxTotalFrames + 1;
+        const oldGlobal = this.db
+          .prepare(
+            `SELECT seq, file FROM frames
+             ORDER BY CASE WHEN lane = 'pow' THEN 0 ELSE 1 END ASC, seq ASC
+             LIMIT ?`,
+          )
+          .all(globalOverflow);
+        for (const r of oldGlobal) {
+          this.db.prepare(`DELETE FROM frames WHERE seq = ?`).run(r.seq);
+          if (r.file) evictRows.push(r.file);
+        }
+      }
+
       const ins = this.db
         .prepare(
           `INSERT INTO frames (mailbox_tag_hex, lane, frame_kind, coarse_ttl_day, created_at_ms, file)
@@ -1059,6 +1078,7 @@ export class RelayStorage {
       relayKtPkHex: this.ktPkHex,
       mailboxCount,
       totalStoredFrames,
+      maxTotalFrames: this.maxTotalFrames,
       priorityStoredFrames,
       powStoredFrames,
       deletedOnAckCount: Number(ackRow?.val ?? 0),

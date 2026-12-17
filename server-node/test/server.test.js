@@ -1072,3 +1072,95 @@ test('FSMP Milestone 4: Org cert2/invite2 Revocation, Model B Org Escrow, Confus
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('FSMP v0.7.3 Anti-DoS: XFF spoofing guard, stream cap, and global frame eviction', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-antidos-test-'));
+  const { server, storage } = createFsmpRelayServer({
+    dataDir: dir,
+    claimPowBits: 8,
+    stampPowBits: 8,
+    trustProxy: true,
+    rateLimitPer10s: 20,
+    writeRateLimitPer10s: 3,
+    maxStreamsPerIp: 2,
+    maxTotalFrames: 4,
+    maxFramesPerMailbox: 10,
+    maxPowFramesPerMailbox: 10,
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const { claim, mailboxTagHex, ed25519PkHex, priv } = mineClaim('p:antidos', 8);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(claim),
+        })
+      ).status,
+      200,
+    );
+
+    // 1. Spoofing left-most X-Forwarded-For entries must NOT bypass writeRateLimitPer10s
+    const fakeFrame = new Uint8Array(4096);
+    fakeFrame.set(Buffer.from('FSMP02'));
+    let blocked429 = 0;
+    for (let i = 0; i < 6; i++) {
+      const r = await fetch(`${baseUrl}/api/v1/relay/frame`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          // Leftmost IP rotates, rightmost proxy-set IP stays constant
+          'X-Forwarded-For': `1.1.1.${i}, 203.0.113.99`,
+        },
+        body: fakeFrame,
+      });
+      if (r.status === 429) blocked429++;
+    }
+    assert.ok(blocked429 >= 2, `Expected >=2 429s despite XFF spoofing, got ${blocked429}`);
+
+    // 2. Concurrent live long-poll stream cap (maxStreamsPerIp = 2)
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = fetch(`${baseUrl}/api/v1/relay/live/${mailboxTagHex}?timeoutMs=5000`, {
+      headers: relayAuthHeaders(priv, ed25519PkHex, 'relay_live', mailboxTagHex, 'live'),
+      signal: ac1.signal,
+    }).catch(() => null);
+    const p2 = fetch(`${baseUrl}/api/v1/relay/live/${mailboxTagHex}?timeoutMs=5000`, {
+      headers: relayAuthHeaders(priv, ed25519PkHex, 'relay_live', mailboxTagHex, 'live'),
+      signal: ac2.signal,
+    }).catch(() => null);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const overRes = await fetch(`${baseUrl}/api/v1/relay/live/${mailboxTagHex}?timeoutMs=2000`, {
+      headers: relayAuthHeaders(priv, ed25519PkHex, 'relay_live', mailboxTagHex, 'live'),
+    });
+    assert.equal(overRes.status, 429);
+    ac1.abort();
+    ac2.abort();
+    await Promise.all([p1, p2]);
+
+    // 3. Global maxTotalFrames (4) evicts oldest 'pow' frames first and keeps 'priority' frames
+    const tagA = 'aa'.repeat(32);
+    const tagB = 'bb'.repeat(32);
+    const fBytes = new Uint8Array(4096);
+    storage.appendFrame(tagA, fBytes, 'priority', 20000);
+    storage.appendFrame(tagB, fBytes, 'pow', 20000);
+    storage.appendFrame(tagB, fBytes, 'pow', 20000);
+    storage.appendFrame(tagB, fBytes, 'pow', 20000);
+    // 5th frame triggers global cap eviction (must evict one pow frame, leaving tagA priority intact)
+    storage.appendFrame(tagB, fBytes, 'pow', 20000);
+
+    const stats = storage.stats();
+    assert.equal(stats.totalStoredFrames, 4);
+    assert.equal(stats.priorityStoredFrames, 1);
+    assert.equal(stats.powStoredFrames, 3);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

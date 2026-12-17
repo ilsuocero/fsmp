@@ -59,7 +59,7 @@
   </div>
   <div id="hdrIdentity" class="sub">Native ARM64 Rust Daemon (IMAP/SMTP Local Loopback)</div>
   <div class="badges">
-    <span id="hdrVerBadge" class="pill ok">v0.7.2 • FSMP02</span>
+    <span id="hdrVerBadge" class="pill ok">v0.7.3 • FSMP02</span>
     <span class="pill ok">X-Wing PQXDH</span>
     <span class="pill ok">Multi-Identity</span>
   </div>
@@ -211,6 +211,12 @@
             <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'https://fsmp.narrasite.com', '')">Public Seed (fsmp.narrasite.com)</button>
             <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
           </div>
+          <label>Cover Traffic Interval</label>
+          <select id="cfgCoverSecs">
+            <option value="300">Every 5 min (Balanced Default)</option>
+            <option value="60">Every 60 sec (High Cover)</option>
+            <option value="0">Off (Battery Saver)</option>
+          </select>
           <button type="button" onclick="saveRelaySettings()">Save Relay Settings &amp; Restart Bridge</button>
         </details>
       </div>
@@ -254,8 +260,8 @@
       <div class="card">
         <h3>Release &amp; Runtime Info</h3>
         <div class="kv">
-          App Release: <code id="logAppVer">FSMP Sovereign Bridge v0.7.2 (build 16)</code><br/>
-          Core Protocol: <code id="logProtoVer">FSMP v0.7.2 • Wire FSMP02</code><br/>
+          App Release: <code id="logAppVer">FSMP Sovereign Bridge v0.7.3 (build 17)</code><br/>
+          Core Protocol: <code id="logProtoVer">FSMP v0.7.3 • Wire FSMP02</code><br/>
           Device: <code id="logDeviceMfg">ARM64 (arm64-v8a)</code>
         </div>
       </div>
@@ -452,9 +458,10 @@ function initAndStart(prefix) {
 function saveRelaySettings() {
   const relay = document.getElementById('cfgRelay').value;
   const lanIp = document.getElementById('cfgLanIp').value;
+  const coverSecs = Number(document.getElementById('cfgCoverSecs')?.value ?? 300);
   setBanner('Updating relay settings and restarting bridge...');
   setTimeout(() => {
-    const res = JSON.parse(FsmpBridgeCtl.updateRelaySettings(relay, lanIp));
+    const res = JSON.parse(FsmpBridgeCtl.updateRelaySettings(relay, lanIp, coverSecs));
     if (res.error) setBanner(res.error, true);
     else {
       setBanner('Relay settings updated');
@@ -1111,17 +1118,19 @@ function applyState(st) {
   const oemHint = document.getElementById('oemHint');
   if (oemHint) oemHint.style.display = st.isXiaomi ? 'block' : 'none';
 
-  if (document.activeElement?.tagName !== 'INPUT') {
+  if (document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'SELECT') {
     document.getElementById('cfgRelay').value = st.relayUrl || '';
     document.getElementById('cfgLanIp').value = st.lanIp || '';
+    const covEl = document.getElementById('cfgCoverSecs');
+    if (covEl) covEl.value = String(st.coverSecs ?? 300);
   }
 
   renderBridgeQuickAccounts(accounts);
   renderIdentitiesAccordion(accounts);
   updateRecoveryAccountSelect(accounts);
-  const appVer = st.appVersionName || '0.7.2';
-  const appBuild = st.appVersionCode || 16;
-  const protoVer = (st.daemon && st.daemon.protocol) ? st.daemon.protocol : 'FSMP v0.7.2';
+  const appVer = st.appVersionName || '0.7.3';
+  const appBuild = st.appVersionCode || 17;
+  const protoVer = (st.daemon && st.daemon.protocol) ? st.daemon.protocol : 'FSMP v0.7.3';
   const mfg = st.manufacturer ? `${st.manufacturer} • ARM64 (arm64-v8a)` : 'ARM64 (arm64-v8a)';
   const hdrVerEl = document.getElementById('hdrVerBadge');
   if (hdrVerEl) hdrVerEl.textContent = `v${appVer} • FSMP02`;

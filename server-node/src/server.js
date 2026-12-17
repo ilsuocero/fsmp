@@ -32,6 +32,14 @@ import { RelayStorage } from './storage.js';
 
 const MS_PER_DAY = 86_400_000;
 const MAX_KNOWN_PEERS = 64;
+const MAX_TRACKED_IPS = 16_384;
+const MAX_SEEN_AUTH_SIGS = 65_536;
+const MAX_LIVE_WAITERS_PER_TAG = 8;
+
+function isLoopbackSocket(addr) {
+  if (!addr) return false;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
 
 function normalizePeerUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return null;
@@ -53,6 +61,14 @@ export function createFsmpRelayServer(options = {}) {
     (process.env.FSMP_PEERS ? process.env.FSMP_PEERS.split(',') : []);
   const rateLimitPer10s = Number(
     options.rateLimitPer10s ?? process.env.FSMP_RATE_LIMIT_10S ?? 240,
+  );
+  const writeRateLimitPer10s = Number(
+    options.writeRateLimitPer10s ??
+      process.env.FSMP_WRITE_RATE_LIMIT_10S ??
+      (rateLimitPer10s > 0 ? Math.max(20, Math.floor(rateLimitPer10s / 3)) : 0),
+  );
+  const maxStreamsPerIp = Number(
+    options.maxStreamsPerIp ?? process.env.FSMP_MAX_STREAMS_PER_IP ?? 24,
   );
   const trustProxy = Boolean(options.trustProxy ?? process.env.FSMP_TRUST_PROXY === '1');
   const allowPrivatePeers = Boolean(
@@ -82,8 +98,12 @@ export function createFsmpRelayServer(options = {}) {
     }
   }
 
-  // Per-IP 10-second sliding bucket rate limiter
+  // Ephemeral per-boot HMAC salt so raw IPs are never stored in memory
+  const ephemeralIpSalt = crypto.randomBytes(32);
+  // Per-IP 10-second dual-tier sliding bucket rate limiter
   const ipWindowMap = new Map();
+  // Concurrent WS / live-poll stream counters per IP key
+  const activeStreamsByIp = new Map();
   // WebSocket subscribers: mailboxTagHex -> Set<WebSocket>
   const subscribers = new Map();
   // Replay cache for signed relay control operations
@@ -164,32 +184,67 @@ export function createFsmpRelayServer(options = {}) {
           statusCode: 401,
         });
       }
+      if (seenAuthSigs.size >= MAX_SEEN_AUTH_SIGS) {
+        const oldestSig = seenAuthSigs.keys().next().value;
+        if (oldestSig !== undefined) seenAuthSigs.delete(oldestSig);
+      }
       seenAuthSigs.set(sigNorm, Date.now() + 10 * 60_000);
     }
   }
 
-  function getClientIp(req) {
-    if (trustProxy) {
-      const fwd = req.headers['x-forwarded-for'];
-      if (typeof fwd === 'string' && fwd.trim()) {
-        return fwd.split(',')[0].trim();
+  function getClientIpKey(req) {
+    let rawIp = req.socket?.remoteAddress ?? 'unknown';
+    if (trustProxy && isLoopbackSocket(rawIp)) {
+      const realIp = req.headers['x-real-ip'];
+      if (typeof realIp === 'string' && realIp.trim()) {
+        rawIp = realIp.trim();
+      } else {
+        const fwd = req.headers['x-forwarded-for'];
+        if (typeof fwd === 'string' && fwd.trim()) {
+          const parts = fwd.split(',').map((s) => s.trim()).filter(Boolean);
+          if (parts.length > 0) {
+            rawIp = parts[parts.length - 1];
+          }
+        }
       }
     }
-    return req.socket?.remoteAddress ?? 'unknown';
+    return crypto.createHmac('sha256', ephemeralIpSalt).update(rawIp).digest('hex').slice(0, 32);
   }
 
-  function isRateLimited(req) {
+  function checkRateLimit(ipKey, isWrite = false) {
     if (!Number.isFinite(rateLimitPer10s) || rateLimitPer10s <= 0) return false;
-    const ip = getClientIp(req);
     const now = Date.now();
-    let bucket = ipWindowMap.get(ip);
+    let bucket = ipWindowMap.get(ipKey);
     if (!bucket || now - bucket.windowStart >= 10_000) {
-      bucket = { windowStart: now, count: 1 };
-      ipWindowMap.set(ip, bucket);
+      if (!bucket && ipWindowMap.size >= MAX_TRACKED_IPS) {
+        const oldestKey = ipWindowMap.keys().next().value;
+        if (oldestKey !== undefined) ipWindowMap.delete(oldestKey);
+      }
+      bucket = { windowStart: now, totalCount: 1, writeCount: isWrite ? 1 : 0 };
+      ipWindowMap.set(ipKey, bucket);
       return false;
     }
-    bucket.count++;
-    return bucket.count > rateLimitPer10s;
+    bucket.totalCount++;
+    if (isWrite) bucket.writeCount++;
+    if (bucket.totalCount > rateLimitPer10s) return true;
+    if (isWrite && Number.isFinite(writeRateLimitPer10s) && writeRateLimitPer10s > 0 && bucket.writeCount > writeRateLimitPer10s) {
+      return true;
+    }
+    return false;
+  }
+
+  function acquireStream(ipKey) {
+    if (!Number.isFinite(maxStreamsPerIp) || maxStreamsPerIp <= 0) return true;
+    const cur = activeStreamsByIp.get(ipKey) ?? 0;
+    if (cur >= maxStreamsPerIp) return false;
+    activeStreamsByIp.set(ipKey, cur + 1);
+    return true;
+  }
+
+  function releaseStream(ipKey) {
+    const cur = activeStreamsByIp.get(ipKey) ?? 0;
+    if (cur <= 1) activeStreamsByIp.delete(ipKey);
+    else activeStreamsByIp.set(ipKey, cur - 1);
   }
 
   function winsHashTieBreak(newHashHex, existingHashHex) {
@@ -754,12 +809,18 @@ export function createFsmpRelayServer(options = {}) {
 
   const server = http.createServer(async (req, res) => {
     try {
-      if (isRateLimited(req)) {
-        return sendJson(res, 429, { error: 'Rate limit exceeded' });
-      }
-
       const url = new URL(req.url ?? '/', 'http://localhost');
       const pathname = url.pathname;
+      const ipKey = getClientIpKey(req);
+      const isWriteOp =
+        req.method === 'POST' &&
+        (pathname.startsWith('/api/v1/ledger/') ||
+          pathname === '/api/v1/relay/frame' ||
+          pathname === '/api/v1/blobs' ||
+          pathname === '/api/v1/peers/announce');
+      if (checkRateLimit(ipKey, isWriteOp)) {
+        return sendJson(res, 429, { error: 'Rate limit exceeded' });
+      }
 
       if (req.method === 'GET' && (pathname === '/org' || pathname === '/org/')) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -776,7 +837,7 @@ export function createFsmpRelayServer(options = {}) {
       if (req.method === 'GET' && pathname === '/health') {
         return sendJson(res, 200, {
           protocol: 'FSMP',
-          version: '0.7.0',
+          version: '0.7.3',
           role: 'seed-ledger-zk-relay',
           zeroKnowledge: true,
           claimPowBits,
@@ -1209,6 +1270,10 @@ export function createFsmpRelayServer(options = {}) {
           return sendJson(res, 200, { mailboxTagHex: tag, mode: 'parked', frames: parked });
         }
 
+        if (!acquireStream(ipKey)) {
+          return sendJson(res, 429, { error: 'Too many concurrent live streams from this IP' });
+        }
+
         const reqTimeout = Number(url.searchParams.get('timeoutMs') ?? '15000');
         const timeoutMs = Number.isFinite(reqTimeout)
           ? Math.max(1000, Math.min(25_000, reqTimeout))
@@ -1216,10 +1281,31 @@ export function createFsmpRelayServer(options = {}) {
 
         if (!liveWaiters.has(tag)) liveWaiters.set(tag, new Set());
         const waiters = liveWaiters.get(tag);
-        const waiter = { res, timer: null };
+        if (waiters.size >= MAX_LIVE_WAITERS_PER_TAG) {
+          const oldestWaiter = waiters.values().next().value;
+          if (oldestWaiter) {
+            waiters.delete(oldestWaiter);
+            oldestWaiter.cleanup?.();
+            if (!oldestWaiter.res.writableEnded && !oldestWaiter.res.destroyed) {
+              try {
+                sendJson(oldestWaiter.res, 200, { mailboxTagHex: tag, mode: 'idle', frames: [] });
+              } catch {}
+            }
+          }
+        }
+        let streamReleased = false;
+        const cleanup = () => {
+          clearTimeout(waiter.timer);
+          if (!streamReleased) {
+            streamReleased = true;
+            releaseStream(ipKey);
+          }
+        };
+        const waiter = { res, timer: null, cleanup };
         waiter.timer = setTimeout(() => {
           waiters.delete(waiter);
           if (waiters.size === 0) liveWaiters.delete(tag);
+          cleanup();
           if (!res.writableEnded && !res.destroyed) {
             sendJson(res, 200, { mailboxTagHex: tag, mode: 'idle', frames: [] });
           }
@@ -1228,9 +1314,9 @@ export function createFsmpRelayServer(options = {}) {
         waiters.add(waiter);
 
         req.on('close', () => {
-          clearTimeout(waiter.timer);
           waiters.delete(waiter);
           if (waiters.size === 0) liveWaiters.delete(tag);
+          cleanup();
         });
         return;
       }
@@ -1285,10 +1371,7 @@ export function createFsmpRelayServer(options = {}) {
           return sendJson(res, 402, { error: 'Blob PoW stamp insufficient' });
         }
         const locatorHex = bytesToHex(locator);
-        const uploaderHash = bytesToHex(blake3(Buffer.from(`ip:${getClientIp(req)}`, 'utf8'))).slice(
-          0,
-          16,
-        );
+        const uploaderHash = getClientIpKey(req).slice(0, 16);
         storage.putBlob(locatorHex, chunk, uploaderHash);
         return sendJson(res, 201, { locatorId: locatorHex, size: BLOB_CHUNK_SIZE });
       }
@@ -1312,11 +1395,29 @@ export function createFsmpRelayServer(options = {}) {
     }
   });
 
-  const wss = new WebSocketServer({ server, path: '/ws' });
-  wss.on('connection', (ws) => {
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 32 * 1024 });
+  wss.on('connection', (ws, req) => {
+    const wsIpKey = getClientIpKey(req);
+    if (!acquireStream(wsIpKey)) {
+      ws.close(1008, 'Too many concurrent streams');
+      return;
+    }
+    let wsReleased = false;
+    const releaseWsStream = () => {
+      if (!wsReleased) {
+        wsReleased = true;
+        releaseStream(wsIpKey);
+      }
+      unsubscribeSocket(ws);
+    };
+
     ws.on('message', async (raw) => {
       try {
         const msg = JSON.parse(raw.toString('utf8'));
+        if (checkRateLimit(wsIpKey, msg?.action === 'frame')) {
+          ws.send(JSON.stringify({ type: 'error', code: 429, error: 'Rate limit exceeded' }));
+          return;
+        }
         if (msg.action === 'subscribe') {
           const items = Array.isArray(msg.subscriptions)
             ? msg.subscriptions
@@ -1332,6 +1433,11 @@ export function createFsmpRelayServer(options = {}) {
               }),
             );
             return;
+          }
+          if (items.length > 32) {
+            throw Object.assign(new Error('Too many subscriptions in single request (max 32)'), {
+              statusCode: 400,
+            });
           }
           const authedTags = [];
           for (const sub of items) {
@@ -1359,7 +1465,8 @@ export function createFsmpRelayServer(options = {}) {
         ws.send(JSON.stringify({ type: 'error', code: err.statusCode ?? 400, error: err.message }));
       }
     });
-    ws.on('close', () => unsubscribeSocket(ws));
+    ws.on('close', releaseWsStream);
+    ws.on('error', releaseWsStream);
   });
 
   const pruneInterval = setInterval(() => {

@@ -592,7 +592,11 @@ impl AccountRegistry {
             default_inbound_policy,
         });
 
-        for rec in persisted.accounts {
+        let cover_override = std::env::var("FSMP_COVER_SECS").is_ok();
+        for mut rec in persisted.accounts {
+            if cover_override {
+                rec.cover_traffic_secs = default_cover_traffic_secs;
+            }
             registry.activate_record(rec).await?;
         }
         registry.persist_accounts().await?;

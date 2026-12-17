@@ -175,14 +175,15 @@ public class MainActivity extends Activity {
                 out.put("batteryUnrestricted", isBatteryOptimizationIgnored());
                 out.put("isXiaomi", isXiaomiFamily());
                 out.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
+                out.put("coverSecs", prefs.getInt("coverSecs", 300));
                 try {
                     PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
-                    out.put("appVersionName", pInfo.versionName != null ? pInfo.versionName : "0.7.2");
+                    out.put("appVersionName", pInfo.versionName != null ? pInfo.versionName : "0.7.3");
                     long vCode = Build.VERSION.SDK_INT >= 28 ? pInfo.getLongVersionCode() : pInfo.versionCode;
                     out.put("appVersionCode", vCode);
                 } catch (Exception ignored) {
-                    out.put("appVersionName", "0.7.2");
-                    out.put("appVersionCode", 16);
+                    out.put("appVersionName", "0.7.3");
+                    out.put("appVersionCode", 17);
                 }
                 out.put("logs", new JSONArray(FsmpBridgeService.getLogsSnapshot()));
 
@@ -299,7 +300,7 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public String updateRelaySettings(String relayUrl, String lanIp) {
+        public String updateRelaySettings(String relayUrl, String lanIp, int coverSecs) {
             try {
                 StringBuilder relayCsv = new StringBuilder();
                 if (relayUrl != null) {
@@ -312,10 +313,12 @@ public class MainActivity extends Activity {
                     }
                 }
                 String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "http://fsmp.lan";
+                int clampedCover = Math.max(0, Math.min(3600, coverSecs));
                 SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
                 prefs.edit()
                         .putString("relayUrl", cleanRelay)
                         .putString("lanIp", lanIp == null ? "" : lanIp.trim())
+                        .putInt("coverSecs", clampedCover)
                         .apply();
                 String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
                 FsmpKeepaliveJobService.schedule(MainActivity.this);

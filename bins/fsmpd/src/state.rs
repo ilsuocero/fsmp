@@ -159,6 +159,16 @@ struct RelayPrekeyFetchResponse {
     signed_fallback: Option<PrekeyPublicRecord>,
 }
 
+const MAX_CLIENT_CLAIM_POW_BITS: u32 = 20;
+const MAX_CLIENT_STAMP_POW_BITS: u32 = 18;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayHealthResponse {
+    claim_pow_bits: Option<u32>,
+    stamp_pow_bits: Option<u32>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayPeersResponse {
@@ -324,6 +334,8 @@ pub struct AppState {
     pub inbound_policy: RwLock<String>,
     pub legacy_outbox: RwLock<Vec<LegacyOutboxItem>>,
     pub identity_error: RwLock<Option<String>>,
+    pub relay_claim_pow_bits: RwLock<u32>,
+    pub relay_stamp_pow_bits: RwLock<u32>,
 }
 
 impl AppState {
@@ -509,6 +521,8 @@ impl AppState {
             config.relay_urls.clone()
         };
 
+        let init_claim_pow = config.claim_pow_bits;
+        let init_stamp_pow = config.stamp_pow_bits;
         let app = Arc::new(Self {
             config,
             http,
@@ -537,6 +551,8 @@ impl AppState {
             inbound_policy: RwLock::new(inbound_policy),
             legacy_outbox: RwLock::new(persisted_state.legacy_outbox),
             identity_error: RwLock::new(None),
+            relay_claim_pow_bits: RwLock::new(init_claim_pow),
+            relay_stamp_pow_bits: RwLock::new(init_stamp_pow),
         });
 
         Ok(app)
@@ -589,7 +605,40 @@ impl AppState {
         }
     }
 
+    pub async fn sync_relay_pow_difficulty(&self) {
+        let relays = self.active_relays().await;
+        let mut max_claim = self.config.claim_pow_bits;
+        let mut max_stamp = self.config.stamp_pow_bits;
+        for relay in &relays {
+            let url = format!("{relay}/health");
+            if let Ok(resp) = self.http.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(h) = resp.json::<RelayHealthResponse>().await {
+                        if let Some(cb) = h.claim_pow_bits {
+                            max_claim = max_claim.max(cb.clamp(8, MAX_CLIENT_CLAIM_POW_BITS));
+                        }
+                        if let Some(sb) = h.stamp_pow_bits {
+                            max_stamp = max_stamp.max(sb.clamp(8, MAX_CLIENT_STAMP_POW_BITS));
+                        }
+                    }
+                }
+            }
+        }
+        *self.relay_claim_pow_bits.write().await = max_claim;
+        *self.relay_stamp_pow_bits.write().await = max_stamp;
+    }
+
+    pub async fn effective_claim_pow_bits(&self) -> u32 {
+        *self.relay_claim_pow_bits.read().await
+    }
+
+    pub async fn effective_stamp_pow_bits(&self) -> u32 {
+        *self.relay_stamp_pow_bits.read().await
+    }
+
     pub async fn register_claim_with_retry(&self) {
+        self.sync_relay_pow_difficulty().await;
+        let claim_pow_bits = self.effective_claim_pow_bits().await;
         let mut claim = match NameClaim::mine_and_sign(
             &self.config.address,
             &self.master_sk,
@@ -598,7 +647,7 @@ impl AppState {
             &self.mailbox_tag,
             &self.policy,
             self.config.claim_epoch.max(1),
-            self.config.claim_pow_bits,
+            claim_pow_bits,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -611,7 +660,7 @@ impl AppState {
         if let FsmpAddress::Organizational { org, .. } = &self.config.address {
             if let Some(root_seed) = self.config.org_root_seed {
                 let root_sk = SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &root_seed));
-                let org_pow = self.config.claim_pow_bits.saturating_add(2);
+                let org_pow = claim_pow_bits.saturating_add(2);
                 let default_org_policy = self.policy.to_policy_tag();
                 match OrgRootClaim::mine_and_sign(org, &root_sk, &default_org_policy, 1, org_pow) {
                     Ok(oc) => {
@@ -736,6 +785,7 @@ impl AppState {
                 }
             }
         }
+        self.sync_relay_pow_difficulty().await;
     }
 
     pub async fn verify_and_pin_relay_sth(
@@ -1404,10 +1454,10 @@ impl AppState {
         let sem = Arc::new(Semaphore::new(BLOB_UPLOAD_CONCURRENCY));
         let mut join_set = JoinSet::new();
 
+        let stamp_pow_bits = self.effective_stamp_pow_bits().await;
         for (idx, (loc, chunk)) in chunks.into_iter().enumerate() {
             let http = self.http.clone();
             let relays_cloned = relays.clone();
-            let stamp_pow_bits = self.config.stamp_pow_bits;
             let sem_cloned = sem.clone();
             join_set.spawn(async move {
                 let _permit = sem_cloned
@@ -1537,10 +1587,11 @@ impl AppState {
             format!("{base_url}/api/v1/blobs")
         };
 
+        let stamp_pow_bits = self.effective_stamp_pow_bits().await;
         for (loc, chunk) in chunks.iter() {
             let http = self.http.clone();
             let ep = endpoint.clone();
-            let nonce = mine_blob_stamp(loc, self.config.stamp_pow_bits);
+            let nonce = mine_blob_stamp(loc, stamp_pow_bits);
             let data = chunk.clone();
             let sem_cloned = sem.clone();
             join_set.spawn(async move {
@@ -2069,6 +2120,7 @@ impl AppState {
                 let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 14) as u16;
                 let mut final_kind = FrameKind::MailDirect;
 
+                let stamp_bits = self.effective_stamp_pow_bits().await;
                 let frame = match seal_envelope_with_kind(
                     FrameKind::MailDirect,
                     env_content.clone(),
@@ -2081,7 +2133,7 @@ impl AppState {
                     dest_mailbox_tag,
                     maybe_pass,
                     coarse_ttl_day,
-                    self.config.stamp_pow_bits,
+                    stamp_bits,
                 ) {
                     Ok(frame) => frame,
                     Err(WireError::EnvelopeTooLarge(_)) => {
@@ -2120,7 +2172,7 @@ impl AppState {
                             dest_mailbox_tag,
                             maybe_pass,
                             coarse_ttl_day,
-                            self.config.stamp_pow_bits,
+                            stamp_bits,
                         )
                         .map_err(|e| e.to_string())?
                     }
@@ -2141,7 +2193,7 @@ impl AppState {
                             dest_mailbox_tag,
                             None,
                             coarse_ttl_day,
-                            self.config.stamp_pow_bits,
+                            stamp_bits,
                         )
                         .map_err(|err| err.to_string())?,
                     )
@@ -2220,13 +2272,14 @@ impl AppState {
         };
         if frame_payload.len() <= CRDT_MAX_CBOR {
             let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 14) as u16;
+            let stamp_bits = self.effective_stamp_pow_bits().await;
             let frame = pack_crdt_frame(
                 self.crdt_sync_tag,
                 &self.sync_key,
                 &frame_payload,
                 None,
                 coarse_ttl_day,
-                self.config.stamp_pow_bits,
+                stamp_bits,
             )
             .map_err(|e| e.to_string())?;
             let _ = self.post_frame(&frame).await;
@@ -2615,6 +2668,7 @@ impl AppState {
                     compliance_notice: None,
                 };
                 let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 7) as u16;
+                let stamp_bits = self.effective_stamp_pow_bits().await;
                 if let Ok(rcpt_frame) = seal_envelope_with_kind(
                     FrameKind::DeliveryReceipt,
                     rcpt_content,
@@ -2627,7 +2681,7 @@ impl AppState {
                     dest_tag,
                     authed.content.reply_pass_token,
                     coarse_ttl_day,
-                    self.config.stamp_pow_bits,
+                    stamp_bits,
                 ) {
                     let _ = self
                         .deliver_payload(&dest_tag, &rcpt_frame, &[], None)
@@ -2925,15 +2979,15 @@ impl AppState {
     }
 
     pub async fn send_cover_traffic_once(&self) {
-        let mut dummy_tag = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut dummy_tag);
+        // Target own mailbox_tag so the active client drains & ACKs cover traffic immediately (zero relay orphans)
         let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 1) as u16;
+        let stamp_bits = self.effective_stamp_pow_bits().await;
         if let Ok(frame) = pack_cover_frame(
-            dummy_tag,
+            self.mailbox_tag,
             &self.xwing_kp.x25519_pk,
             &self.xwing_kp.mlkem_ek,
             coarse_ttl_day,
-            self.config.stamp_pow_bits,
+            stamp_bits,
         ) {
             let _ = self.post_frame(&frame).await;
         }
