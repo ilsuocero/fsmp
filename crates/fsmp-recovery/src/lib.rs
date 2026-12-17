@@ -683,16 +683,16 @@ mod tests {
             create_personal_usb_recovery(
                 "o:bob@acme-corp",
                 &seed,
-                vec!["https://fsmp.narrasite.com".to_string()],
+                vec!["https://fsmp.acme.example".to_string()],
                 &qa,
             ),
             Err(RecoveryError::PersonalAddressRequired)
         ));
 
         let vault = create_personal_usb_recovery(
-            "p:mario.rossi",
+            "p:alice.smith",
             &seed,
-            vec!["https://fsmp.narrasite.com".to_string()],
+            vec!["https://fsmp.acme.example".to_string()],
             &qa,
         )
         .unwrap();
@@ -741,15 +741,15 @@ mod tests {
         let personal_seed = [0x5Cu8; 32];
         let personal_kit = export_shamir_share_kit(
             "personal",
-            "p:roby.mantega",
+            "p:alice.smith",
             &personal_seed,
-            vec!["https://fsmp.narrasite.com/".to_string()],
+            vec!["https://fsmp.acme.example/".to_string()],
             3,
             5,
         )
         .unwrap();
         assert_eq!(personal_kit.len(), 5);
-        assert_eq!(personal_kit[0].0, "roby.mantega-share-1-of-5.fsmp-share");
+        assert_eq!(personal_kit[0].0, "alice.smith-share-1-of-5.fsmp-share");
 
         let subset = vec![
             personal_kit[0].1.clone(),
@@ -757,8 +757,8 @@ mod tests {
             personal_kit[4].1.clone(),
         ];
         let (target, relays, recovered) = recover_from_shamir_share_files(&subset).unwrap();
-        assert_eq!(target, "p:roby.mantega");
-        assert_eq!(relays, vec!["https://fsmp.narrasite.com".to_string()]);
+        assert_eq!(target, "p:alice.smith");
+        assert_eq!(relays, vec!["https://fsmp.acme.example".to_string()]);
         assert_eq!(recovered, personal_seed);
 
         // Legacy v1 org share file seamlessly upgrades via parse_any_shamir_share_json
@@ -769,8 +769,8 @@ mod tests {
             .map(|s| {
                 let v1 = OrgShamirShareFile {
                     format: "fsmp-org-shamir-share-v1".to_string(),
-                    org: "narrasite".to_string(),
-                    relay_url: "https://fsmp.narrasite.com".to_string(),
+                    org: "acme".to_string(),
+                    relay_url: "https://fsmp.acme.example".to_string(),
                     share_index: s.index,
                     threshold: s.threshold,
                     total: s.total,
@@ -780,7 +780,7 @@ mod tests {
             })
             .collect();
         let (org_target, _, org_rec) = recover_from_shamir_share_files(&legacy_files).unwrap();
-        assert_eq!(org_target, "narrasite");
+        assert_eq!(org_target, "acme");
         assert_eq!(org_rec, org_seed);
     }
 }

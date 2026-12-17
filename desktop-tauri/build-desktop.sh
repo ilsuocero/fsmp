@@ -65,7 +65,7 @@ Version: 0.8.1
 Section: mail
 Priority: optional
 Architecture: amd64
-Maintainer: FSMP Open Standard <maintainers@narrasite.com>
+Maintainer: FSMP Open Standard <maintainers@fsmp.example>
 Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1
 Description: FSMP Mail - Free Sovereign Mail Protocol Desktop Client & Bridge
  Zero-knowledge Post-Quantum (X-Wing ML-KEM-768 + X25519) multi-mailbox

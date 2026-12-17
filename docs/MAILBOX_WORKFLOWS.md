@@ -10,9 +10,9 @@ A personal mailbox (`p:<alias>` or `p:<alias>#<tag>`) involves **one single acto
 
 ```mermaid
 flowchart TD
-    A["1. Enter desired address (e.g. p:mario.rossi)"] --> B["Check Relay Ledger (409?)"]
+    A["1. Enter desired address (e.g. p:alice)"] --> B["Check Relay Ledger (409?)"]
     B -- "Free" --> C["Mine PoW NameClaim & pin KT STH"]
-    B -- "Taken / Confusable (409)" --> D["Suggest memorable tag (p:mario.rossi#stel42)"] --> C
+    B -- "Taken / Confusable (409)" --> D["Suggest memorable tag (p:alice#stel42)"] --> C
     C --> E["2. Export Argon2id .fsmpid Certificate (16+ chars + Double-Check + Eye)"]
     E --> F["3a. Pair 2nd Device (CRDT + DeviceGrant + PQXDH Prekey Sync)"]
     E --> G["3b. Disaster Backup: Blind Cloud .fsmpid"]
@@ -23,7 +23,7 @@ flowchart TD
 
 1. **Registration, Confusable Guard & Collision Handling (`409` → `#tag`):**
    - The client generates a CSPRNG `256`-bit Master Seed (`64` hex chars), derives `Ed25519` (`FSMP-MASTER-SK-v1`), `X-Wing` (`X25519 + ML-KEM-768`), PQXDH prekeys, and `CRDT` sync keys, plus a per-account CSPRNG loopback password (`localPassword`).
-   - Relays check both exact availability and Unicode confusable skeleton collisions (`409`). If `p:mario.rossi` is already claimed, the UI offers the deterministic memorable suffix derived from `Ed25519` (`p:mario.rossi#stel42` → bridge email `mario.rossi.stel42@p.fsmp`).
+   - Relays check both exact availability and Unicode confusable skeleton collisions (`409`). If `p:alice` is already claimed, the UI offers the deterministic memorable suffix derived from `Ed25519` (`p:alice#stel42` → bridge email `alice.stel42@p.fsmp`).
    - Clients verify both the binary `NameClaim` Merkle inclusion proof and the RFC 6962 Key Transparency consistency proof, pinning the relay's Signed Tree Head (`STH`).
 2. **Zero-Friction 1-Click Encrypted Cloud Backup (`.fsmp-vault` — `Argon2id`):**
    - Instead of forcing a complex multi-USB ceremony before sending a user's first message, **FSMP Mail** lets users export **all active `p:` and `o:` mailboxes together** into one `<fsmp-mail-backup>.fsmp-vault` (`multi-account-vault`, `fsmp-encrypted-cert-v2`) protected by **`Argon2id` (`m=19456 KiB, t=2, p=1`) + `XChaCha20-Poly1305`**.
@@ -41,12 +41,12 @@ flowchart TD
 
 ## 2. Organizational Mailboxes (`o:`) — Two-Actor Workflow
 
-An organizational mailbox (`o:<handle>@<org>`) separates **authority** (`Actor 1: Organization Admin`) from **usage** (`Actor 2: Collaborator / Department`). Any public or self-hosted relay (such as `https://fsmp.narrasite.com/org`) serves the Admin Web Portal, while **100% of `K_org_root` generation, Shamir splitting, PoW mining, certificate issuance, and revocation signing runs locally in the Admin's browser or `fsmp-org` CLI**.
+An organizational mailbox (`o:<handle>@<org>`) separates **authority** (`Actor 1: Organization Admin`) from **usage** (`Actor 2: Collaborator / Department`). Any public or self-hosted relay (such as `https://fsmp.acme.example/org`) serves the Admin Web Portal, while **100% of `K_org_root` generation, Shamir splitting, PoW mining, certificate issuance, and revocation signing runs locally in the Admin's browser or `fsmp-org` CLI**.
 
 ```mermaid
 sequenceDiagram
     participant Admin as Actor 1: Org Admin (Browser /org or fsmp-org)
-    participant Relay as Blind ZK-Relay (https://fsmp.narrasite.com)
+    participant Relay as Blind ZK-Relay (https://fsmp.acme.example)
     participant Staff as Actor 2: Collaborator Device (Bridge / Native)
 
     Note over Admin,Relay: Phase 0: Found #org & Optional DNS Tier
@@ -76,7 +76,8 @@ sequenceDiagram
    - **Mode A (Personal Staff — `.fsmp-invite`):** Creates a time-bounded, `maxEpoch`-capped voucher (`invite2:<invitePkHex>:<maxEpoch>:<expiresAtMs>:<grantSigHex>:<bindSigHex>`). The Admin never learns the collaborator's private decryption key.
    - **Mode B (Departmental Role — `.fsmpid` with `cert2:`):** Creates an encrypted `.fsmpid` carrying `cert2:<maxEpoch>:<expiresAtMs>:<sigHex>`.
 3. **Actor 2 — Multi-Account Loopback Activation:**
-   - Collaborators can run their personal `p:` mailbox **and** one or more `o:` organizational mailboxes simultaneously on a single `fsmpd` daemon (via `/api/accounts` or Android Bridge multi-account UI), each exposing its own bridge email (`alice@p.fsmp`, `bob@acme.o.fsmp`) and per-account password on `127.0.0.1:1143` / `:1025`.
+   - Collaborators can run their personal `p:` mailbox **and** one or more `o:` organizational mailboxes simultaneously on a single `fsmpd` daemon (via `/api/accounts` or the multi-account UI), each exposing its own bridge email (`alice@p.fsmp`, `bob@acme.o.fsmp`) and per-account password on `127.0.0.1:1143` / `:1025`.
+   - When writing or logging in via traditional clients (**Gmail**, **Mozilla Thunderbird**, **K-9 Mail**, **Outlook**), always use bridge email syntax (`bob@p.fsmp` instead of `p:bob`, and `alice@acme.o.fsmp` instead of `o:alice@acme`).
 4. **Revocation & Rotation (`org-revoke` & `epoch + 1`):**
    - To revoke an employee or role key, Admin submits a signed **`OrgMailboxRevocation`** (`POST /api/v1/ledger/org-revoke` via `fsmp-org revoke` or `/org`). Relays evict stale claims, append the revocation to `kt_log`, and block any prior `cert2:`/`invite2:` token below `minValidEpoch`.
 

@@ -2614,23 +2614,23 @@ mod tests {
     fn argon2id_cert_roundtrip_and_v1_fallback() {
         let payload = MailboxCertPayload {
             version: 1,
-            address: "p:mario.rossi".to_string(),
+            address: "p:alice.smith".to_string(),
             seed_hex: "11".repeat(32),
-            relay_urls: vec!["https://fsmp.narrasite.com".to_string()],
+            relay_urls: vec!["https://relay-a.acme.example".to_string()],
             policy_mode: "model-a".to_string(),
             claim_epoch: 1,
             fsmp_org_cert: None,
         };
         assert!(encrypt_sovereign_cert(
             "personal-or-mailbox",
-            "p:mario.rossi",
+            "p:alice.smith",
             "too-short-12ch",
             &payload
         )
         .is_err());
         let env = encrypt_sovereign_cert(
             "personal-or-mailbox",
-            "p:mario.rossi",
+            "p:alice.smith",
             "luna-bosco-fiume-sole-2026",
             &payload,
         )
@@ -2639,7 +2639,7 @@ mod tests {
         assert!(env.kdf.starts_with("argon2id-"));
         let decoded: MailboxCertPayload =
             decrypt_sovereign_cert(&env, "luna-bosco-fiume-sole-2026").unwrap();
-        assert_eq!(decoded.address, "p:mario.rossi");
+        assert_eq!(decoded.address, "p:alice.smith");
         assert!(decrypt_sovereign_cert::<MailboxCertPayload>(&env, "wrong-pass-at-least-16").is_err());
 
         // Cross-language Argon2id test vector matching @noble/hashes in Node/Web
@@ -2767,8 +2767,8 @@ mod tests {
                 address: "p:alice.stel01".to_string(),
                 seed_hex: "11".repeat(32),
                 relay_urls: vec![
-                    "https://fsmp.narrasite.com".to_string(),
-                    "https://fsmp.costadelgrillo.com".to_string(),
+                    "https://relay-a.acme.example".to_string(),
+                    "https://relay-b.acme.example".to_string(),
                 ],
                 policy_mode: "model-a".to_string(),
                 claim_epoch: 1,
@@ -2778,7 +2778,7 @@ mod tests {
                 version: 1,
                 address: "o:alice@acme".to_string(),
                 seed_hex: "22".repeat(32),
-                relay_urls: vec!["https://fsmp.narrasite.com".to_string()],
+                relay_urls: vec!["https://relay-a.acme.example".to_string()],
                 policy_mode: "model-a".to_string(),
                 claim_epoch: 2,
                 fsmp_org_cert: Some(format!("{}:cert2:2:0:{}", "aa".repeat(32), "bb".repeat(64))),
@@ -2812,12 +2812,12 @@ mod tests {
 
     #[test]
     fn xwing_qr_pairing_roundtrip_and_mitm_rejection() {
-        let receiver = QrPairingReceiver::generate("https://fsmp.costadelgrillo.com", 1_797_500_000_000).unwrap();
+        let receiver = QrPairingReceiver::generate("https://relay-b.acme.example", 1_797_500_000_000).unwrap();
         let uri = receiver.pairing_uri();
         assert!(uri.starts_with("fsmp-pair://v1?"));
 
         let parsed = parse_qr_pairing_uri(&uri).unwrap();
-        assert_eq!(parsed.relay_url, "https://fsmp.costadelgrillo.com");
+        assert_eq!(parsed.relay_url, "https://relay-b.acme.example");
         assert_eq!(parsed.session_id, receiver.session_id);
         assert_eq!(parsed.qr_auth_secret, receiver.qr_auth_secret);
 
@@ -2826,9 +2826,9 @@ mod tests {
             exported_at_utc: "2026-12-17T18:05:00Z".to_string(),
             accounts: vec![MailboxCertPayload {
                 version: 1,
-                address: "p:roby.stel09".to_string(),
+                address: "p:bob.stel09".to_string(),
                 seed_hex: "55".repeat(32),
-                relay_urls: vec!["https://fsmp.narrasite.com".to_string()],
+                relay_urls: vec!["https://relay-a.acme.example".to_string()],
                 policy_mode: "model-a".to_string(),
                 claim_epoch: 1,
                 fsmp_org_cert: None,
@@ -2844,7 +2844,7 @@ mod tests {
         let ct = hex::decode(&bundle.ciphertext_hex).unwrap();
         let opened = receiver.open_fulfilled(&kem_ct, &nonce, &ct).unwrap();
         assert_eq!(opened.accounts.len(), 1);
-        assert_eq!(opened.accounts[0].address, "p:roby.stel09");
+        assert_eq!(opened.accounts[0].address, "p:bob.stel09");
         assert_eq!(opened.accounts[0].seed_hex, "55".repeat(32));
 
         // Relay MITM key substitution must fail tag verification BEFORE encapsulation

@@ -21,7 +21,7 @@ import {
 const STORAGE_KEY = 'fsmp_mobile_state_v1';
 
 const defaultConfig = () => ({
-  address: 'p:roby.phone',
+  address: 'p:alice.phone',
   seedHex: bytesToHex(randomBytes(32)),
   relayUrl: 'http://fsmp.lan',
   lanIpOverride: '192.168.11.59',
@@ -405,7 +405,7 @@ window.addEventListener('DOMContentLoaded', () => {
     document.getElementById('cfgLanIp').value = '192.168.11.59';
   });
   document.getElementById('btnPresetVps').addEventListener('click', () => {
-    document.getElementById('cfgRelay').value = 'https://fsmp.narrasite.com';
+    document.getElementById('cfgRelay').value = 'https://fsmp.acme.example';
     document.getElementById('cfgLanIp').value = '';
   });
   document.getElementById('btnClaimNow').addEventListener('click', registerIdentity);

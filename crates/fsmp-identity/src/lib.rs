@@ -1604,8 +1604,8 @@ mod tests {
         assert!(bad_rev.verify().is_err());
 
         assert_eq!(
-            confusable_address_skeleton(&FsmpAddress::parse("p:mario.rossi").unwrap()),
-            confusable_address_skeleton(&FsmpAddress::parse("p:mario_rossi").unwrap())
+            confusable_address_skeleton(&FsmpAddress::parse("p:alice.smith").unwrap()),
+            confusable_address_skeleton(&FsmpAddress::parse("p:alice_smith").unwrap())
         );
         assert_eq!(
             confusable_org_skeleton("acme-corp").unwrap(),

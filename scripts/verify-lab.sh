@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RELAY_URL="${FSMP_RELAY_URL:-https://fsmp.narrasite.com}"
+RELAY_URL="${FSMP_RELAY_URL:-http://127.0.0.1:7700}"
 ALICE_TOKEN="${FSMP_ALICE_ADMIN_TOKEN:-lab-admin-token-alice-0123456789abcdef}"
 BOB_TOKEN="${FSMP_BOB_ADMIN_TOKEN:-lab-admin-token-bob-0123456789abcdef}"
 ALICE_PASS="${FSMP_ALICE_LOCAL_PASSWORD:-lab-local-pass-alice-128bit}"

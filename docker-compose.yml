@@ -1,7 +1,6 @@
 services:
-  # Optional local relay for offline single-machine simulations (`docker compose --profile offline-sim up`)
+  # Local FSMP relay for self-contained Docker verification lab
   fsmp-relay:
-    profiles: ["offline-sim"]
     build:
       context: ./server-node
     container_name: fsmp-relay
@@ -22,11 +21,13 @@ services:
       context: .
       target: runtime
     container_name: fsmp-alice-pc
+    depends_on:
+      - fsmp-relay
     environment:
       FSMP_ADDRESS: "p:alice"
       FSMP_SELF_SYNC_SEED_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
-      FSMP_RELAY_URL: "${FSMP_RELAY_URL:-https://fsmp.narrasite.com}"
-      FSMP_RELAYS: "${FSMP_RELAYS:-https://fsmp.narrasite.com}"
+      FSMP_RELAY_URL: "${FSMP_RELAY_URL:-http://fsmp-relay:7700}"
+      FSMP_RELAYS: "${FSMP_RELAYS:-http://fsmp-relay:7700}"
       FSMP_POW_BITS: "14"
       FSMP_STAMP_BITS: "12"
       FSMP_ORG_POLICY: "model-a"
@@ -48,11 +49,13 @@ services:
       context: .
       target: runtime
     container_name: fsmp-alice-phone
+    depends_on:
+      - fsmp-relay
     environment:
       FSMP_ADDRESS: "p:alice"
       FSMP_SELF_SYNC_SEED_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
-      FSMP_RELAY_URL: "${FSMP_RELAY_URL:-https://fsmp.narrasite.com}"
-      FSMP_RELAYS: "${FSMP_RELAYS:-https://fsmp.narrasite.com}"
+      FSMP_RELAY_URL: "${FSMP_RELAY_URL:-http://fsmp-relay:7700}"
+      FSMP_RELAYS: "${FSMP_RELAYS:-http://fsmp-relay:7700}"
       FSMP_POW_BITS: "14"
       FSMP_STAMP_BITS: "12"
       FSMP_ORG_POLICY: "model-a"
@@ -72,13 +75,15 @@ services:
       context: .
       target: runtime
     container_name: fsmp-bob-acme
+    depends_on:
+      - fsmp-relay
     environment:
       FSMP_ADDRESS: "o:bob@acme"
       FSMP_SELF_SYNC_SEED_HEX: "2222222222222222222222222222222222222222222222222222222222222222"
       FSMP_ORG_ROOT_SEED_HEX: "3333333333333333333333333333333333333333333333333333333333333333"
       FSMP_CLAIM_EPOCH: "2"
-      FSMP_RELAY_URL: "${FSMP_RELAY_URL:-https://fsmp.narrasite.com}"
-      FSMP_RELAYS: "${FSMP_RELAYS:-https://fsmp.narrasite.com}"
+      FSMP_RELAY_URL: "${FSMP_RELAY_URL:-http://fsmp-relay:7700}"
+      FSMP_RELAYS: "${FSMP_RELAYS:-http://fsmp-relay:7700}"
       FSMP_POW_BITS: "14"
       FSMP_STAMP_BITS: "12"
       FSMP_ORG_POLICY: "model-a"

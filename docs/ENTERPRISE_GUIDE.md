@@ -51,7 +51,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   newemail-bob-acme:latest \
   fsmp-org init \
     --org acme \
-    --relay https://fsmp.narrasite.com \
+    --relay https://fsmp.acme.example \
     --vault /orgs/org-root-vault.json \
     --policy model-a
 ```
@@ -59,8 +59,8 @@ docker run --rm --user "$(id -u):$(id -g)" \
 Verify the organization and its Key Transparency inclusion proof anytime:
 
 ```bash
-curl -s https://fsmp.narrasite.com/api/v1/ledger/org/acme
-curl -s https://fsmp.narrasite.com/api/v1/kt/sth
+curl -s https://fsmp.acme.example/api/v1/ledger/org/acme
+curl -s https://fsmp.acme.example/api/v1/kt/sth
 ```
 
 ---
@@ -110,7 +110,7 @@ environment:
   FSMP_ADDRESS: "o:info@acme"
   FSMP_SELF_SYNC_SEED_HEX: "<mailboxSeedHex from info.json>"
   FSMP_ORG_CERT: "<fsmpOrgCert from info.json>"
-  FSMP_RELAY_URL: "https://fsmp.narrasite.com"
+  FSMP_RELAY_URL: "https://fsmp.acme.example"
   FSMP_ORG_POLICY: "model-a" # or declared "model-b:<threshold>-of-3:<escrow_pk_hex>"
   FSMP_CLAIM_EPOCH: "1"
 ```
@@ -133,6 +133,6 @@ This signs an `OrgMailboxRevocation` (`FSMP-ORG-REVOKE-v1`) submitted to `POST /
 
 ---
 
-## 7. Connecting MUAs (Single or Multi-Account `fsmpd`)
+## 7. Connecting Traditional Clients (Gmail, Mozilla Thunderbird, K-9 Mail, Outlook)
 
-A single `fsmpd` daemon can host personal (`p:`) and multiple organizational (`o:`) mailboxes concurrently via `accounts.json` / `POST /api/accounts`. Connect Thunderbird or Android MUAs to `127.0.0.1:1143` (IMAP) and `127.0.0.1:1025` (SMTP) using each account's bridge address (`info@acme.o.fsmp`) and its unique CSPRNG `localPassword` (`PLAIN` auth on both IMAP and SMTP).
+A single `fsmpd` daemon can host personal (`p:`) and multiple organizational (`o:`) mailboxes concurrently via `accounts.json` / `POST /api/accounts`. Connect **Mozilla Thunderbird**, **Gmail** mobile IMAP, **K-9 Mail**, or **Outlook** to `127.0.0.1:1143` (IMAP) and `127.0.0.1:1025` (SMTP) using each account's bridge address and unique CSPRNG `localPassword` (`PLAIN` auth on both IMAP and SMTP). Whenever logging in or sending to peers from traditional clients, specify `.fsmp` bridge addresses rather than native `p:`/`o:` prefixes (`bob@p.fsmp` for `p:bob`, `info@acme.o.fsmp` for `o:info@acme`).

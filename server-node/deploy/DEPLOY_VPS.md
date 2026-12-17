@@ -79,7 +79,7 @@ Every production FSMP relay behind Nginx or Apache **MUST** satisfy all six inva
 
 ## 4. Option A: Nginx + Certbot (`HTTPS` / `WSS`)
 
-Review [fsmp.narrasite.com.nginx.conf](fsmp.narrasite.com.nginx.conf) (which enables `limit_req_zone`, `limit_conn_zone`, `access_log off`, `/ws` `Upgrade` headers, `$remote_addr` overwrite, `proxy_read_timeout 3600s`, and `client_max_body_size 1M`) and run once with `sudo`:
+Review [fsmp-relay.nginx.conf](fsmp-relay.nginx.conf) (which enables `limit_req_zone`, `limit_conn_zone`, `access_log off`, `/ws` `Upgrade` headers, `$remote_addr` overwrite, `proxy_read_timeout 3600s`, and `client_max_body_size 1M`) and run once with `sudo`:
 
 ```bash
 sudo bash server-node/deploy/setup-nginx-ssl.sh fsmp.example.com
@@ -112,7 +112,7 @@ Use [fsmp-relay.apache2.conf](fsmp-relay.apache2.conf) when deploying alongside 
 
 ## 6. Multi-Relay Bidirectional Federation & Verification Checklist
 
-To federate two or more relays (e.g. `https://fsmp.narrasite.com` and `https://fsmp.costadelgrillo.com`), set `FSMP_SELF_URL` and comma-separated `FSMP_PEERS` symmetrically in each relay's PM2 ecosystem file and reload **only** `fsmp-relay`:
+To federate two or more relays (e.g. `https://relay-a.acme.example` and `https://relay-b.acme.example`), set `FSMP_SELF_URL` and comma-separated `FSMP_PEERS` symmetrically in each relay's PM2 ecosystem file and reload **only** `fsmp-relay`:
 
 ```js
 FSMP_SELF_URL: 'https://relay-a.example',

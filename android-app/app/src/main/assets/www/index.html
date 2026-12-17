@@ -155,7 +155,7 @@
         <h3>1. Create Your Sovereign Mailbox</h3>
         <div class="sub">Start immediately with zero server accounts. Your device generates a 256-bit cryptographic identity locally.</div>
         <label>Mailbox Address</label>
-        <input id="obAddress" placeholder="e.g. p:mario.rossi or o:info@acme" />
+        <input id="obAddress" placeholder="e.g. p:alice or o:info@acme" />
         <div class="row">
           <button class="btn-sm" type="button" onclick="suggestPersonalTag('obAddress', 'obSeed')">Suggest Unique #tag</button>
         </div>
@@ -166,7 +166,7 @@
           <label>LAN IP Override (optional, Android .lan)</label>
           <input id="obLanIp" value="" />
           <div class="row">
-            <button class="btn-sm" type="button" onclick="presetRelay('ob', 'https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com', '')">Public Mesh (narrasite + costadelgrillo)</button>
+            <button class="btn-sm" type="button" onclick="presetRelay('ob', 'https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com', '')">Public Testnet Mesh (Default)</button>
             <button class="btn-sm" type="button" onclick="presetRelay('ob', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
           </div>
           <label>256-Bit Master Seed (auto-generated)</label>
@@ -222,7 +222,7 @@
         <label>From Mailbox</label>
         <select id="cmpFrom"></select>
         <label>To Address (p:name, o:user@org, or bridge email)</label>
-        <input id="cmpTo" placeholder="e.g. p:alice#vela42 or o:info@narrasite" />
+        <input id="cmpTo" placeholder="e.g. p:alice#vela42 or o:info@acme" />
         <div id="cmpContactChips" class="chip-bar" style="margin-top:6px"></div>
         <label>Subject</label>
         <input id="cmpSubject" placeholder="Subject" />
@@ -308,7 +308,7 @@
 
           <div id="addPane-personal" class="mode-pane">
             <label>New Personal Address</label>
-            <input id="newPersonalAddr" placeholder="e.g. p:mario.rossi" />
+            <input id="newPersonalAddr" placeholder="e.g. p:bob" />
             <div class="row">
               <button class="btn-sm" type="button" onclick="suggestPersonalTag('newPersonalAddr', 'newPersonalSeed')">Suggest Unique #tag</button>
               <button class="btn-sm" type="button" onclick="toggleEl('newPersonalSeedWrap')">Advanced: Paste Existing Seed</button>
@@ -341,7 +341,7 @@
             <hr style="border:0;border-top:1px solid var(--border);margin:12px 0" />
             <strong style="font-size:12px;color:var(--accent)">Option B: Manual Seed + Optional Org Cert</strong>
             <label>Address (p: or o:)</label>
-            <input id="secAddress" placeholder="e.g. o:info@narrasite or p:work" />
+            <input id="secAddress" placeholder="e.g. o:info@acme or p:work" />
             <label>Master / Mailbox Seed (64 hex — leave blank for random)</label>
             <input id="secSeed" placeholder="64 hex chars (optional)" />
             <label>Org Delegation Cert (only for o:user@org)</label>
@@ -359,7 +359,7 @@
           <label id="cfgLanIpWrap">LAN IP Override (Android .lan only)</label>
           <input id="cfgLanIp" />
           <div class="row">
-            <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com', '')">Public Mesh (narrasite + costadelgrillo)</button>
+            <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com', '')">Public Testnet Mesh (Default)</button>
             <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
           </div>
           <label>Cover Traffic Interval</label>

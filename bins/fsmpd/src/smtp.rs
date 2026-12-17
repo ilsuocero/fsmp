@@ -730,7 +730,7 @@ mod tests {
 
     #[test]
     fn parses_thunderbird_android_multipart_alternative_and_rfc2047() {
-        let raw = "From: roby.mantega@p.fsmp\n\
+        let raw = "From: alice.smith@p.fsmp\n\
 To: <alice@p.fsmp>\n\
 Subject: =?UTF-8?Q?Prova_da_telefono_=C3=A8_ok?=\n\
 Content-Type: multipart/alternative;\n boundary=\"----BFZCALXPHQZ1Y9O3HE9ZFIN6SZ6JY5\"\n\

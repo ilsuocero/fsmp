@@ -1060,10 +1060,10 @@ mod tests {
             extract_login_credentials("\"bob@acme.o.fsmp\" pass123"),
             Some(("bob@acme.o.fsmp".to_string(), "pass123".to_string()))
         );
-        let plain_b64 = B64.encode(b"\0roby.mantega@p.fsmp\0strong-pass");
+        let plain_b64 = B64.encode(b"\0alice.smith@p.fsmp\0strong-pass");
         assert_eq!(
             extract_plain_credentials(&plain_b64),
-            Some(("roby.mantega@p.fsmp".to_string(), "strong-pass".to_string()))
+            Some(("alice.smith@p.fsmp".to_string(), "strong-pass".to_string()))
         );
     }
 }
