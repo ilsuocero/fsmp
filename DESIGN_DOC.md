@@ -137,7 +137,7 @@ Every envelope, blob manifest, delivery receipt, CRDT op, or cover frame crossin
 
 ## 7. Multi-Language Verification & Android Loopback APK
 
-- **Rust Core & Daemon:** `crates/*` + `bins/fsmpd` (cross-compiled to `aarch64-linux-android` `libfsmpd.so` inside `FSMP-Bridge-v0.7.0.apk`).
+- **Rust Core & Daemon:** `crates/*` + `bins/fsmpd` (cross-compiled to `aarch64-linux-android` `libfsmpd.so` inside `FSMP-Mail-latest.apk`).
 - **Node.js 22+ Seed & Blind Relay:** `server-node/` (`node:sqlite` WAL + WebSocket + `/org` portal).
 - **Web / JavaScript Crypto Core:** `android-app/web/` (`@noble/curves`, `@noble/post-quantum`, `@noble/ciphers`, `@noble/hashes` with cross-language interop tests verifying byte-for-byte parity with Rust).
 

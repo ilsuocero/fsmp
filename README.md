@@ -25,17 +25,18 @@ Legacy email (`SMTP / IMAP / DNS-MX`) was built 50 years ago. Today, it exposes 
 
 ## Quick Start (Up and Running in 60 Seconds)
 
-Download the latest binaries (`v0.8.1`) from [**GitHub Releases**](https://github.com/ilsuocero/fsmp/releases/latest) — no Docker, accounts, or command-line setup required.
+Download the latest binaries directly from [**GitHub Releases (`latest`)**](https://github.com/ilsuocero/fsmp/releases/latest) — every link below permanently resolves to the newest stable release without Docker, accounts, or manual setup.
 
-### Android (`FSMP-Mail-v0.8.1.apk`)
-1. Download and install **`FSMP-Mail-v0.8.1.apk`** (upgrade existing installs safely with `adb install -r` without losing keys).
+### Android ([`FSMP-Mail-latest.apk`](https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk))
+1. Download and install **[`FSMP-Mail-latest.apk`](https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk)** (upgrade existing installs safely with `adb install -r FSMP-Mail-latest.apk` without losing keys).
 2. Open **FSMP Mail** and choose an address (e.g. `p:alice`), scan a **QR Code** from an existing device, or restore a `.fsmp-vault` / `.fsmpid` / `.fsmp-invite`.
 3. Compose, attach files (up to `25 MiB`), and read verified mail right inside the app—or back up all your mailboxes in 1 tap under **Backup**.
 
-### Desktop (`fsmp-mail_0.8.1_amd64.deb` & Tauri v2)
-1. Install on Ubuntu / Debian (Windows & macOS bundles are built via [release-desktop.yml](.github/workflows/release-desktop.yml)):
+### Desktop ([`fsmp-mail-latest_amd64.deb`](https://github.com/ilsuocero/fsmp/releases/latest/download/fsmp-mail-latest_amd64.deb) & Tauri v2)
+1. Download and install on Ubuntu / Debian (Windows & macOS bundles are built via [release-desktop.yml](.github/workflows/release-desktop.yml) on [GitHub Releases (`latest`)](https://github.com/ilsuocero/fsmp/releases/latest)):
    ```bash
-   sudo apt install ./fsmp-mail_0.8.1_amd64.deb
+   curl -fLo fsmp-mail-latest_amd64.deb https://github.com/ilsuocero/fsmp/releases/latest/download/fsmp-mail-latest_amd64.deb
+   sudo apt install ./fsmp-mail-latest_amd64.deb
    fsmp-mail
    ```
 2. On first launch, click **Show QR Code to Link This Device**, open **FSMP Mail** on your phone (**Identities &rarr; Send Mailboxes to Another Device**), and scan the QR code—all your `p:` and `o:` mailboxes appear on Desktop in 2 seconds.

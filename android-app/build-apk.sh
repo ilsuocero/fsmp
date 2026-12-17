@@ -11,6 +11,7 @@ SDK_CACHE="${FSMP_ANDROID_SDK_CACHE:-${HOME}/.cache/fsmp-android-sdk}"
 NDK_CACHE="${FSMP_ANDROID_NDK_CACHE:-${HOME}/.cache/fsmp-android-ndk}"
 CARGO_CACHE="${FSMP_ANDROID_CARGO_CACHE:-${HOME}/.cache/fsmp-cargo-android}"
 APK_OUT="${DIST_DIR}/FSMP-Mail-v0.8.1.apk"
+APK_LATEST_OUT="${DIST_DIR}/FSMP-Mail-latest.apk"
 
 mkdir -p "${BUILD_DIR}/jni/lib/arm64-v8a" "${DIST_DIR}" "${KEYSTORE_DIR}" "${SDK_CACHE}" "${NDK_CACHE}" "${CARGO_CACHE}"
 
@@ -131,6 +132,7 @@ docker run --rm \
     chown -R "$(stat -c %u:%g /work)" "${BLD}" /work/dist
   '
 
+cp -f "${APK_OUT}" "${APK_LATEST_OUT}"
 rm -rf "${BUILD_DIR}"
 rm -f "${ROOT_DIR}/Cargo.lock"
-ls -lh "${APK_OUT}"
+ls -lh "${APK_OUT}" "${APK_LATEST_OUT}"

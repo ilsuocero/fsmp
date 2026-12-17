@@ -38,6 +38,13 @@ jobs:
         working-directory: desktop-tauri
         run: cargo tauri build
 
+      - name: Create stable latest Linux .deb alias
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          DEB_FILE=$(find desktop-tauri/src-tauri/target/release/bundle/deb -maxdepth 1 -name '*_amd64.deb' | head -n1)
+          test -n "$DEB_FILE"
+          cp -f "$DEB_FILE" desktop-tauri/src-tauri/target/release/bundle/deb/fsmp-mail-latest_amd64.deb
+
       - name: Upload Desktop Bundle Artifacts
         uses: actions/upload-artifact@v4
         with:

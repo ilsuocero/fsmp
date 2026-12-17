@@ -74,6 +74,7 @@ Description: FSMP Mail - Free Sovereign Mail Protocol Desktop Client & Bridge
 EOF
 
 dpkg-deb --build --root-owner-group "${DEB_STAGE}" "${DIST_DIR}/fsmp-mail_0.8.1_amd64.deb"
+cp -f "${DIST_DIR}/fsmp-mail_0.8.1_amd64.deb" "${DIST_DIR}/fsmp-mail-latest_amd64.deb"
 rm -rf "${DEB_STAGE}"
 rm -f "${ROOT_DIR}/desktop-tauri/src-tauri/Cargo.lock"
-ls -lh "${DIST_DIR}/fsmp-mail-desktop" "${DIST_DIR}/fsmp-mail_0.8.1_amd64.deb"
+ls -lh "${DIST_DIR}/fsmp-mail-desktop" "${DIST_DIR}/fsmp-mail_0.8.1_amd64.deb" "${DIST_DIR}/fsmp-mail-latest_amd64.deb"
