@@ -3,6 +3,8 @@ package org.fsmp.mail;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -256,6 +258,66 @@ public class MainActivity extends Activity {
             svc.setAction(FsmpBridgeService.ACTION_STOP);
             startService(svc);
             return "{\"ok\":true}";
+        }
+
+        @JavascriptInterface
+        public String startBridge() {
+            SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
+            String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
+            FsmpKeepaliveJobService.schedule(MainActivity.this);
+            forceStartOrRestartBridgeService();
+            try {
+                for (int i = 0; i < 15; i++) {
+                    Thread.sleep(200);
+                    if (httpGetJson("http://127.0.0.1:7780/api/status", adminToken) != null) break;
+                }
+            } catch (InterruptedException ignored) {
+            }
+            return getStateJson();
+        }
+
+        @JavascriptInterface
+        public String copyToClipboard(String label, String text) {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm == null) return "{\"error\":\"Clipboard unavailable\"}";
+                cm.setPrimaryClip(ClipData.newPlainText(label != null ? label : "FSMP", text != null ? text : ""));
+                return "{\"ok\":true}";
+            } catch (Exception e) {
+                return "{\"error\":\"" + e.getMessage() + "\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public String updateRelaySettings(String relayUrl, String lanIp) {
+            try {
+                StringBuilder relayCsv = new StringBuilder();
+                if (relayUrl != null) {
+                    for (String part : relayUrl.split(",")) {
+                        String cleanPart = part.trim().replaceAll("/+$", "");
+                        if (!cleanPart.isEmpty()) {
+                            if (relayCsv.length() > 0) relayCsv.append(',');
+                            relayCsv.append(cleanPart);
+                        }
+                    }
+                }
+                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "http://fsmp.lan";
+                SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
+                prefs.edit()
+                        .putString("relayUrl", cleanRelay)
+                        .putString("lanIp", lanIp == null ? "" : lanIp.trim())
+                        .apply();
+                String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
+                FsmpKeepaliveJobService.schedule(MainActivity.this);
+                forceStartOrRestartBridgeService();
+                for (int i = 0; i < 15; i++) {
+                    Thread.sleep(200);
+                    if (httpGetJson("http://127.0.0.1:7780/api/status", adminToken) != null) break;
+                }
+                return getStateJson();
+            } catch (Exception e) {
+                return "{\"error\":\"" + e.getMessage() + "\"}";
+            }
         }
 
         @JavascriptInterface

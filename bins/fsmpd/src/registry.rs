@@ -923,6 +923,22 @@ impl AccountRegistry {
         self.persist_accounts().await
     }
 
+    pub async fn set_primary_account(&self, address: &str) -> Result<Vec<AccountSummary>, String> {
+        let addr = FsmpAddress::parse(address).map_err(|e| e.to_string())?.canonical();
+        {
+            let guard = self.accounts.read().await;
+            if !guard.iter().any(|e| e.record.address == addr) {
+                return Err(format!("Account {addr} not found"));
+            }
+        }
+        {
+            let mut p = self.primary_address.write().await;
+            *p = Some(addr);
+        }
+        self.persist_accounts().await?;
+        Ok(self.list_summaries().await)
+    }
+
     /// Resolves an IMAP/SMTP username + password against all active accounts using constant-time comparison.
     pub async fn authenticate_mua(&self, username: &str, password: &str) -> Option<Arc<AppState>> {
         if password.is_empty() {

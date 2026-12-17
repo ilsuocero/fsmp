@@ -50,6 +50,12 @@ struct StatusResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PrimaryAccountRequest {
+    address: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CertExportRequest {
     passphrase: String,
 }
@@ -235,6 +241,7 @@ pub fn build_router(registry: Arc<AccountRegistry>) -> Router {
         .route("/", get(index_html))
         .route("/healthz", get(healthz))
         .route("/api/accounts", get(get_accounts).post(post_add_account))
+        .route("/api/accounts/primary", post(post_set_primary_account))
         .route("/api/accounts/:address", delete(delete_account))
         .route("/api/status", get(get_status))
         .route("/api/messages", get(get_messages))
@@ -299,6 +306,17 @@ async fn post_add_account(
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
 }
 
+async fn post_set_primary_account(
+    State(registry): State<Arc<AccountRegistry>>,
+    Json(req): Json<PrimaryAccountRequest>,
+) -> Result<Json<Vec<AccountSummary>>, (StatusCode, Json<serde_json::Value>)> {
+    registry
+        .set_primary_account(&req.address)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
+}
+
 async fn delete_account(
     State(registry): State<Arc<AccountRegistry>>,
     Path(address): Path<String>,
@@ -330,7 +348,7 @@ async fn get_status(
         }
     };
     Ok(Json(StatusResponse {
-        protocol: "FSMP v0.7",
+        protocol: "FSMP v0.7.1",
         address: state.config.address.canonical(),
         bridge_email: state.config.address.to_bridge_email(),
         mnemonic_tag: format!("#{}", state.mnemonic_tag),

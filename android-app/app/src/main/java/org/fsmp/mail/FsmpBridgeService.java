@@ -117,6 +117,7 @@ public class FsmpBridgeService extends Service {
         String orgCert = prefs.getString("orgCert", "");
         String localPass = prefs.getString("localPass", "");
         String adminToken = ensureAdminToken(prefs);
+        ensureDataDirName(prefs, address, seedHex);
 
         if (!configured || address.isEmpty() || seedHex.isEmpty()) {
             shouldRun = false;
@@ -161,6 +162,16 @@ public class FsmpBridgeService extends Service {
         String tok = sb.toString();
         prefs.edit().putString("adminToken", tok).apply();
         return tok;
+    }
+
+    public static synchronized String ensureDataDirName(SharedPreferences prefs, String address, String seedHex) {
+        String existing = prefs.getString("dataDirName", "");
+        if (existing != null && !existing.trim().isEmpty()) {
+            return existing.trim();
+        }
+        String computed = "fsmpd_" + shortHash(address + ":" + seedHex);
+        prefs.edit().putString("dataDirName", computed).apply();
+        return computed;
     }
 
     @Override
@@ -248,12 +259,15 @@ public class FsmpBridgeService extends Service {
                 return;
             }
 
-            String stateKey = shortHash(address + ":" + seedHex);
-            File dataDir = new File(getFilesDir(), "fsmpd_" + stateKey);
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            String dirName = ensureDataDirName(prefs, address, seedHex);
+            File dataDir = new File(getFilesDir(), dirName);
             if (!dataDir.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 dataDir.mkdirs();
             }
+            File accountsFile = new File(dataDir, "accounts.json");
+            boolean hasPersistedAccounts = accountsFile.exists() && accountsFile.length() > 10L;
 
             String[] relayParts = relayUrl.split(",");
             String primaryRelay = relayParts.length > 0 ? relayParts[0].trim() : "http://fsmp.lan";
@@ -262,8 +276,16 @@ public class FsmpBridgeService extends Service {
             ProcessBuilder pb = new ProcessBuilder(binFile.getAbsolutePath());
             pb.redirectErrorStream(true);
             Map<String, String> env = pb.environment();
-            env.put("FSMP_ADDRESS", address);
-            env.put("FSMP_SELF_SYNC_SEED_HEX", seedHex);
+            if (hasPersistedAccounts) {
+                // accounts.json is the single source of truth once initialized so removed or rotated primaries are not resurrected
+                env.remove("FSMP_ADDRESS");
+                env.remove("FSMP_SELF_SYNC_SEED_HEX");
+                env.remove("FSMP_ORG_CERT");
+                env.remove("FSMP_LOCAL_PASSWORD");
+            } else {
+                env.put("FSMP_ADDRESS", address);
+                env.put("FSMP_SELF_SYNC_SEED_HEX", seedHex);
+            }
             env.put("FSMP_RELAY_URL", primaryRelay);
             env.put("FSMP_RELAYS", relayUrl);
             env.put("FSMP_POW_BITS", "14");
@@ -281,15 +303,17 @@ public class FsmpBridgeService extends Service {
             } else {
                 env.remove("FSMP_RELAY_RESOLVE");
             }
-            if (orgCert != null && !orgCert.trim().isEmpty()) {
-                env.put("FSMP_ORG_CERT", orgCert.trim());
-            } else {
-                env.remove("FSMP_ORG_CERT");
-            }
-            if (localPass != null && !localPass.trim().isEmpty()) {
-                env.put("FSMP_LOCAL_PASSWORD", localPass.trim());
-            } else {
-                env.remove("FSMP_LOCAL_PASSWORD");
+            if (!hasPersistedAccounts) {
+                if (orgCert != null && !orgCert.trim().isEmpty()) {
+                    env.put("FSMP_ORG_CERT", orgCert.trim());
+                } else {
+                    env.remove("FSMP_ORG_CERT");
+                }
+                if (localPass != null && !localPass.trim().isEmpty()) {
+                    env.put("FSMP_LOCAL_PASSWORD", localPass.trim());
+                } else {
+                    env.remove("FSMP_LOCAL_PASSWORD");
+                }
             }
             if (adminToken != null && !adminToken.trim().isEmpty()) {
                 env.put("FSMP_ADMIN_TOKEN", adminToken.trim());

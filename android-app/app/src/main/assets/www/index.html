@@ -12,29 +12,41 @@
   .title { font-weight:700; font-size:17px; color:var(--accent); display:flex; justify-content:space-between; align-items:center; }
   .sub { font-size:12px; color:var(--muted); margin-top:4px; word-break:break-all; }
   .badges { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
-  .pill { font-size:10px; padding:3px 8px; border-radius:999px; border:1px solid var(--border); color:var(--muted); }
+  .pill { font-size:10px; padding:3px 8px; border-radius:999px; border:1px solid var(--border); color:var(--muted); display:inline-block; }
   .pill.ok { border-color:var(--ok); color:var(--ok); }
   .pill.warn { border-color:var(--warn); color:var(--warn); }
+  .pill.danger { border-color:var(--danger); color:var(--danger); }
+  .pill.accent { border-color:var(--accent); color:var(--accent); }
   #banner { padding:8px 16px; font-size:12px; background:#0b1222; border-bottom:1px solid var(--border); min-height:32px; color:var(--ok); }
   main { padding:12px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:12px; }
   h3 { margin:0 0 8px; font-size:14px; color:var(--accent); text-transform:uppercase; letter-spacing:0.04em; }
   label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
-  input { width:100%; padding:10px; border-radius:8px; border:1px solid var(--border); background:#070c19; color:var(--text); font-size:14px; }
+  input, select { width:100%; padding:10px; border-radius:8px; border:1px solid var(--border); background:#070c19; color:var(--text); font-size:14px; }
   button { padding:11px 14px; border:0; border-radius:8px; background:var(--accent); color:#04101f; font-weight:700; font-size:14px; cursor:pointer; width:100%; margin-top:10px; }
   button.secondary { background:#1c2744; color:var(--text); border:1px solid var(--border); }
   button.danger { background:var(--danger); color:#1a0505; }
   .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
   .btn-sm { width:auto; margin:0; padding:7px 11px; font-size:12px; background:#1c2744; color:var(--text); border:1px solid var(--border); }
+  .btn-sm.primary { background:var(--accent); color:#04101f; border-color:var(--accent); }
+  .btn-sm.active { border-color:var(--accent); color:var(--accent); background:#0d213a; }
+  .btn-sm.danger { background:var(--danger); color:#1a0505; border-color:var(--danger); }
   .pw-wrap { position:relative; display:flex; align-items:center; }
   .pw-wrap input { padding-right:42px; }
   .pw-eye { position:absolute; right:4px; top:50%; transform:translateY(-50%); width:32px; height:32px; margin:0; padding:0; display:flex; align-items:center; justify-content:center; background:transparent; border:0; color:var(--muted); }
   .pw-hint { font-size:11px; margin-top:5px; color:var(--muted); }
   .qa-box { border:1px solid var(--border); border-radius:8px; padding:10px; margin-top:8px; background:#070c19; }
+  .acc-item { border:1px solid var(--border); border-radius:10px; margin-top:8px; background:#070c19; overflow:hidden; }
+  .acc-hdr { width:100%; margin:0; padding:11px 12px; background:transparent; color:var(--text); display:flex; justify-content:space-between; align-items:center; text-align:left; font-weight:600; font-size:13px; border:0; border-radius:0; }
+  .acc-hdr-left { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+  .acc-hdr-right { display:flex; align-items:center; gap:6px; flex-shrink:0; }
+  .acc-body { padding:10px 12px 12px; border-top:1px solid var(--border); background:#091022; }
+  .mode-pane { margin-top:10px; padding-top:10px; border-top:1px solid var(--border); }
+  details summary { cursor:pointer; font-size:13px; font-weight:700; color:var(--accent); text-transform:uppercase; letter-spacing:0.04em; }
   code { background:#060a14; padding:2px 6px; border-radius:5px; color:#93c5fd; font-size:12px; }
   pre { background:#060a14; padding:10px; border-radius:8px; overflow:auto; font-size:11px; color:#93c5fd; max-height:260px; white-space:pre-wrap; word-break:break-word; }
   .kv { font-size:13px; line-height:1.65; }
-  nav { position:fixed; bottom:0; left:0; right:0; display:grid; grid-template-columns:repeat(4,1fr); background:#0d1426; border-top:1px solid var(--border); }
+  nav { position:fixed; bottom:0; left:0; right:0; display:grid; grid-template-columns:repeat(4,1fr); background:#0d1426; border-top:1px solid var(--border); z-index:10; }
   .tab-btn { margin:0; border-radius:0; background:transparent; color:var(--muted); padding:14px 4px; font-size:12px; }
   .tab-btn.active { color:var(--accent); border-top:2px solid var(--accent); }
 </style>
@@ -47,46 +59,46 @@
   </div>
   <div id="hdrIdentity" class="sub">Native ARM64 Rust Daemon (IMAP/SMTP Local Loopback)</div>
   <div class="badges">
-    <span class="pill ok">v0.7.0 • FSMP02</span>
+    <span class="pill ok">v0.7.1 • FSMP02</span>
     <span class="pill ok">X-Wing PQXDH</span>
-    <span class="pill ok">Multi-Account</span>
+    <span class="pill ok">Multi-Identity</span>
   </div>
 </header>
 
 <div id="banner">Initializing...</div>
 
 <main>
-  <!-- ONBOARDING VIEW (First Launch) -->
+  <!-- ONBOARDING VIEW (First Launch Only) -->
   <section id="view-onboarding" style="display:none">
     <div class="card">
       <h2>Quick Restore or Corporate Onboarding</h2>
-      <div class="sub">Import an encrypted <code>.fsmpid</code> backup (2nd device / fire recovery), unlock a <code>p:</code> account from your 5-question <code>.fsmp-usb-recovery</code> USB key, or activate an organizational <code>.fsmp-invite</code> voucher:</div>
+      <div class="sub">Import an encrypted <code>.fsmpid</code> backup, restore from your legacy <code>.fsmp-usb-recovery</code> USB key, or activate an organizational <code>.fsmp-invite</code> voucher:</div>
       <div class="row">
         <button class="btn-sm" type="button" onclick="pickFileFor('import')">Import .fsmpid Certificate</button>
-        <button class="btn-sm" type="button" onclick="pickFileFor('usb-recovery')">Restore p: from USB Key (5 Questions)</button>
+        <button class="btn-sm" type="button" onclick="pickFileFor('usb-recovery')">Restore p: from USB Key</button>
         <button class="btn-sm" type="button" onclick="pickFileFor('invite')">Activate .fsmp-invite Voucher</button>
       </div>
     </div>
     <div class="card">
-      <h3>Create or Restore Sovereign Identity</h3>
-      <div class="sub">Choose your personal (<code>p:name</code>) or organizational (<code>o:user@org</code>) address. Nothing is pre-claimed until you tap Initialize.</div>
+      <h3>Create Your First Sovereign Identity</h3>
+      <div class="sub">Choose your personal (<code>p:name</code>) or organizational (<code>o:user@org</code>) address. Additional identities can be added anytime under the <b>Identities</b> tab.</div>
       <label>Sovereign Address</label>
       <input id="obAddress" placeholder="e.g. p:roby or o:roby@acme" />
       <div class="row">
         <button class="btn-sm" type="button" onclick="suggestPersonalTag('ob')">Suggest Unique #tag</button>
       </div>
       <label>Seed Relay Server(s) (comma-separated for failover)</label>
-      <input id="obRelay" value="http://fsmp.lan" />
-      <label>LAN IP Override (for .lan on Android)</label>
-      <input id="obLanIp" value="192.168.11.59" />
+      <input id="obRelay" value="https://fsmp.narrasite.com" />
+      <label>LAN IP Override (optional, for .lan on Android)</label>
+      <input id="obLanIp" value="" />
       <div class="row">
-        <button class="btn-sm" type="button" onclick="presetRelay('ob', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
         <button class="btn-sm" type="button" onclick="presetRelay('ob', 'https://fsmp.narrasite.com', '')">Public Seed (fsmp.narrasite.com)</button>
+        <button class="btn-sm" type="button" onclick="presetRelay('ob', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
       </div>
-      <label>256-Bit Master Seed (64 hex chars — paste existing seed to sync CRDT with PC)</label>
+      <label>256-Bit Master Seed (64 hex chars — leave generated or paste PC seed to sync)</label>
       <input id="obSeed" />
       <label>Org Delegation Cert (optional, only for <code>o:user@org</code>)</label>
-      <input id="obOrgCert" placeholder="orgRootPkHex:orgCertSigHex" />
+      <input id="obOrgCert" placeholder="orgRootPkHex:cert2:..." />
       <button class="secondary" type="button" onclick="regenSeed('obSeed')">Generate Fresh Random Seed</button>
       <button type="button" onclick="initAndStart('ob')">Initialize Identity &amp; Start Bridge</button>
     </div>
@@ -94,123 +106,150 @@
 
   <!-- ACTIVE DASHBOARD -->
   <section id="view-dashboard" style="display:none">
+    <!-- TAB 1: BRIDGE -->
     <div id="tab-bridge" class="tab-panel">
       <div class="card">
-        <h3>Thunderbird for Android Setup</h3>
-        <div class="sub">Run Thunderbird (or K-9 Mail) against this device's authenticated multi-account loopback bridge on <code>127.0.0.1</code>:</div>
+        <h3>Thunderbird &amp; Mail Client Setup</h3>
+        <div class="sub">Connect Thunderbird (or K-9 Mail) to this phone's authenticated multi-account loopback bridge on <code>127.0.0.1</code>:</div>
         <button type="button" onclick="exportK9s()">Export All Active Mailboxes (.k9s)</button>
         <div class="sub" style="margin-top:8px;line-height:1.5">
-          1. Tap <b>Export All Active Mailboxes (.k9s)</b> above (saved to <b>Downloads</b>).<br/>
+          1. Tap <b>Export All Active Mailboxes (.k9s)</b> (saved to <b>Downloads</b>).<br/>
           2. Open <b>Thunderbird</b> &rarr; <b>Settings</b> &rarr; <b>Import settings</b> &rarr; select the <code>.k9s</code> file.<br/>
-          3. Send to <code>alice@p.fsmp</code> or <code>bob@acme.o.fsmp</code>!
+          3. Every active identity uses its own Bridge Email &amp; Password below.
         </div>
+        <div id="bridgeQuickAccounts" style="margin-top:10px"></div>
+        <button class="secondary" type="button" onclick="switchTab('identities')">Manage or Add Identities &rarr;</button>
       </div>
 
       <div class="card">
-        <h3>Active Mailboxes (p: &amp; o:)</h3>
-        <div class="sub">Run personal (<code>p:</code>) and organizational (<code>o:</code>) accounts concurrently on <code>127.0.0.1:1143</code> / <code>:1025</code>.</div>
-        <div id="accountsList" style="margin-top:8px">Loading active accounts...</div>
-        <div class="row" style="margin-top:10px">
-          <button class="btn-sm" type="button" onclick="pickFileFor('add-import')">+ Add .fsmpid</button>
-          <button class="btn-sm" type="button" onclick="pickFileFor('add-invite')">+ Add .fsmp-invite</button>
-          <button class="btn-sm" type="button" onclick="toggleAddManualBox()">+ Add Manual p:/o:</button>
-        </div>
-        <div id="addManualBox" style="display:none;margin-top:10px;border-top:1px solid var(--border);padding-top:10px">
-          <label>Secondary Address (p: or o:)</label>
-          <input id="secAddress" placeholder="e.g. o:info@acme or p:work" />
-          <label>Master / Mailbox Seed (64 hex — leave blank to generate fresh)</label>
-          <input id="secSeed" placeholder="64 hex chars (optional)" />
-          <label>Org Delegation Cert (only for <code>o:user@org</code>)</label>
-          <input id="secOrgCert" placeholder="orgRootPkHex:cert2:..." />
-          <div class="row">
-            <button class="btn-sm" type="button" onclick="addSecondaryManual()">Add Account to Bridge</button>
-            <button class="btn-sm" type="button" onclick="toggleAddManualBox(false)">Cancel</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h3>Manual Client Parameters</h3>
+        <h3>Bridge Service &amp; Keepalive</h3>
         <div class="kv">
-          Bridge Email: <code id="kvBridgeEmail">-</code><br/>
-          Incoming (IMAP): <code>127.0.0.1</code> Port <code>1143</code> (Security: None, PLAIN)<br/>
-          Outgoing (SMTP): <code>127.0.0.1</code> Port <code>1025</code> (Security: None, PLAIN)<br/>
-          Password: <code id="kvLocalPass">fsmp</code>
-        </div>
-        <div class="kv" style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
-          Ledger Root: <code id="kvMerkle">Pending PoW...</code><br/>
-          CRDT Ops: <code id="kvCrdt">0</code> | Messages: <code id="kvMsgs">0</code><br/>
-          Relays: <code id="kvRelays">1</code> | Pinned Keys: <code id="kvPinned">0</code>
+          Active Identities: <code id="kvAccCount">1</code> | Messages: <code id="kvMsgs">0</code><br/>
+          CRDT Ops: <code id="kvCrdt">0</code> | Relays: <code id="kvRelays">1</code> | Pinned Contacts: <code id="kvPinned">0</code>
         </div>
         <button id="btnBattery" class="secondary" type="button" onclick="allowBattery()">Allow Unrestricted Background Battery</button>
         <button id="btnAutostart" class="secondary" type="button" onclick="openAutostart()">Enable Background Autostart (Xiaomi / OEM)</button>
         <div id="oemHint" class="sub" style="margin-top:8px;display:none;color:var(--warn)">
           Xiaomi HyperOS/MIUI detected: enable <b>Background Autostart</b> once so the local IMAP/SMTP bridge starts automatically after phone reboots.
         </div>
+        <button id="btnServiceToggle" class="danger" type="button" onclick="toggleDaemonService()">Stop Bridge Service</button>
       </div>
     </div>
 
-    <div id="tab-identity" class="tab-panel" style="display:none">
+    <!-- TAB 2: IDENTITIES (PLURAL ACCORDION + CREATE/ADD) -->
+    <div id="tab-identities" class="tab-panel" style="display:none">
       <div class="card">
-        <h3>Identity &amp; Relay Configuration</h3>
-        <label>Sovereign Address</label>
-        <input id="cfgAddress" />
-        <label>Relay URL(s) (comma-separated for failover)</label>
-        <input id="cfgRelay" />
-        <label>LAN IP Override</label>
-        <input id="cfgLanIp" />
-        <div class="row">
-          <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
-          <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'https://fsmp.narrasite.com', '')">Public Seed (fsmp.narrasite.com)</button>
+        <h3>Your Identities</h3>
+        <div class="sub">Tap any identity below to expand client credentials, backups (<code>.fsmpid</code> / Shamir), primary selection, or removal.</div>
+        <div id="identitiesAccordion" style="margin-top:6px">Loading identities...</div>
+      </div>
+
+      <div class="card">
+        <button id="btnToggleNewId" type="button" style="margin-top:0" onclick="toggleNewIdentityDrawer()">+ Create or Add New Identity</button>
+        <div class="sub" style="margin-top:6px">Add another personal (<code>p:</code>) or corporate (<code>o:</code>) identity without replacing your existing accounts.</div>
+        <div id="newIdentityDrawer" style="display:none;margin-top:10px;border-top:1px solid var(--border);padding-top:10px">
+          <div class="row" style="margin-top:0">
+            <button id="modeBtn-personal" class="btn-sm active" type="button" onclick="selectAddMode('personal')">New Personal (p:)</button>
+            <button id="modeBtn-invite" class="btn-sm" type="button" onclick="selectAddMode('invite')">Corporate (.fsmp-invite)</button>
+            <button id="modeBtn-cert" class="btn-sm" type="button" onclick="selectAddMode('cert')">Import .fsmpid</button>
+            <button id="modeBtn-manual" class="btn-sm" type="button" onclick="selectAddMode('manual')">Shamir / Manual</button>
+          </div>
+
+          <div id="addPane-personal" class="mode-pane">
+            <label>New Personal Address</label>
+            <input id="newPersonalAddr" placeholder="e.g. p:mario.rossi" />
+            <div class="row">
+              <button class="btn-sm" type="button" onclick="suggestPersonalTagForAdd()">Suggest Unique #tag</button>
+              <button class="btn-sm" type="button" onclick="toggleAdvancedPersonalSeed()">Sync existing PC seed (advanced)</button>
+            </div>
+            <div id="newPersonalSeedWrap" style="display:none">
+              <label>Optional 256-Bit Seed (64 hex chars — leave blank for fresh random key)</label>
+              <input id="newPersonalSeed" placeholder="Leave empty to auto-generate fresh CSPRNG seed" />
+            </div>
+            <button type="button" onclick="createPersonalIdentity()">Create &amp; Add Personal Identity</button>
+          </div>
+
+          <div id="addPane-invite" class="mode-pane" style="display:none">
+            <div class="sub">Activate an organizational <code>.fsmp-invite</code> voucher (e.g. <code>o:user@company</code>). Your device generates private keys locally and preserves all existing accounts.</div>
+            <button type="button" onclick="pickFileFor('add-invite')">Pick .fsmp-invite Voucher File</button>
+          </div>
+
+          <div id="addPane-cert" class="mode-pane" style="display:none">
+            <div class="sub">Decrypt and attach an existing <code>.fsmpid</code> backup (personal or organizational) as an additional active identity.</div>
+            <button type="button" onclick="pickFileFor('add-import')">Pick Encrypted .fsmpid File</button>
+          </div>
+
+          <div id="addPane-manual" class="mode-pane" style="display:none">
+            <strong style="font-size:12px;color:var(--accent)">Option A: Restore from 3-of-5 .fsmp-share Files</strong>
+            <div class="sub" id="shamirCollectorStatus">No .fsmp-share files loaded yet (pick 3 matching shares).</div>
+            <div class="row">
+              <button class="btn-sm" type="button" onclick="pickFileFor('add-shamir-share')">+ Pick .fsmp-share File</button>
+              <button class="btn-sm" type="button" onclick="clearShamirShares()">Clear</button>
+              <button id="btnRecoverCollectedShares" class="btn-sm primary" type="button" onclick="recoverCollectedShamirShares()" style="display:none">Recover &amp; Add Identity</button>
+            </div>
+            <hr style="border:0;border-top:1px solid var(--border);margin:12px 0" />
+            <strong style="font-size:12px;color:var(--accent)">Option B: Manual Seed + Optional Org Cert</strong>
+            <label>Address (p: or o:)</label>
+            <input id="secAddress" placeholder="e.g. o:info@acme or p:work" />
+            <label>Master / Mailbox Seed (64 hex — leave blank to generate fresh)</label>
+            <input id="secSeed" placeholder="64 hex chars (optional)" />
+            <label>Org Delegation Cert (only for <code>o:user@org</code>)</label>
+            <input id="secOrgCert" placeholder="orgRootPkHex:cert2:..." />
+            <button type="button" onclick="addSecondaryManual()">Add Manual Identity</button>
+          </div>
         </div>
-        <label>Master Seed (64 hex chars)</label>
-        <input id="cfgSeed" />
-        <label>Org Delegation Cert (only for <code>o:user@org</code>)</label>
-        <input id="cfgOrgCert" placeholder="orgRootPkHex:orgCertSigHex" />
-        <button type="button" onclick="initAndStart('cfg')">Save &amp; Restart Bridge</button>
-        <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
-        <strong style="font-size:13px;color:var(--accent)">Export Encrypted .fsmpid Backup (16+ chars)</strong>
-        <label>Backup Passphrase (min 16 chars, e.g. 4 words)</label>
-        <div class="pw-wrap">
-          <input id="idCertPass" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars)" oninput="checkIdCertPw()" />
-          <button class="pw-eye" type="button" onclick="togglePw('idCertPass', this)"></button>
-        </div>
-        <label>Confirm Backup Passphrase</label>
-        <div class="pw-wrap">
-          <input id="idCertPass2" type="password" minlength="16" placeholder="Re-enter passphrase" oninput="checkIdCertPw()" />
-          <button class="pw-eye" type="button" onclick="togglePw('idCertPass2', this)"></button>
-        </div>
-        <div id="idCertPassHint" class="pw-hint">Minimum 16 characters required for Post-Quantum safety.</div>
-        <button class="secondary" type="button" onclick="exportIdentityCert()">Export Encrypted .fsmpid Backup</button>
-        <div class="row">
-          <button class="btn-sm" type="button" onclick="pickFileFor('import')">Import .fsmpid</button>
-          <button class="btn-sm" type="button" onclick="pickFileFor('usb-recovery')">Restore USB Key</button>
-          <button class="btn-sm" type="button" onclick="pickFileFor('invite')">Activate .fsmp-invite</button>
-        </div>
-        <button class="danger" type="button" onclick="stopDaemon()">Stop Bridge Service</button>
+      </div>
+
+      <div class="card">
+        <details id="relayDetails">
+          <summary>Relay Network Settings</summary>
+          <label>Relay URL(s) (comma-separated for failover)</label>
+          <input id="cfgRelay" />
+          <label>LAN IP Override (for .lan on Android)</label>
+          <input id="cfgLanIp" />
+          <div class="row">
+            <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'https://fsmp.narrasite.com', '')">Public Seed (fsmp.narrasite.com)</button>
+            <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
+          </div>
+          <button type="button" onclick="saveRelaySettings()">Save Relay Settings &amp; Restart Bridge</button>
+        </details>
       </div>
     </div>
 
+    <!-- TAB 3: RECOVERY -->
     <div id="tab-recovery" class="tab-panel" style="display:none">
       <div class="card">
         <h3>Unified 3-of-5 Shamir Recovery Kit (.fsmp-share)</h3>
-        <div class="sub">Export 5 individual <code>.fsmp-share</code> files (<code>fsmp-shamir-share-v2</code>) for your active <code>p:</code> or <code>o:</code> mailbox. Store across separate offline USB sticks or trusted custodians—any <strong>3 of 5</strong> recover your account.</div>
-        <button type="button" onclick="shamirSplit()">Export 5 Unified .fsmp-share Files (Downloads)</button>
-        <pre id="shamirOut" style="margin-top:8px">Tap above to generate your 3-of-5 .fsmp-share kit.</pre>
+        <div class="sub">Export 5 individual <code>.fsmp-share</code> files (<code>fsmp-shamir-share-v2</code>) for any active identity. Any <strong>3 of 5</strong> recover the account.</div>
+        <label>Target Identity</label>
+        <select id="recTargetAccount"></select>
+        <button type="button" onclick="exportShamirFromRecoveryTab()">Export 5 Unified .fsmp-share Files (Downloads)</button>
+        <pre id="shamirOut" style="margin-top:8px">Select an identity above and tap export.</pre>
+        <hr style="border:0;border-top:1px solid var(--border);margin:12px 0" />
+        <strong style="font-size:12px;color:var(--accent)">Restore &amp; Add Identity from .fsmp-share Files</strong>
+        <div class="sub" id="recShamirStatus">No .fsmp-share files loaded yet (pick 3 matching shares).</div>
+        <div class="row">
+          <button class="btn-sm" type="button" onclick="pickFileFor('add-shamir-share')">+ Pick .fsmp-share File</button>
+          <button class="btn-sm" type="button" onclick="clearShamirShares()">Clear</button>
+          <button id="btnRecTabRecoverShares" class="btn-sm primary" type="button" onclick="recoverCollectedShamirShares()" style="display:none">Recover &amp; Add Identity</button>
+        </div>
       </div>
+
       <div id="personalUsbRecCard" class="card">
         <h3>Legacy 5-Question USB Vault (.fsmp-usb-recovery)</h3>
-        <div class="sub">Backward-compatible 5-question USB vault for <code>p:</code> recovery. Prefer the unified <code>3-of-5 .fsmp-share</code> kit above for new backups.</div>
+        <div class="sub">Backward-compatible 5-question USB vault for primary <code>p:</code> recovery. Prefer the unified <code>3-of-5 .fsmp-share</code> kit above for new backups.</div>
         <div id="andUsbQaRows"></div>
-        <button class="secondary" type="button" onclick="exportPersonalUsbKey()">Save Legacy .fsmp-usb-recovery to Downloads</button>
-        <button class="secondary" type="button" onclick="pickFileFor('usb-recovery')">Restore p: Account from .fsmp-usb-recovery</button>
+        <button class="secondary" type="button" onclick="exportPersonalUsbKey()">Save Legacy .fsmp-usb-recovery (Primary p:)</button>
       </div>
-      <div id="orgRecNoticeCard" class="card" style="display:none">
-        <h3>Organization Recovery Standard</h3>
-        <div class="sub">Organizational (<code>o:</code>) root authority recovery also uses the <strong>3-of-5 Multi-USB Shamir Kit</strong> (5 separate <code>.fsmp-share</code> files) directly on your relay's <code>/org</code> Admin Portal.</div>
+
+      <div class="card">
+        <h3>Restore p: from Legacy .fsmp-usb-recovery</h3>
+        <div class="sub">Unlock an older 5-question <code>.fsmp-usb-recovery</code> file and add it to the bridge.</div>
+        <button class="secondary" type="button" onclick="pickFileFor('usb-recovery')">Pick .fsmp-usb-recovery File</button>
       </div>
     </div>
 
+    <!-- TAB 4: LOGS -->
     <div id="tab-logs" class="tab-panel" style="display:none">
       <div class="card">
         <h3>Native Rust Daemon Logs</h3>
@@ -219,6 +258,28 @@
       </div>
     </div>
   </section>
+
+  <!-- PER-IDENTITY ENCRYPTED .fsmpid EXPORT MODAL -->
+  <section id="modalExportCertCard" class="card" style="display:none;margin:12px">
+    <h3>Export Encrypted .fsmpid Backup (Argon2id)</h3>
+    <div id="expCertTargetHint" class="sub">-</div>
+    <label>Backup Passphrase (min 16 chars, e.g. 4 words)</label>
+    <div class="pw-wrap">
+      <input id="idCertPass" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars)" oninput="checkIdCertPw()" />
+      <button class="pw-eye" type="button" onclick="togglePw('idCertPass', this)"></button>
+    </div>
+    <label>Confirm Backup Passphrase</label>
+    <div class="pw-wrap">
+      <input id="idCertPass2" type="password" minlength="16" placeholder="Re-enter passphrase" oninput="checkIdCertPw()" />
+      <button class="pw-eye" type="button" onclick="togglePw('idCertPass2', this)"></button>
+    </div>
+    <div id="idCertPassHint" class="pw-hint">Minimum 16 characters required for Post-Quantum safety.</div>
+    <div class="row">
+      <button class="btn-sm primary" type="button" onclick="confirmExportIdentityCert()">Export .fsmpid</button>
+      <button class="btn-sm" type="button" onclick="closeExportCertModal()">Cancel</button>
+    </div>
+  </section>
+
   <!-- INLINE CERTIFICATE DECRYPT / 5-QUESTION USB RECOVERY MODAL CARD -->
   <section id="modalUnlockCard" class="card" style="display:none;margin:12px">
     <div id="certDecryptPane" style="display:none">
@@ -230,7 +291,7 @@
         <button class="pw-eye" type="button" onclick="togglePw('impCertPass', this)"></button>
       </div>
       <div class="row">
-        <button class="btn-sm" type="button" onclick="confirmDecryptCert()">Unlock &amp; Start Bridge</button>
+        <button class="btn-sm primary" type="button" onclick="confirmDecryptCert()">Unlock &amp; Add Identity</button>
         <button class="btn-sm" type="button" onclick="closeUnlockModal()">Cancel</button>
       </div>
     </div>
@@ -239,7 +300,7 @@
       <div id="usbUnlockAddr" class="sub">-</div>
       <div id="usbUnlockRows"></div>
       <div class="row">
-        <button class="btn-sm" type="button" onclick="confirmUsbUnlock()">Verify 3-of-5 &amp; Restore Bridge</button>
+        <button class="btn-sm primary" type="button" onclick="confirmUsbUnlock()">Verify 3-of-5 &amp; Restore</button>
         <button class="btn-sm" type="button" onclick="closeUnlockModal()">Cancel</button>
       </div>
     </div>
@@ -248,18 +309,27 @@
 
 <nav id="bottomNav" style="display:none">
   <button class="tab-btn active" data-tab="bridge" type="button">Bridge</button>
-  <button class="tab-btn" data-tab="identity" type="button">Identity</button>
+  <button class="tab-btn" data-tab="identities" type="button">Identities</button>
   <button class="tab-btn" data-tab="recovery" type="button">Recovery</button>
   <button class="tab-btn" data-tab="logs" type="button">Logs</button>
 </nav>
 
 <script src="fsmp-cert.js"></script>
 <script>
-let lastShares = [];
 let activeTab = 'bridge';
+let latestState = null;
+let bridgeConfigured = false;
+let expandedIdentityAddr = null;
+let confirmRemoveAddr = null;
+let exportCertTargetAddr = '';
+let newIdentityOpen = false;
+let activeAddMode = 'personal';
 let pendingCertObj = null;
 let pendingCertMode = 'primary';
 let pendingUsbVault = null;
+let collectedShamirShares = [];
+let lastIdentitiesRenderKey = '';
+let lastBridgeAccountsKey = '';
 const revealedPasswords = new Set();
 
 function escHtml(s) {
@@ -324,6 +394,16 @@ function setBanner(msg, err = false) {
   b.style.color = err ? '#f87171' : '#34d399';
 }
 
+function copyText(label, val) {
+  try {
+    const res = JSON.parse(FsmpBridgeCtl.copyToClipboard(label, val));
+    if (res.error) return setBanner('Copy failed: ' + res.error, true);
+    setBanner(`Copied ${label} to clipboard`);
+  } catch (e) {
+    setBanner('Copy failed: ' + e.message, true);
+  }
+}
+
 function presetRelay(prefix, url, ip) {
   document.getElementById(`${prefix}Relay`).value = url;
   document.getElementById(`${prefix}LanIp`).value = ip;
@@ -361,10 +441,32 @@ function initAndStart(prefix) {
   }, 30);
 }
 
-function stopDaemon() {
-  FsmpBridgeCtl.stopBridge();
-  setBanner('Bridge service stopped', true);
-  setTimeout(refreshState, 400);
+function saveRelaySettings() {
+  const relay = document.getElementById('cfgRelay').value;
+  const lanIp = document.getElementById('cfgLanIp').value;
+  setBanner('Updating relay settings and restarting bridge...');
+  setTimeout(() => {
+    const res = JSON.parse(FsmpBridgeCtl.updateRelaySettings(relay, lanIp));
+    if (res.error) setBanner(res.error, true);
+    else {
+      setBanner('Relay settings updated');
+      applyState(res);
+    }
+  }, 30);
+}
+
+function toggleDaemonService() {
+  if (latestState && latestState.processAlive) {
+    FsmpBridgeCtl.stopBridge();
+    setBanner('Bridge service stopped', true);
+    setTimeout(refreshState, 400);
+  } else {
+    setBanner('Starting FSMP Bridge...');
+    setTimeout(() => {
+      const res = JSON.parse(FsmpBridgeCtl.startBridge());
+      applyState(res);
+    }, 30);
+  }
 }
 
 function exportK9s() {
@@ -376,6 +478,12 @@ function exportK9s() {
   }
 }
 
+function exportAccountK9s(addr) {
+  const res = JSON.parse(FsmpBridgeCtl.exportThunderbirdK9sForAccount(addr));
+  if (res.error) return setBanner('Export error: ' + res.error, true);
+  setBanner(`Saved Downloads/${res.fileName} for ${addr}`);
+}
+
 function allowBattery() {
   FsmpBridgeCtl.requestBatteryUnrestricted();
 }
@@ -384,72 +492,131 @@ function openAutostart() {
   FsmpBridgeCtl.openAutostartSettings();
 }
 
-function shamirSplit() {
-  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/recovery/shamir-kit', JSON.stringify({ threshold: 3, total: 5 })));
+function toggleIdentityAccordion(addr) {
+  confirmRemoveAddr = null;
+  expandedIdentityAddr = (expandedIdentityAddr === addr) ? null : addr;
+  if (latestState) renderIdentitiesAccordion(latestState.accounts || []);
+}
+
+function toggleAccPw(addr) {
+  if (revealedPasswords.has(addr)) revealedPasswords.delete(addr);
+  else revealedPasswords.add(addr);
+  if (latestState) renderIdentitiesAccordion(latestState.accounts || []);
+}
+
+function promptRemoveIdentity(addr) {
+  confirmRemoveAddr = addr;
+  if (latestState) renderIdentitiesAccordion(latestState.accounts || []);
+}
+
+function cancelRemoveIdentity() {
+  confirmRemoveAddr = null;
+  if (latestState) renderIdentitiesAccordion(latestState.accounts || []);
+}
+
+function confirmRemoveIdentity(addr) {
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('DELETE', '/api/accounts/' + encodeURIComponent(addr), ''));
+  if (r.error) return setBanner(r.error, true);
+  const body = JSON.parse(r.body || '{}');
+  if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Failed to remove identity', true);
+  confirmRemoveAddr = null;
+  if (expandedIdentityAddr === addr) expandedIdentityAddr = null;
+  setBanner(`Removed identity ${addr}`);
+  refreshState();
+}
+
+function setPrimaryIdentity(addr) {
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/accounts/primary', JSON.stringify({ address: addr })));
+  if (r.error) return setBanner(r.error, true);
+  const body = JSON.parse(r.body || '{}');
+  if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Failed to update primary identity', true);
+  setBanner(`${addr} is now your primary identity`);
+  refreshState();
+}
+
+function openExportCertModal(addr) {
+  exportCertTargetAddr = addr;
+  document.getElementById('expCertTargetHint').textContent = `Target identity: ${addr}. Enter a strong passphrase (16+ characters) to encrypt this .fsmpid backup with Argon2id:`;
+  document.getElementById('idCertPass').value = '';
+  document.getElementById('idCertPass2').value = '';
+  checkIdCertPw();
+  document.getElementById('modalExportCertCard').style.display = 'block';
+  refreshEyeIcons();
+  document.getElementById('modalExportCertCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function closeExportCertModal() {
+  document.getElementById('modalExportCertCard').style.display = 'none';
+  exportCertTargetAddr = '';
+}
+
+function confirmExportIdentityCert() {
+  const pass = document.getElementById('idCertPass').value;
+  const pass2 = document.getElementById('idCertPass2').value;
+  if (!pass || [...pass].length < 16) {
+    return setBanner('Passphrase must be at least 16 characters', true);
+  }
+  if (pass !== pass2) {
+    return setBanner('Passphrases do not match — check both fields', true);
+  }
+  const q = exportCertTargetAddr ? ('?account=' + encodeURIComponent(exportCertTargetAddr)) : '';
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/cert/export' + q, JSON.stringify({ passphrase: pass })));
+  if (r.error) return setBanner(r.error, true);
+  const body = JSON.parse(r.body || '{}');
+  if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Export failed', true);
+  const sv = JSON.parse(FsmpBridgeCtl.saveTextToDownloads(body.fileName, JSON.stringify(body.certificate, null, 2)));
+  if (!sv.error) closeExportCertModal();
+  setBanner(sv.error ? sv.error : (`Saved encrypted Downloads/${body.fileName}`), !!sv.error);
+}
+
+function exportShamirForAccount(addr) {
+  const q = addr ? ('?account=' + encodeURIComponent(addr)) : '';
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/recovery/shamir-kit' + q, JSON.stringify({ threshold: 3, total: 5 })));
   if (r.error) return setBanner(r.error, true);
   if (r.status >= 400) return setBanner(r.body || 'Shamir kit export failed', true);
   const body = JSON.parse(r.body);
   const files = body.files || [];
-  lastShares = files.map((f) => f.shareFile);
   for (const f of files) {
     FsmpBridgeCtl.saveTextToDownloads(f.fileName, JSON.stringify(f.shareFile, null, 2));
   }
-  setBanner(`Saved ${files.length} unified .fsmp-share files to Downloads (3-of-5 recovery kit)!`);
-  document.getElementById('shamirOut').textContent = JSON.stringify(
-    files.map((f) => ({ fileName: f.fileName, scope: f.shareFile.scope, target: f.shareFile.target, shareIndex: f.shareFile.shareIndex })),
-    null,
-    2,
-  );
-}
-
-function toggleAddManualBox(forceShow) {
-  const box = document.getElementById('addManualBox');
-  if (!box) return;
-  const show = typeof forceShow === 'boolean' ? forceShow : (box.style.display === 'none');
-  box.style.display = show ? 'block' : 'none';
-}
-
-function addSecondaryManual() {
-  const address = (document.getElementById('secAddress')?.value || '').trim().toLowerCase();
-  const seedHex = (document.getElementById('secSeed')?.value || '').trim().toLowerCase();
-  const orgCert = (document.getElementById('secOrgCert')?.value || '').trim().toLowerCase();
-  if (!address.startsWith('p:') && !address.startsWith('o:')) {
-    return setBanner('Secondary address must start with p: or o:', true);
+  setBanner(`Saved ${files.length} .fsmp-share files for ${addr || body.target} to Downloads!`);
+  const out = document.getElementById('shamirOut');
+  if (out) {
+    out.textContent = JSON.stringify(
+      files.map((f) => ({ fileName: f.fileName, scope: f.shareFile.scope, target: f.shareFile.target, shareIndex: f.shareFile.shareIndex })),
+      null,
+      2,
+    );
   }
-  const payload = { address };
-  if (seedHex) payload.seedHex = seedHex;
-  if (orgCert) payload.orgCert = orgCert;
-  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/accounts', JSON.stringify(payload)));
-  if (r.error) return setBanner(r.error, true);
-  const body = JSON.parse(r.body || '{}');
-  if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Failed to add account', true);
-  document.getElementById('secAddress').value = '';
-  document.getElementById('secSeed').value = '';
-  document.getElementById('secOrgCert').value = '';
-  toggleAddManualBox(false);
-  setBanner(`Added active mailbox ${body.address} (${body.bridgeEmail})!`);
-  refreshState();
 }
 
-function exportAccountK9s(addr) {
-  const res = JSON.parse(FsmpBridgeCtl.exportThunderbirdK9sForAccount(addr));
-  if (res.error) return setBanner('Export error: ' + res.error, true);
-  setBanner(`Saved Downloads/${res.fileName} for ${addr}`);
+function exportShamirFromRecoveryTab() {
+  const sel = document.getElementById('recTargetAccount');
+  const addr = sel ? sel.value : '';
+  exportShamirForAccount(addr);
 }
 
-function removeSecondaryAccount(addr) {
-  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('DELETE', '/api/accounts/' + encodeURIComponent(addr), ''));
-  if (r.error) return setBanner(r.error, true);
-  const body = JSON.parse(r.body || '{}');
-  if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Failed to remove account', true);
-  setBanner(`Removed secondary mailbox ${addr}`);
-  refreshState();
+function toggleNewIdentityDrawer(forceShow) {
+  const drawer = document.getElementById('newIdentityDrawer');
+  const btn = document.getElementById('btnToggleNewId');
+  newIdentityOpen = typeof forceShow === 'boolean' ? forceShow : !newIdentityOpen;
+  drawer.style.display = newIdentityOpen ? 'block' : 'none';
+  btn.textContent = newIdentityOpen ? '− Hide Add Identity Form' : '+ Create or Add New Identity';
 }
 
-function toggleAccPw(idx) {
-  if (revealedPasswords.has(idx)) revealedPasswords.delete(idx);
-  else revealedPasswords.add(idx);
-  refreshState();
+function selectAddMode(mode) {
+  activeAddMode = mode;
+  ['personal', 'invite', 'cert', 'manual'].forEach((m) => {
+    const pane = document.getElementById(`addPane-${m}`);
+    const mb = document.getElementById(`modeBtn-${m}`);
+    if (pane) pane.style.display = m === mode ? 'block' : 'none';
+    if (mb) mb.classList.toggle('active', m === mode);
+  });
+}
+
+function toggleAdvancedPersonalSeed() {
+  const wrap = document.getElementById('newPersonalSeedWrap');
+  wrap.style.display = wrap.style.display === 'none' ? 'block' : 'none';
 }
 
 function suggestPersonalTag(prefix) {
@@ -465,28 +632,109 @@ function suggestPersonalTag(prefix) {
   }
 }
 
-function exportIdentityCert() {
-  const pass = document.getElementById('idCertPass').value;
-  const pass2 = document.getElementById('idCertPass2').value;
-  if (!pass || [...pass].length < 16) {
-    return setBanner('Passphrase must be at least 16 characters', true);
+function suggestPersonalTagForAdd() {
+  try {
+    const inp = document.getElementById('newPersonalAddr');
+    const seedInp = document.getElementById('newPersonalSeed');
+    const raw = (inp.value || 'p:user').trim().toLowerCase().split('#')[0];
+    const seed = (seedInp.value || '').trim() || FsmpBridgeCtl.generateRandomSeedHex();
+    seedInp.value = seed;
+    const tag = FsmpCert.deriveSuggestedPersonalTag(seed);
+    inp.value = `${raw}#${tag}`;
+    setBanner(`Suggested unique address ${raw}#${tag}`);
+  } catch (e) {
+    setBanner('Tag error: ' + e.message, true);
   }
-  if (pass !== pass2) {
-    return setBanner('Passphrases do not match — check both fields', true);
+}
+
+function createPersonalIdentity() {
+  const address = (document.getElementById('newPersonalAddr')?.value || '').trim().toLowerCase();
+  if (!address.startsWith('p:')) {
+    return setBanner('Personal address must start with p:', true);
   }
-  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/cert/export', JSON.stringify({ passphrase: pass })));
+  const seedRaw = (document.getElementById('newPersonalSeed')?.value || '').trim().toLowerCase();
+  const seedHex = seedRaw || FsmpBridgeCtl.generateRandomSeedHex();
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/accounts', JSON.stringify({ address, seedHex })));
   if (r.error) return setBanner(r.error, true);
-  const body = JSON.parse(r.body);
-  if (body.error) return setBanner(body.error, true);
-  const sv = JSON.parse(FsmpBridgeCtl.saveTextToDownloads(body.fileName, JSON.stringify(body.certificate, null, 2)));
-  setBanner(sv.error ? sv.error : ('Saved encrypted Downloads/' + body.fileName + ' (fire-safe backup!)'), !!sv.error);
+  const body = JSON.parse(r.body || '{}');
+  if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Failed to create personal identity', true);
+  document.getElementById('newPersonalAddr').value = '';
+  document.getElementById('newPersonalSeed').value = '';
+  toggleNewIdentityDrawer(false);
+  expandedIdentityAddr = body.address;
+  setBanner(`Created & activated ${body.address} (${body.bridgeEmail})!`);
+  refreshState();
+}
+
+function addSecondaryManual() {
+  const address = (document.getElementById('secAddress')?.value || '').trim().toLowerCase();
+  const seedHex = (document.getElementById('secSeed')?.value || '').trim().toLowerCase();
+  const orgCert = (document.getElementById('secOrgCert')?.value || '').trim().toLowerCase();
+  if (!address.startsWith('p:') && !address.startsWith('o:')) {
+    return setBanner('Address must start with p: or o:', true);
+  }
+  const payload = { address };
+  if (seedHex) payload.seedHex = seedHex;
+  if (orgCert) payload.orgCert = orgCert;
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/accounts', JSON.stringify(payload)));
+  if (r.error) return setBanner(r.error, true);
+  const body = JSON.parse(r.body || '{}');
+  if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Failed to add identity', true);
+  document.getElementById('secAddress').value = '';
+  document.getElementById('secSeed').value = '';
+  document.getElementById('secOrgCert').value = '';
+  toggleNewIdentityDrawer(false);
+  expandedIdentityAddr = body.address;
+  setBanner(`Added active identity ${body.address} (${body.bridgeEmail})!`);
+  refreshState();
+}
+
+function updateShamirCollectorUi() {
+  const count = collectedShamirShares.length;
+  const target = count > 0 ? (collectedShamirShares[0].target || collectedShamirShares[0].org || 'unknown') : '';
+  const msg = count > 0
+    ? `Loaded ${count} share(s) for ${target}${count >= 3 ? ' — ready to recover!' : ` (need ${3 - count} more)`}`
+    : 'No .fsmp-share files loaded yet (pick 3 matching shares).';
+  ['shamirCollectorStatus', 'recShamirStatus'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = msg;
+  });
+  ['btnRecoverCollectedShares', 'btnRecTabRecoverShares'].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (btn) btn.style.display = count >= 3 ? 'inline-block' : 'none';
+  });
+}
+
+function clearShamirShares() {
+  collectedShamirShares = [];
+  updateShamirCollectorUi();
+  setBanner('Cleared loaded Shamir shares');
+}
+
+function recoverCollectedShamirShares() {
+  if (collectedShamirShares.length < 3) {
+    return setBanner('Pick at least 3 matching .fsmp-share files first', true);
+  }
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/accounts', JSON.stringify({
+    shamirShareFiles: collectedShamirShares,
+  })));
+  if (r.error) return setBanner(r.error, true);
+  const body = JSON.parse(r.body || '{}');
+  if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Shamir recovery failed', true);
+  collectedShamirShares = [];
+  updateShamirCollectorUi();
+  toggleNewIdentityDrawer(false);
+  expandedIdentityAddr = body.address;
+  switchTab('identities');
+  setBanner(`Recovered & added ${body.address} from Shamir shares!`);
+  refreshState();
 }
 
 function exportPersonalUsbKey() {
   try {
-    const addr = document.getElementById('cfgAddress').value.trim().toLowerCase();
-    const seedHex = document.getElementById('cfgSeed').value.trim();
-    const relays = (document.getElementById('cfgRelay').value || 'https://fsmp.narrasite.com')
+    const addr = (latestState?.address || '').trim().toLowerCase();
+    const seedHex = (latestState?.seedHex || '').trim();
+    const relays = (latestState?.relayUrl || 'https://fsmp.narrasite.com')
       .split(',').map((s) => s.trim()).filter(Boolean);
     const qaList = [];
     for (let i = 1; i <= 5; i++) {
@@ -498,7 +746,7 @@ function exportPersonalUsbKey() {
     const vault = FsmpCert.createPersonalUsbRecovery({ address: addr, seedHex, relayUrls: relays, qaList });
     const fileName = addr.replace('p:', '').replace(/[^a-zA-Z0-9._-]/g, '_') + '.fsmp-usb-recovery';
     const sv = JSON.parse(FsmpBridgeCtl.saveTextToDownloads(fileName, JSON.stringify(vault, null, 2)));
-    setBanner(sv.error ? sv.error : ('Saved Downloads/' + sv.fileName + ' — move to a dedicated offline USB stick!'), !!sv.error);
+    setBanner(sv.error ? sv.error : ('Saved Downloads/' + sv.fileName), !!sv.error);
   } catch (e) {
     setBanner('USB recovery error: ' + e.message, true);
   }
@@ -520,12 +768,24 @@ function closeUnlockModal() {
 window.onNativeFilePicked = function(purpose, text) {
   try {
     const obj = JSON.parse(text);
+    if (purpose === 'add-shamir-share') {
+      if (!obj || !obj.share) throw new Error('Not a valid .fsmp-share file');
+      const idx = obj.shareIndex ?? obj.share.index;
+      if (!collectedShamirShares.some((s) => (s.shareIndex ?? s.share?.index) === idx)) {
+        collectedShamirShares.push(obj);
+      }
+      updateShamirCollectorUi();
+      setBanner(`Loaded share #${idx} (${collectedShamirShares.length}/3 needed)`);
+      return;
+    }
     if (purpose === 'add-invite') {
       const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/accounts', JSON.stringify({ inviteFile: obj })));
       if (r.error) return setBanner(r.error, true);
       const body = JSON.parse(r.body || '{}');
       if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Invite activation failed', true);
-      setBanner('Added corporate mailbox ' + body.address + ' to bridge!');
+      toggleNewIdentityDrawer(false);
+      expandedIdentityAddr = body.address;
+      setBanner('Added corporate identity ' + body.address + ' to bridge!');
       refreshState();
       return;
     }
@@ -534,7 +794,7 @@ window.onNativeFilePicked = function(purpose, text) {
       const res = JSON.parse(FsmpBridgeCtl.saveAndStart(redeemed.address, redeemed.seedHex, redeemed.relayUrl, '', redeemed.fsmpOrgCert));
       if (res.error) return setBanner(res.error, true);
       applyState(res);
-      setBanner('Activated corporate invite for ' + redeemed.address + '! Remember to export your .fsmpid backup.');
+      setBanner('Activated corporate invite for ' + redeemed.address + '!');
       return;
     }
     if (purpose === 'usb-recovery' || obj.format === 'fsmp-personal-usb-recovery-v1') {
@@ -549,7 +809,7 @@ window.onNativeFilePicked = function(purpose, text) {
       let rows = '';
       for (const s of obj.slots) {
         rows += `<div class="qa-box">
-          <div style="font-size:12px;color:#e2e8f0;margin-bottom:4px">Q${s.index}: ${s.question.replace(/[<>&]/g, '_')}</div>
+          <div style="font-size:12px;color:#e2e8f0;margin-bottom:4px">Q${s.index}: ${escHtml(s.question)}</div>
           <div class="pw-wrap">
             <input id="recUsbA_${s.index}" type="password" placeholder="Answer #${s.index} (leave blank if forgotten)" />
             <button class="pw-eye" type="button" onclick="togglePw('recUsbA_${s.index}', this)"></button>
@@ -558,6 +818,7 @@ window.onNativeFilePicked = function(purpose, text) {
       }
       document.getElementById('usbUnlockRows').innerHTML = rows;
       refreshEyeIcons();
+      document.getElementById('modalUnlockCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
       return;
     }
     pendingCertObj = obj;
@@ -565,11 +826,12 @@ window.onNativeFilePicked = function(purpose, text) {
     document.getElementById('modalUnlockCard').style.display = 'block';
     document.getElementById('usbUnlockPane').style.display = 'none';
     document.getElementById('certDecryptPane').style.display = 'block';
-    document.getElementById('certDecryptHint').textContent = (pendingCertMode === 'add' ? '[Secondary Account] ' : '') + 'Enter passphrase for ' + (obj.hint || 'this .fsmpid certificate') + ':';
+    document.getElementById('certDecryptHint').textContent = (pendingCertMode === 'add' ? '[Add Identity] ' : '') + 'Enter passphrase for ' + (obj.hint || 'this .fsmpid certificate') + ':';
     document.getElementById('impCertPass').value = '';
     refreshEyeIcons();
+    document.getElementById('modalUnlockCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
   } catch (e) {
-    setBanner('Certificate import error: ' + e.message, true);
+    setBanner('File import error: ' + e.message, true);
   }
 };
 
@@ -585,9 +847,11 @@ function confirmDecryptCert() {
       })));
       if (r.error) return setBanner(r.error, true);
       const body = JSON.parse(r.body || '{}');
-      if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Add account decrypt error', true);
+      if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Certificate decrypt error', true);
       closeUnlockModal();
-      setBanner('Added secondary mailbox ' + body.address + ' to bridge!');
+      toggleNewIdentityDrawer(false);
+      expandedIdentityAddr = body.address;
+      setBanner('Added identity ' + body.address + ' to bridge!');
       refreshState();
       return;
     }
@@ -612,8 +876,24 @@ function confirmUsbUnlock() {
       answer: (document.getElementById('recUsbA_' + s.index)?.value || ''),
     }));
     const rec = FsmpCert.recoverPersonalUsbRecovery(pendingUsbVault, answers);
-    const relays = (rec.relayUrls && rec.relayUrls.length) ? rec.relayUrls.join(',') : 'https://fsmp.narrasite.com';
-    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(rec.address, rec.seedHex, relays, '', ''));
+    const relays = (rec.relayUrls && rec.relayUrls.length) ? rec.relayUrls : ['https://fsmp.narrasite.com'];
+    if (bridgeConfigured) {
+      const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/accounts', JSON.stringify({
+        address: rec.address,
+        seedHex: rec.seedHex,
+        relayUrls: relays,
+      })));
+      if (r.error) return setBanner(r.error, true);
+      const body = JSON.parse(r.body || '{}');
+      if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'USB restore failed', true);
+      closeUnlockModal();
+      expandedIdentityAddr = body.address;
+      switchTab('identities');
+      setBanner('Restored & added ' + body.address + ' from USB 3-of-5 questions!');
+      refreshState();
+      return;
+    }
+    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(rec.address, rec.seedHex, relays.join(','), '', ''));
     if (res.error) return setBanner(res.error, true);
     closeUnlockModal();
     applyState(res);
@@ -623,35 +903,122 @@ function confirmUsbUnlock() {
   }
 }
 
-function recoverAndApplyShamir() {
-  try {
-    const addr = document.getElementById('recAddr').value.trim().toLowerCase();
-    const shares = JSON.parse(document.getElementById('recShares').value);
-    const seedHex = FsmpCert.recoverShamirSeedHex(shares);
-    const relay = document.getElementById('cfgRelay').value || 'https://fsmp.narrasite.com';
-    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(addr, seedHex, relay, '', document.getElementById('cfgOrgCert').value || ''));
-    if (res.error) return setBanner(res.error, true);
-    applyState(res);
-    setBanner('Recovered ' + addr + ' from 3 Shamir shares!');
-  } catch (e) {
-    setBanner('Shamir recovery failed: ' + e.message, true);
+function renderBridgeQuickAccounts(accounts) {
+  const el = document.getElementById('bridgeQuickAccounts');
+  if (!el) return;
+  const key = JSON.stringify(accounts.map((a) => [a.address, a.bridgeEmail, a.localPassword, a.isPrimary, a.identityError]));
+  if (key === lastBridgeAccountsKey) return;
+  lastBridgeAccountsKey = key;
+  if (!accounts.length) {
+    el.innerHTML = '<div class="sub">No active mailboxes yet.</div>';
+    return;
+  }
+  el.innerHTML = accounts.map((acc) => {
+    const primBadge = acc.isPrimary ? '<span class="pill ok">PRIMARY</span>' : '';
+    const errLine = acc.identityError ? `<div style="color:var(--danger);font-size:11px;margin-top:3px">${escHtml(acc.identityError)}</div>` : '';
+    return `<div class="qa-box">
+      <div style="font-size:13px;font-weight:700">${escHtml(acc.address)} ${primBadge}</div>
+      <div class="sub">Email: <code>${escHtml(acc.bridgeEmail)}</code> • IMAP <code>127.0.0.1:1143</code> • SMTP <code>127.0.0.1:1025</code></div>
+      ${errLine}
+      <div class="row" style="margin-top:6px">
+        <button class="btn-sm" type="button" data-val="${escHtml(acc.bridgeEmail)}" onclick="copyText('Bridge Email', this.dataset.val)">Copy Email</button>
+        <button class="btn-sm" type="button" data-val="${escHtml(acc.localPassword || '')}" onclick="copyText('Loopback Password', this.dataset.val)">Copy Pass</button>
+        <button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="exportAccountK9s(this.dataset.addr)">Export .k9s</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function renderIdentitiesAccordion(accounts) {
+  const el = document.getElementById('identitiesAccordion');
+  if (!el) return;
+  const key = JSON.stringify({
+    expandedIdentityAddr,
+    confirmRemoveAddr,
+    revealed: [...revealedPasswords],
+    accounts: accounts.map((a) => [a.address, a.bridgeEmail, a.mnemonicTag, a.localPassword, a.policy, a.merkleRoot, a.messageCount, a.identityError, a.isPrimary, a.relays]),
+  });
+  if (key === lastIdentitiesRenderKey) return;
+  lastIdentitiesRenderKey = key;
+
+  if (!accounts.length) {
+    el.innerHTML = '<div class="sub">No active identities found.</div>';
+    return;
+  }
+
+  el.innerHTML = accounts.map((acc) => {
+    const isExp = expandedIdentityAddr === acc.address;
+    const isRev = revealedPasswords.has(acc.address);
+    const pw = isRev ? escHtml(acc.localPassword || '') : '••••••••••••';
+    const primBadge = acc.isPrimary ? '<span class="pill ok">PRIMARY</span>' : '';
+    const stPill = acc.identityError
+      ? '<span class="pill danger">ERROR</span>'
+      : (acc.merkleRoot ? '<span class="pill ok">VERIFIED</span>' : '<span class="pill warn">MINING</span>');
+    const chevron = isExp ? '▾' : '▸';
+    const canRemove = accounts.length > 1;
+    const isConfirmingRemove = confirmRemoveAddr === acc.address;
+
+    let bodyHtml = '';
+    if (isExp) {
+      const errHtml = acc.identityError ? `<div style="color:var(--danger);font-size:12px;margin:6px 0">${escHtml(acc.identityError)}</div>` : '';
+      const setPrimaryBtn = !acc.isPrimary
+        ? `<button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="setPrimaryIdentity(this.dataset.addr)">Set as Primary</button>`
+        : '';
+      const removeHtml = canRemove
+        ? (isConfirmingRemove
+            ? `<button class="btn-sm danger" type="button" data-addr="${escHtml(acc.address)}" onclick="confirmRemoveIdentity(this.dataset.addr)">Confirm Remove</button>
+               <button class="btn-sm" type="button" onclick="cancelRemoveIdentity()">Cancel</button>`
+            : `<button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="promptRemoveIdentity(this.dataset.addr)">Remove Identity</button>`)
+        : '';
+      bodyHtml = `<div class="acc-body">
+        <div class="kv">
+          Bridge Email: <code>${escHtml(acc.bridgeEmail)}</code><br/>
+          Loopback: <code>127.0.0.1:1143</code> (IMAP) • <code>127.0.0.1:1025</code> (SMTP) • PLAIN<br/>
+          Password: <code>${pw}</code><br/>
+          Tag: <code>${escHtml(acc.mnemonicTag)}</code> • Messages: <code>${Number(acc.messageCount || 0)}</code><br/>
+          Policy: <code>${escHtml(acc.policy)}</code><br/>
+          Ledger Root: <code>${acc.merkleRoot ? escHtml(acc.merkleRoot.slice(0, 24)) + '...' : 'Mining PoW...'}</code><br/>
+          Relays: <code>${escHtml((acc.relays || []).join(', '))}</code>
+        </div>
+        ${errHtml}
+        <div class="row" style="margin-top:8px">
+          <button class="btn-sm" type="button" data-val="${escHtml(acc.bridgeEmail)}" onclick="copyText('Bridge Email', this.dataset.val)">Copy Email</button>
+          <button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="toggleAccPw(this.dataset.addr)">${isRev ? 'Hide Pass' : 'Show Pass'}</button>
+          <button class="btn-sm" type="button" data-val="${escHtml(acc.localPassword || '')}" onclick="copyText('Password', this.dataset.val)">Copy Pass</button>
+          <button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="exportAccountK9s(this.dataset.addr)">Export .k9s</button>
+          <button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="openExportCertModal(this.dataset.addr)">Export .fsmpid</button>
+          <button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="exportShamirForAccount(this.dataset.addr)">Export 3-of-5 Shamir</button>
+          ${setPrimaryBtn}
+          ${removeHtml}
+        </div>
+      </div>`;
+    }
+
+    return `<div class="acc-item">
+      <button class="acc-hdr" type="button" data-addr="${escHtml(acc.address)}" onclick="toggleIdentityAccordion(this.dataset.addr)">
+        <span class="acc-hdr-left"><span>${escHtml(acc.address)}</span>${primBadge}</span>
+        <span class="acc-hdr-right">${stPill}<span style="color:var(--muted)">${chevron}</span></span>
+      </button>
+      ${bodyHtml}
+    </div>`;
+  }).join('');
+}
+
+function updateRecoveryAccountSelect(accounts) {
+  const sel = document.getElementById('recTargetAccount');
+  if (!sel) return;
+  const prev = sel.value;
+  const opts = accounts.map((a) => `<option value="${escHtml(a.address)}">${escHtml(a.address)}${a.isPrimary ? ' (Primary)' : ''}</option>`).join('');
+  if (sel.dataset.renderedOpts !== opts) {
+    sel.dataset.renderedOpts = opts;
+    sel.innerHTML = opts;
+    if (prev && accounts.some((a) => a.address === prev)) sel.value = prev;
   }
 }
 
-function shamirRecover() {
-  if (lastShares.length < 3) shamirSplit();
-  const r = JSON.parse(
-    FsmpBridgeCtl.daemonRequest(
-      'POST',
-      '/api/shamir/recover',
-      JSON.stringify({ shares: [lastShares[0], lastShares[2], lastShares[4]] }),
-    ),
-  );
-  if (r.error) return setBanner(r.error, true);
-  document.getElementById('shamirOut').textContent = r.body;
-}
-
 function applyState(st) {
+  latestState = st;
+  bridgeConfigured = !!st.configured;
   initAndUsbQaRows();
   refreshEyeIcons();
   const pill = document.getElementById('statusPill');
@@ -670,28 +1037,46 @@ function applyState(st) {
   document.getElementById('view-dashboard').style.display = 'block';
   document.getElementById('bottomNav').style.display = 'grid';
 
+  const accounts = Array.isArray(st.accounts) && st.accounts.length
+    ? st.accounts
+    : (st.daemon ? [{
+        address: st.daemon.address,
+        bridgeEmail: st.daemon.bridgeEmail,
+        mnemonicTag: st.daemon.mnemonicTag,
+        localPassword: st.localPass || 'fsmp',
+        policy: st.daemon.policy || 'Model A',
+        merkleRoot: st.daemon.merkleRoot,
+        messageCount: st.daemon.messageCount || 0,
+        identityError: st.daemon.identityError || null,
+        isPrimary: true,
+        relays: st.daemon.relays || [],
+      }] : []);
+
+  const primaryAcc = accounts.find((a) => a.isPrimary) || accounts[0];
+  const totalMsgs = accounts.reduce((sum, a) => sum + Number(a.messageCount || 0), 0);
+
   if (st.processAlive && st.daemon) {
-    pill.textContent = 'BRIDGE ACTIVE';
-    pill.className = 'pill ok';
-    document.getElementById('hdrIdentity').textContent =
-      `${st.daemon.address} (${st.daemon.mnemonicTag}) • ${st.relayUrl}`;
-    document.getElementById('kvBridgeEmail').textContent = st.daemon.bridgeEmail;
-    const lpEl = document.getElementById('kvLocalPass');
-    if (lpEl) lpEl.textContent = st.localPass || 'fsmp';
-    document.getElementById('kvMerkle').textContent =
-      st.daemon.merkleRoot ? st.daemon.merkleRoot.slice(0, 20) + '...' : 'Mining PoW...';
-    document.getElementById('kvCrdt').textContent = st.daemon.crdtOpsCount;
-    document.getElementById('kvMsgs').textContent = st.daemon.messageCount;
-    const relEl = document.getElementById('kvRelays');
-    if (relEl) relEl.textContent = (st.daemon.relays || []).length || 1;
-    const pinEl = document.getElementById('kvPinned');
-    if (pinEl) pinEl.textContent = st.daemon.cachedContactsCount || 0;
-    if (st.daemon.identityError) {
-      pill.textContent = 'IDENTITY REJECTED';
+    const anyError = accounts.find((a) => a.identityError)?.identityError || st.daemon.identityError;
+    if (accounts.length > 1 && primaryAcc) {
+      document.getElementById('hdrIdentity').textContent =
+        `${primaryAcc.address} (+${accounts.length - 1} more) • ${st.relayUrl}`;
+    } else if (primaryAcc) {
+      document.getElementById('hdrIdentity').textContent =
+        `${primaryAcc.address} (${primaryAcc.mnemonicTag || st.daemon.mnemonicTag}) • ${st.relayUrl}`;
+    }
+    document.getElementById('kvAccCount').textContent = String(accounts.length || 1);
+    document.getElementById('kvMsgs').textContent = String(totalMsgs);
+    document.getElementById('kvCrdt').textContent = String(st.daemon.crdtOpsCount || 0);
+    document.getElementById('kvRelays').textContent = String((st.daemon.relays || []).length || 1);
+    document.getElementById('kvPinned').textContent = String(st.daemon.cachedContactsCount || 0);
+    if (anyError) {
+      pill.textContent = 'IDENTITY ISSUE';
       pill.className = 'pill warn';
-      setBanner(st.daemon.identityError, true);
+      setBanner(anyError, true);
     } else {
-      setBanner('FSMP Bridge healthy (IMAP 127.0.0.1:1143 • SMTP 127.0.0.1:1025)');
+      pill.textContent = 'BRIDGE ACTIVE';
+      pill.className = 'pill ok';
+      setBanner(`FSMP Bridge healthy (${accounts.length} active ${accounts.length === 1 ? 'identity' : 'identities'})`);
     }
   } else if (st.processAlive) {
     pill.textContent = 'STARTING...';
@@ -703,6 +1088,12 @@ function applyState(st) {
     setBanner('Bridge service is stopped', true);
   }
 
+  const svcBtn = document.getElementById('btnServiceToggle');
+  if (svcBtn) {
+    svcBtn.textContent = st.processAlive ? 'Stop Bridge Service' : 'Start Bridge Service';
+    svcBtn.className = st.processAlive ? 'danger' : '';
+  }
+
   const btnBat = document.getElementById('btnBattery');
   if (btnBat) {
     btnBat.textContent = st.batteryUnrestricted
@@ -710,47 +1101,21 @@ function applyState(st) {
       : 'Allow Unrestricted Background Battery';
   }
   const oemHint = document.getElementById('oemHint');
-  if (oemHint) {
-    oemHint.style.display = st.isXiaomi ? 'block' : 'none';
-  }
+  if (oemHint) oemHint.style.display = st.isXiaomi ? 'block' : 'none';
 
-  if (document.activeElement.tagName !== 'INPUT') {
-    document.getElementById('cfgAddress').value = st.address || '';
+  if (document.activeElement?.tagName !== 'INPUT') {
     document.getElementById('cfgRelay').value = st.relayUrl || '';
     document.getElementById('cfgLanIp').value = st.lanIp || '';
-    document.getElementById('cfgSeed').value = st.seedHex || '';
-    document.getElementById('cfgOrgCert').value = st.orgCert || '';
   }
-  const accListEl = document.getElementById('accountsList');
-  if (accListEl && Array.isArray(st.accounts)) {
-    accListEl.innerHTML = st.accounts.map((acc, idx) => {
-      const pw = revealedPasswords.has(idx) ? escHtml(acc.localPassword || '') : '••••••••••••';
-      const errBadge = acc.identityError ? `<div style="color:var(--danger);font-size:11px;margin-top:4px">${escHtml(acc.identityError)}</div>` : '';
-      const primBadge = acc.isPrimary ? '<span class="pill ok" style="margin-left:6px">PRIMARY</span>' : '';
-      const removeBtn = !acc.isPrimary
-        ? `<button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="removeSecondaryAccount(this.dataset.addr)">Remove</button>`
-        : '';
-      return `<div class="qa-box">
-        <div style="font-size:13px;font-weight:700">${escHtml(acc.address)} ${primBadge}</div>
-        <div class="sub">Bridge: <code>${escHtml(acc.bridgeEmail)}</code> • Messages: <code>${Number(acc.messageCount || 0)}</code></div>
-        <div class="sub" style="margin-top:4px">Password: <code>${pw}</code></div>
-        ${errBadge}
-        <div class="row" style="margin-top:6px">
-          <button class="btn-sm" type="button" onclick="toggleAccPw(${idx})">${revealedPasswords.has(idx) ? 'Hide Pass' : 'Show Pass'}</button>
-          <button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="exportAccountK9s(this.dataset.addr)">Export .k9s</button>
-          ${removeBtn}
-        </div>
-      </div>`;
-    }).join('') || '<div class="sub">No active accounts reported.</div>';
-  }
+
+  renderBridgeQuickAccounts(accounts);
+  renderIdentitiesAccordion(accounts);
+  updateRecoveryAccountSelect(accounts);
   document.getElementById('logsOut').textContent = (st.logs || []).join('\n') || '(no logs yet)';
-  const isPersonal = String(st.address || '').startsWith('p:');
+
+  const isPrimaryPersonal = String(st.address || '').startsWith('p:');
   const pCard = document.getElementById('personalUsbRecCard');
-  const oCard = document.getElementById('orgRecNoticeCard');
-  if (pCard && oCard) {
-    pCard.style.display = isPersonal ? 'block' : 'none';
-    oCard.style.display = isPersonal ? 'none' : 'block';
-  }
+  if (pCard) pCard.style.display = isPrimaryPersonal ? 'block' : 'none';
 }
 
 function refreshState() {
