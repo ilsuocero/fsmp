@@ -231,4 +231,209 @@ export function redeemCollaboratorInvite(invite, mailboxSeedHex = null) {
   };
 }
 
+export const USB_QA_KDF_ROUNDS = 131072;
+
+const ACCENT_FOLD = {
+  à: 'a', á: 'a', â: 'a', ã: 'a', ä: 'a', å: 'a',
+  è: 'e', é: 'e', ê: 'e', ë: 'e',
+  ì: 'i', í: 'i', î: 'i', ï: 'i',
+  ò: 'o', ó: 'o', ô: 'o', õ: 'o', ö: 'o',
+  ù: 'u', ú: 'u', û: 'u', ü: 'u',
+  ç: 'c', ñ: 'n',
+};
+
+export function normalizeRecoveryAnswer(raw) {
+  let out = '';
+  for (const ch of String(raw || '').toLowerCase()) {
+    const folded = ACCENT_FOLD[ch] || ch;
+    if (/^[a-z0-9]$/i.test(folded) || /^[\p{L}\p{N}]$/u.test(folded)) {
+      out += folded;
+    }
+  }
+  return out;
+}
+
+export function deriveUsbQaMask(saltBytes, slotIndex, normalizedAnswer) {
+  const salt = saltBytes instanceof Uint8Array ? saltBytes : hexToBytes(saltBytes);
+  if (salt.length !== 16) throw new Error('Salt must be 16 bytes');
+  const idxByte = new Uint8Array([slotIndex & 0xff]);
+  let state = blake3(
+    concatBytes([utf8('FSMP-USB-QA-KDF-v1|'), salt, idxByte, utf8('|'), utf8(normalizedAnswer)]),
+  );
+  const block = new Uint8Array(53);
+  block.set(salt, 32);
+  block[48] = slotIndex & 0xff;
+  const view = new DataView(block.buffer);
+  for (let i = 0; i < USB_QA_KDF_ROUNDS; i++) {
+    block.set(state, 0);
+    view.setUint32(49, i, true);
+    state = blake3(block);
+  }
+  return state;
+}
+
+export function createPersonalUsbRecovery({ address, seedHex, relayUrls = [], qaList = [] }) {
+  const cleanAddr = normalizeAddress(address);
+  if (!cleanAddr.startsWith('p:')) {
+    throw new Error('5-question USB recovery vault is reserved for personal (p:) mailboxes');
+  }
+  if (!Array.isArray(qaList) || qaList.length !== 5) {
+    throw new Error('Exactly 5 recovery questions and answers are required');
+  }
+  const normalizedPairs = qaList.map((item, idx) => {
+    const question = String(item?.question || '').trim();
+    if (!question) throw new Error(`Question #${idx + 1} cannot be empty`);
+    const normAnswer = normalizeRecoveryAnswer(item?.answer);
+    if ([...normAnswer].length < 2) {
+      throw new Error(`Answer #${idx + 1} must contain at least 2 alphanumeric characters`);
+    }
+    return { question, normAnswer };
+  });
+
+  const seedBytes = hexToBytes(seedHex);
+  if (seedBytes.length !== 32) throw new Error('Master seed must be 32 bytes (64 hex chars)');
+  const shares = splitSecret(seedBytes, 3, 5);
+  const salt = randomBytes(16);
+
+  const slots = shares.map((share, idx) => {
+    const shareData = hexToBytes(share.dataHex);
+    const mask = deriveUsbQaMask(salt, share.index, normalizedPairs[idx].normAnswer);
+    const masked = new Uint8Array(32);
+    for (let b = 0; b < 32; b++) {
+      masked[b] = shareData[b] ^ mask[b];
+    }
+    return {
+      index: share.index,
+      question: normalizedPairs[idx].question,
+      maskedShareHex: bytesToHex(masked),
+    };
+  });
+
+  return {
+    format: 'fsmp-personal-usb-recovery-v1',
+    address: cleanAddr,
+    relayUrls: Array.isArray(relayUrls) ? relayUrls : [],
+    threshold: 3,
+    total: 5,
+    kdf: `blake3-iter-${USB_QA_KDF_ROUNDS}`,
+    saltHex: bytesToHex(salt),
+    commitmentHex: shares[0].commitmentHex,
+    slots,
+  };
+}
+
+export function recoverPersonalUsbRecovery(vault, answersList = []) {
+  if (
+    !vault ||
+    vault.format !== 'fsmp-personal-usb-recovery-v1' ||
+    vault.threshold !== 3 ||
+    vault.total !== 5 ||
+    !Array.isArray(vault.slots) ||
+    vault.slots.length !== 5
+  ) {
+    throw new Error('Invalid .fsmp-usb-recovery vault file');
+  }
+  const salt = hexToBytes(vault.saltHex);
+  const commitment = hexToBytes(vault.commitmentHex);
+  if (salt.length !== 16 || commitment.length !== 32) {
+    throw new Error('Corrupted salt or commitment in USB recovery vault');
+  }
+
+  const seen = new Set();
+  const candidates = [];
+  for (const item of answersList) {
+    const idx = Number(item?.index);
+    if (!Number.isInteger(idx) || seen.has(idx)) continue;
+    const norm = normalizeRecoveryAnswer(item?.answer);
+    if (!norm) continue;
+    const slot = vault.slots.find((s) => s.index === idx);
+    if (!slot) continue;
+    const masked = hexToBytes(slot.maskedShareHex);
+    if (masked.length !== 32) throw new Error(`Invalid masked share length for slot #${idx}`);
+    const mask = deriveUsbQaMask(salt, idx, norm);
+    const data = new Uint8Array(32);
+    for (let b = 0; b < 32; b++) {
+      data[b] = masked[b] ^ mask[b];
+    }
+    const shareMac = blake3(
+      concatBytes([utf8('FSMP-SHARE-v1'), commitment, new Uint8Array([idx, 3]), data]),
+    );
+    seen.add(idx);
+    candidates.push({
+      index: idx,
+      threshold: 3,
+      total: 5,
+      commitmentHex: vault.commitmentHex.toLowerCase(),
+      dataHex: bytesToHex(data),
+      shareMacHex: bytesToHex(shareMac),
+    });
+  }
+
+  if (candidates.length < 3) {
+    throw new Error(`Enter at least 3 answers (received ${candidates.length})`);
+  }
+
+  for (let a = 0; a < candidates.length; a++) {
+    for (let b = a + 1; b < candidates.length; b++) {
+      for (let c = b + 1; c < candidates.length; c++) {
+        try {
+          const recovered = recoverSecret([candidates[a], candidates[b], candidates[c]]);
+          if (recovered.length === 32) {
+            return {
+              address: vault.address,
+              seedHex: bytesToHex(recovered),
+              relayUrls: Array.isArray(vault.relayUrls) ? vault.relayUrls : [],
+            };
+          }
+        } catch {
+          // Try next 3-of-N combination
+        }
+      }
+    }
+  }
+
+  throw new Error('Fewer than 3 answers matched — check spelling and try again');
+}
+
+export function buildOrgShamirShareFiles(orgName, relayUrl, shares) {
+  const org = normalizeOrgLabel(orgName);
+  const cleanRelay = String(relayUrl || '').trim().replace(/\/+$/, '');
+  return (shares || []).map((rawShare) => {
+    const share = normalizeShare(rawShare);
+    return {
+      fileName: `${org}-usb-share-${share.index}-of-5.fsmp-share`,
+      content: {
+        format: 'fsmp-org-shamir-share-v1',
+        org,
+        relayUrl: cleanRelay,
+        shareIndex: share.index,
+        threshold: share.threshold,
+        total: share.total,
+        share,
+      },
+    };
+  });
+}
+
+export function extractOrgShamirShare(obj) {
+  if (!obj || typeof obj !== 'object') {
+    throw new Error('Invalid .fsmp-share file');
+  }
+  if (obj.format === 'fsmp-org-shamir-share-v1' && obj.share) {
+    return {
+      org: obj.org || null,
+      relayUrl: obj.relayUrl || null,
+      share: normalizeShare(obj.share),
+    };
+  }
+  if (typeof obj.index === 'number' && (obj.dataHex || obj.data)) {
+    return {
+      org: null,
+      relayUrl: null,
+      share: normalizeShare(obj),
+    };
+  }
+  throw new Error('Unrecognized Shamir USB share file');
+}
+
 export { bytesToHex, randomBytes };

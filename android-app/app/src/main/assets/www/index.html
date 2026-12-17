@@ -26,6 +26,11 @@
   button.danger { background:var(--danger); color:#1a0505; }
   .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
   .btn-sm { width:auto; margin:0; padding:7px 11px; font-size:12px; background:#1c2744; color:var(--text); border:1px solid var(--border); }
+  .pw-wrap { position:relative; display:flex; align-items:center; }
+  .pw-wrap input { padding-right:42px; }
+  .pw-eye { position:absolute; right:4px; top:50%; transform:translateY(-50%); width:32px; height:32px; margin:0; padding:0; display:flex; align-items:center; justify-content:center; background:transparent; border:0; color:var(--muted); }
+  .pw-hint { font-size:11px; margin-top:5px; color:var(--muted); }
+  .qa-box { border:1px solid var(--border); border-radius:8px; padding:10px; margin-top:8px; background:#070c19; }
   code { background:#060a14; padding:2px 6px; border-radius:5px; color:#93c5fd; font-size:12px; }
   pre { background:#060a14; padding:10px; border-radius:8px; overflow:auto; font-size:11px; color:#93c5fd; max-height:260px; white-space:pre-wrap; word-break:break-word; }
   .kv { font-size:13px; line-height:1.65; }
@@ -55,9 +60,10 @@
   <section id="view-onboarding" style="display:none">
     <div class="card">
       <h2>Quick Restore or Corporate Onboarding</h2>
-      <div class="sub">Import an encrypted <code>.fsmpid</code> backup (2nd device / fire recovery) or activate an organizational <code>.fsmp-invite</code> voucher:</div>
+      <div class="sub">Import an encrypted <code>.fsmpid</code> backup (2nd device / fire recovery), unlock a <code>p:</code> account from your 5-question <code>.fsmp-usb-recovery</code> USB key, or activate an organizational <code>.fsmp-invite</code> voucher:</div>
       <div class="row">
         <button class="btn-sm" type="button" onclick="pickFileFor('import')">Import .fsmpid Certificate</button>
+        <button class="btn-sm" type="button" onclick="pickFileFor('usb-recovery')">Restore p: from USB Key (5 Questions)</button>
         <button class="btn-sm" type="button" onclick="pickFileFor('invite')">Activate .fsmp-invite Voucher</button>
       </div>
     </div>
@@ -139,9 +145,23 @@
         <label>Org Delegation Cert (only for <code>o:user@org</code>)</label>
         <input id="cfgOrgCert" placeholder="orgRootPkHex:orgCertSigHex" />
         <button type="button" onclick="initAndStart('cfg')">Save &amp; Restart Bridge</button>
+        <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
+        <strong style="font-size:13px;color:var(--accent)">Export Encrypted .fsmpid Backup (16+ chars)</strong>
+        <label>Backup Passphrase (min 16 chars, e.g. 4 words)</label>
+        <div class="pw-wrap">
+          <input id="idCertPass" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars)" oninput="checkIdCertPw()" />
+          <button class="pw-eye" type="button" onclick="togglePw('idCertPass', this)"></button>
+        </div>
+        <label>Confirm Backup Passphrase</label>
+        <div class="pw-wrap">
+          <input id="idCertPass2" type="password" minlength="16" placeholder="Re-enter passphrase" oninput="checkIdCertPw()" />
+          <button class="pw-eye" type="button" onclick="togglePw('idCertPass2', this)"></button>
+        </div>
+        <div id="idCertPassHint" class="pw-hint">Minimum 16 characters required for Post-Quantum safety.</div>
         <button class="secondary" type="button" onclick="exportIdentityCert()">Export Encrypted .fsmpid Backup</button>
         <div class="row">
           <button class="btn-sm" type="button" onclick="pickFileFor('import')">Import .fsmpid</button>
+          <button class="btn-sm" type="button" onclick="pickFileFor('usb-recovery')">Restore USB Key</button>
           <button class="btn-sm" type="button" onclick="pickFileFor('invite')">Activate .fsmp-invite</button>
         </div>
         <button class="danger" type="button" onclick="stopDaemon()">Stop Bridge Service</button>
@@ -149,16 +169,18 @@
     </div>
 
     <div id="tab-recovery" class="tab-panel" style="display:none">
-      <div class="card">
-        <h3>Shamir Secret Sharing (3-of-5)</h3>
-        <div class="sub">Executed natively inside the Rust <code>libfsmpd.so</code> daemon over GF(2^8).</div>
-        <button class="secondary" type="button" onclick="shamirSplit()">Generate &amp; Save 3-of-5 Shares</button>
-        <button class="secondary" type="button" onclick="shamirRecover()">Test Offline Recovery (3 shares)</button>
-        <label>Restore Full Account from 3 Shares (paste JSON array + address)</label>
-        <input id="recAddr" placeholder="p:mario.rossi or o:laura@org" />
-        <input id="recShares" placeholder='[{"index":1,...}, {"index":3,...}, {"index":5,...}]' />
-        <button type="button" onclick="recoverAndApplyShamir()">Restore Seed &amp; Start Bridge</button>
-        <pre id="shamirOut">Tap above to split or verify recovery.</pre>
+      <div id="personalUsbRecCard" class="card">
+        <h3>Personal Emergency USB Key (5 Questions, 3-of-5)</h3>
+        <div class="sub">Write 5 free-form personal questions for a single offline USB stick. Any <strong>3 of 5</strong> answers unlock recovery without needing your passphrase (spacing, hyphens &amp; accents are normalized).</div>
+        <div id="andUsbQaRows"></div>
+        <button type="button" onclick="exportPersonalUsbKey()">Save .fsmp-usb-recovery to Downloads (Copy to USB)</button>
+        <button class="secondary" type="button" onclick="pickFileFor('usb-recovery')">Restore p: Account from .fsmp-usb-recovery</button>
+      </div>
+      <div id="orgRecNoticeCard" class="card" style="display:none">
+        <h3>Organization Recovery Standard</h3>
+        <div class="sub">Organizational (<code>o:</code>) root authority recovery uses the <strong>3-of-5 Multi-USB Shamir Kit</strong> (5 separate <code>.fsmp-share</code> files) directly on your relay's <code>/org</code> Admin Portal — never single-user personal questions.</div>
+        <button class="secondary" type="button" onclick="shamirSplit()">Self-Test Local Device Seed Shares</button>
+        <pre id="shamirOut" style="margin-top:8px">Organizational mailbox active.</pre>
       </div>
     </div>
 
@@ -170,12 +192,37 @@
       </div>
     </div>
   </section>
+  <!-- INLINE CERTIFICATE DECRYPT / 5-QUESTION USB RECOVERY MODAL CARD -->
+  <section id="modalUnlockCard" class="card" style="display:none;margin:12px">
+    <div id="certDecryptPane" style="display:none">
+      <h3>Unlock Encrypted .fsmpid Certificate</h3>
+      <div id="certDecryptHint" class="sub">-</div>
+      <label>Certificate Passphrase</label>
+      <div class="pw-wrap">
+        <input id="impCertPass" type="password" placeholder="Enter passphrase" />
+        <button class="pw-eye" type="button" onclick="togglePw('impCertPass', this)"></button>
+      </div>
+      <div class="row">
+        <button class="btn-sm" type="button" onclick="confirmDecryptCert()">Unlock &amp; Start Bridge</button>
+        <button class="btn-sm" type="button" onclick="closeUnlockModal()">Cancel</button>
+      </div>
+    </div>
+    <div id="usbUnlockPane" style="display:none">
+      <h3>Unlock Personal USB Key (3-of-5 Questions)</h3>
+      <div id="usbUnlockAddr" class="sub">-</div>
+      <div id="usbUnlockRows"></div>
+      <div class="row">
+        <button class="btn-sm" type="button" onclick="confirmUsbUnlock()">Verify 3-of-5 &amp; Restore Bridge</button>
+        <button class="btn-sm" type="button" onclick="closeUnlockModal()">Cancel</button>
+      </div>
+    </div>
+  </section>
 </main>
 
 <nav id="bottomNav" style="display:none">
   <button class="tab-btn active" data-tab="bridge" type="button">Bridge</button>
   <button class="tab-btn" data-tab="identity" type="button">Identity</button>
-  <button class="tab-btn" data-tab="recovery" type="button">Shamir</button>
+  <button class="tab-btn" data-tab="recovery" type="button">Recovery</button>
   <button class="tab-btn" data-tab="logs" type="button">Logs</button>
 </nav>
 
@@ -183,6 +230,55 @@
 <script>
 let lastShares = [];
 let activeTab = 'bridge';
+let pendingCertObj = null;
+let pendingUsbVault = null;
+
+const EYE_OPEN_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+
+function refreshEyeIcons() {
+  document.querySelectorAll('.pw-eye').forEach((btn) => {
+    if (!btn.innerHTML) btn.innerHTML = EYE_OPEN_SVG;
+  });
+}
+
+function togglePw(inputId, btn) {
+  const inp = document.getElementById(inputId);
+  if (!inp) return;
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  btn.innerHTML = show ? EYE_OFF_SVG : EYE_OPEN_SVG;
+}
+
+function checkIdCertPw() {
+  const p1 = document.getElementById('idCertPass').value;
+  const p2 = document.getElementById('idCertPass2').value;
+  const h = document.getElementById('idCertPassHint');
+  const l = [...p1].length;
+  if (l < 16) { h.style.color = '#fbbf24'; h.textContent = `Length: ${l}/16 chars minimum`; return false; }
+  if (p1 !== p2) { h.style.color = '#f87171'; h.textContent = 'Passphrases do not match yet.'; return false; }
+  h.style.color = '#34d399'; h.textContent = `Passphrases match (${l} chars — ready).`;
+  return true;
+}
+
+function initAndUsbQaRows() {
+  const root = document.getElementById('andUsbQaRows');
+  if (!root || root.childElementCount > 0) return;
+  let html = '';
+  for (let i = 1; i <= 5; i++) {
+    html += `<div class="qa-box">
+      <label style="margin:0 0 4px">Question #${i} (free-form personal question)</label>
+      <input id="andUsbQ${i}" placeholder="Write question #${i}..." />
+      <label style="margin:6px 0 4px">Answer #${i}</label>
+      <div class="pw-wrap">
+        <input id="andUsbA${i}" type="password" placeholder="Answer #${i}" />
+        <button class="pw-eye" type="button" onclick="togglePw('andUsbA${i}', this)"></button>
+      </div>
+    </div>`;
+  }
+  root.innerHTML = html;
+  refreshEyeIcons();
+}
 
 function setBanner(msg, err = false) {
   const b = document.getElementById('banner');
@@ -280,8 +376,14 @@ function suggestPersonalTag(prefix) {
 }
 
 function exportIdentityCert() {
-  const pass = prompt('Enter a strong passphrase (>= 16 chars, e.g. 4 words) to encrypt your .fsmpid backup:');
-  if (!pass || [...pass].length < 16) return setBanner('Passphrase cancelled or shorter than 16 characters', true);
+  const pass = document.getElementById('idCertPass').value;
+  const pass2 = document.getElementById('idCertPass2').value;
+  if (!pass || [...pass].length < 16) {
+    return setBanner('Passphrase must be at least 16 characters', true);
+  }
+  if (pass !== pass2) {
+    return setBanner('Passphrases do not match — check both fields', true);
+  }
   const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/cert/export', JSON.stringify({ passphrase: pass })));
   if (r.error) return setBanner(r.error, true);
   const body = JSON.parse(r.body);
@@ -290,8 +392,38 @@ function exportIdentityCert() {
   setBanner(sv.error ? sv.error : ('Saved encrypted Downloads/' + body.fileName + ' (fire-safe backup!)'), !!sv.error);
 }
 
+function exportPersonalUsbKey() {
+  try {
+    const addr = document.getElementById('cfgAddress').value.trim().toLowerCase();
+    const seedHex = document.getElementById('cfgSeed').value.trim();
+    const relays = (document.getElementById('cfgRelay').value || 'https://fsmp.narrasite.com')
+      .split(',').map((s) => s.trim()).filter(Boolean);
+    const qaList = [];
+    for (let i = 1; i <= 5; i++) {
+      qaList.push({
+        question: document.getElementById('andUsbQ' + i).value,
+        answer: document.getElementById('andUsbA' + i).value,
+      });
+    }
+    const vault = FsmpCert.createPersonalUsbRecovery({ address: addr, seedHex, relayUrls: relays, qaList });
+    const fileName = addr.replace('p:', '').replace(/[^a-zA-Z0-9._-]/g, '_') + '.fsmp-usb-recovery';
+    const sv = JSON.parse(FsmpBridgeCtl.saveTextToDownloads(fileName, JSON.stringify(vault, null, 2)));
+    setBanner(sv.error ? sv.error : ('Saved Downloads/' + sv.fileName + ' — move to a dedicated offline USB stick!'), !!sv.error);
+  } catch (e) {
+    setBanner('USB recovery error: ' + e.message, true);
+  }
+}
+
 function pickFileFor(purpose) {
   FsmpBridgeCtl.pickCertificateFile(purpose);
+}
+
+function closeUnlockModal() {
+  document.getElementById('modalUnlockCard').style.display = 'none';
+  document.getElementById('certDecryptPane').style.display = 'none';
+  document.getElementById('usbUnlockPane').style.display = 'none';
+  pendingCertObj = null;
+  pendingUsbVault = null;
 }
 
 window.onNativeFilePicked = function(purpose, text) {
@@ -305,19 +437,77 @@ window.onNativeFilePicked = function(purpose, text) {
       setBanner('Activated corporate invite for ' + redeemed.address + '! Remember to export your .fsmpid backup.');
       return;
     }
-    const pass = prompt('Enter the passphrase for ' + (obj.hint || 'this .fsmpid certificate') + ':');
-    if (!pass) return;
-    const dec = FsmpCert.decryptSovereignCert(obj, pass);
-    if (!dec.seedHex || !dec.address) throw new Error('Not a valid .fsmpid mailbox certificate');
-    const relays = (dec.relayUrls && dec.relayUrls.length) ? dec.relayUrls.join(',') : 'https://fsmp.narrasite.com';
-    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(dec.address, dec.seedHex, relays, '', dec.fsmpOrgCert || ''));
-    if (res.error) return setBanner(res.error, true);
-    applyState(res);
-    setBanner('Restored ' + dec.address + ' from encrypted .fsmpid!');
+    if (purpose === 'usb-recovery' || obj.format === 'fsmp-personal-usb-recovery-v1') {
+      if (obj.format !== 'fsmp-personal-usb-recovery-v1' || !Array.isArray(obj.slots)) {
+        throw new Error('Not a valid .fsmp-usb-recovery vault');
+      }
+      pendingUsbVault = obj;
+      document.getElementById('modalUnlockCard').style.display = 'block';
+      document.getElementById('certDecryptPane').style.display = 'none';
+      document.getElementById('usbUnlockPane').style.display = 'block';
+      document.getElementById('usbUnlockAddr').textContent = `Account: ${obj.address} — Answer at least 3 of the 5 questions below:`;
+      let rows = '';
+      for (const s of obj.slots) {
+        rows += `<div class="qa-box">
+          <div style="font-size:12px;color:#e2e8f0;margin-bottom:4px">Q${s.index}: ${s.question.replace(/[<>&]/g, '_')}</div>
+          <div class="pw-wrap">
+            <input id="recUsbA_${s.index}" type="password" placeholder="Answer #${s.index} (leave blank if forgotten)" />
+            <button class="pw-eye" type="button" onclick="togglePw('recUsbA_${s.index}', this)"></button>
+          </div>
+        </div>`;
+      }
+      document.getElementById('usbUnlockRows').innerHTML = rows;
+      refreshEyeIcons();
+      return;
+    }
+    pendingCertObj = obj;
+    document.getElementById('modalUnlockCard').style.display = 'block';
+    document.getElementById('usbUnlockPane').style.display = 'none';
+    document.getElementById('certDecryptPane').style.display = 'block';
+    document.getElementById('certDecryptHint').textContent = 'Enter passphrase for ' + (obj.hint || 'this .fsmpid certificate') + ':';
+    document.getElementById('impCertPass').value = '';
+    refreshEyeIcons();
   } catch (e) {
     setBanner('Certificate import error: ' + e.message, true);
   }
 };
+
+function confirmDecryptCert() {
+  try {
+    if (!pendingCertObj) return;
+    const pass = document.getElementById('impCertPass').value;
+    if (!pass) return setBanner('Enter certificate passphrase', true);
+    const dec = FsmpCert.decryptSovereignCert(pendingCertObj, pass);
+    if (!dec.seedHex || !dec.address) throw new Error('Not a valid .fsmpid mailbox certificate');
+    const relays = (dec.relayUrls && dec.relayUrls.length) ? dec.relayUrls.join(',') : 'https://fsmp.narrasite.com';
+    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(dec.address, dec.seedHex, relays, '', dec.fsmpOrgCert || ''));
+    if (res.error) return setBanner(res.error, true);
+    closeUnlockModal();
+    applyState(res);
+    setBanner('Restored ' + dec.address + ' from encrypted .fsmpid!');
+  } catch (e) {
+    setBanner('Decrypt error: ' + e.message, true);
+  }
+}
+
+function confirmUsbUnlock() {
+  try {
+    if (!pendingUsbVault) return;
+    const answers = pendingUsbVault.slots.map((s) => ({
+      index: s.index,
+      answer: (document.getElementById('recUsbA_' + s.index)?.value || ''),
+    }));
+    const rec = FsmpCert.recoverPersonalUsbRecovery(pendingUsbVault, answers);
+    const relays = (rec.relayUrls && rec.relayUrls.length) ? rec.relayUrls.join(',') : 'https://fsmp.narrasite.com';
+    const res = JSON.parse(FsmpBridgeCtl.saveAndStart(rec.address, rec.seedHex, relays, '', ''));
+    if (res.error) return setBanner(res.error, true);
+    closeUnlockModal();
+    applyState(res);
+    setBanner('Recovered ' + rec.address + ' from USB 3-of-5 questions!');
+  } catch (e) {
+    setBanner('USB recovery error: ' + e.message, true);
+  }
+}
 
 function recoverAndApplyShamir() {
   try {
@@ -348,6 +538,8 @@ function shamirRecover() {
 }
 
 function applyState(st) {
+  initAndUsbQaRows();
+  refreshEyeIcons();
   const pill = document.getElementById('statusPill');
   if (!st.configured) {
     document.getElementById('view-onboarding').style.display = 'block';
@@ -416,6 +608,13 @@ function applyState(st) {
     document.getElementById('cfgOrgCert').value = st.orgCert || '';
   }
   document.getElementById('logsOut').textContent = (st.logs || []).join('\n') || '(no logs yet)';
+  const isPersonal = String(st.address || '').startsWith('p:');
+  const pCard = document.getElementById('personalUsbRecCard');
+  const oCard = document.getElementById('orgRecNoticeCard');
+  if (pCard && oCard) {
+    pCard.style.display = isPersonal ? 'block' : 'none';
+    oCard.style.display = isPersonal ? 'none' : 'block';
+  }
 }
 
 function refreshState() {

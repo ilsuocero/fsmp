@@ -8,7 +8,10 @@ use axum::{
 };
 use fsmp_crdt::{CrdtMutation, Folder, StoredMessage};
 use fsmp_identity::EnterprisePolicy;
-use fsmp_recovery::{recover_secret, split_secret, VerifiableShare};
+use fsmp_recovery::{
+    create_personal_usb_recovery, recover_personal_usb_recovery, recover_secret, split_secret,
+    PersonalUsbRecoveryFile, UsbAnswerInput, UsbQuestionInput, VerifiableShare,
+};
 use fsmp_wire::{encrypt_sovereign_cert, AuthMode, MailboxCertPayload};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -39,6 +42,19 @@ struct StatusResponse {
 #[serde(rename_all = "camelCase")]
 struct CertExportRequest {
     passphrase: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsbExportRequest {
+    questions: Vec<UsbQuestionInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsbVerifyRequest {
+    recovery_vault: PersonalUsbRecoveryFile,
+    answers: Vec<UsbAnswerInput>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +100,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/shamir/split", post(post_shamir_split))
         .route("/api/shamir/recover", post(post_shamir_recover))
         .route("/api/cert/export", post(post_cert_export))
+        .route("/api/recovery/usb-export", post(post_usb_export))
+        .route("/api/recovery/usb-verify", post(post_usb_verify))
         .with_state(state)
 }
 
@@ -307,6 +325,44 @@ async fn post_cert_export(
     })))
 }
 
+async fn post_usb_export(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UsbExportRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let vault = create_personal_usb_recovery(
+        &state.config.address.canonical(),
+        &state.config.self_sync_seed,
+        state.active_relays().await,
+        &req.questions,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    let file_name = format!(
+        "{}.fsmp-usb-recovery",
+        state
+            .config
+            .address
+            .canonical()
+            .replace("p:", "")
+            .replace(['@', '#'], "_")
+    );
+    Ok(Json(serde_json::json!({
+        "fileName": file_name,
+        "recoveryVault": vault,
+    })))
+}
+
+async fn post_usb_verify(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UsbVerifyRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let recovered = recover_personal_usb_recovery(&req.recovery_vault, &req.answers)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "matchesLocalMasterSeed": recovered == state.config.self_sync_seed,
+    })))
+}
+
 const DASHBOARD_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -329,6 +385,11 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   button { margin-top:10px; padding:8px 14px; border:0; border-radius:8px; background:var(--accent); color:#04101f; font-weight:600; cursor:pointer; }
   button.secondary { background:#1e293b; color:var(--text); border:1px solid var(--border); }
   button.danger { background:var(--danger); color:#1a0505; }
+  .pw-wrap { position:relative; display:flex; align-items:center; }
+  .pw-wrap input { padding-right:38px; }
+  .pw-eye { position:absolute; right:4px; top:50%; transform:translateY(-50%); margin:0; padding:4px; width:28px; height:28px; display:flex; align-items:center; justify-content:center; background:transparent; border:0; color:var(--muted); cursor:pointer; }
+  .pw-eye:hover { color:var(--accent); }
+  .qa-box { border:1px solid var(--border); border-radius:8px; padding:8px; margin-top:8px; background:#0b1224; }
   .msg { border:1px solid var(--border); border-radius:10px; padding:12px; margin-bottom:10px; background:#0d1428; }
   .msg.unread { border-left:4px solid var(--accent); }
   .meta { font-size:12px; color:var(--muted); display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }
@@ -374,14 +435,32 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     <div class="card">
       <h2>Export Encrypted .fsmpid Certificate</h2>
       <p style="font-size:12px;color:var(--muted);margin-top:0">Back up this identity (<code>p:</code> or <code>o:</code>) encrypted with XChaCha20-Poly1305 for multi-device pairing or fire recovery.</p>
-      <input id="certPassInput" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars, e.g. 4 words)" />
+      <label>Passphrase (min 16 chars)</label>
+      <div class="pw-wrap">
+        <input id="certPassInput" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars, e.g. 4 words)" oninput="checkCertPw()" />
+        <button class="pw-eye" type="button" onclick="togglePw('certPassInput', this)"></button>
+      </div>
+      <label>Confirm Passphrase</label>
+      <div class="pw-wrap">
+        <input id="certPassInput2" type="password" minlength="16" placeholder="Re-enter passphrase" oninput="checkCertPw()" />
+        <button class="pw-eye" type="button" onclick="togglePw('certPassInput2', this)"></button>
+      </div>
+      <div id="certPassHint" style="font-size:12px;margin-top:6px;color:var(--muted)">Minimum 16 characters required.</div>
       <button class="secondary" onclick="exportFsmpId()">Download Encrypted .fsmpid</button>
       <div id="certStatus" style="font-size:12px;margin-top:6px;color:var(--muted)"></div>
     </div>
 
-    <div class="card">
-      <h2>Offline Shamir Recovery (M-of-N)</h2>
-      <p style="font-size:12px;color:var(--muted);margin-top:0">Split your 256-bit Master Seed into verifiable GF(2^8) shares or verify offline recovery.</p>
+    <div class="card" id="usbQaCard" style="display:none">
+      <h2>Personal Emergency USB Key (3-of-5 Questions)</h2>
+      <p style="font-size:12px;color:var(--muted);margin-top:0">Write 5 free-form personal questions for a single offline USB stick. Any <strong>3 of 5</strong> answers unlock recovery without needing your passphrase (spacing, hyphens &amp; accents are normalized).</p>
+      <div id="usbQaRows"></div>
+      <button class="secondary" onclick="exportUsbQaVault()">Download .fsmp-usb-recovery (Single USB Key)</button>
+      <div id="usbQaStatus" style="font-size:12px;margin-top:6px;color:var(--muted)"></div>
+    </div>
+
+    <div class="card" id="orgShamirCard" style="display:none">
+      <h2>Organization 3-of-5 Shamir Self-Test</h2>
+      <p style="font-size:12px;color:var(--muted);margin-top:0">Organizational authority keys use the 3-of-5 Multi-USB <code>.fsmp-share</code> Kit on the Admin Portal.</p>
       <div style="display:flex;gap:8px">
         <button class="secondary" onclick="splitShamir()">Split 3-of-5 Shares</button>
         <button class="secondary" onclick="recoverShamir()">Test Recover (3 shares)</button>
@@ -408,11 +487,56 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 
 <script>
 let lastShares = [];
+const EYE_OPEN_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+
+function togglePw(id, btn) {
+  const inp = document.getElementById(id);
+  if (!inp) return;
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  btn.innerHTML = show ? EYE_OFF_SVG : EYE_OPEN_SVG;
+}
+
+function checkCertPw() {
+  const p1 = document.getElementById('certPassInput').value;
+  const p2 = document.getElementById('certPassInput2').value;
+  const h = document.getElementById('certPassHint');
+  const l = [...p1].length;
+  if (l < 16) { h.style.color = 'var(--warn)'; h.textContent = `${l}/16 chars minimum`; return false; }
+  if (p1 !== p2) { h.style.color = 'var(--danger)'; h.textContent = 'Passphrases do not match.'; return false; }
+  h.style.color = 'var(--ok)'; h.textContent = `Passphrases match (${l} chars).`;
+  return true;
+}
+
+function initUsbQaRows() {
+  const root = document.getElementById('usbQaRows');
+  if (!root || root.childElementCount > 0) return;
+  let html = '';
+  for (let i = 1; i <= 5; i++) {
+    html += `<div class="qa-box">
+      <label style="margin:0 0 4px">Question #${i} (free-form personal question)</label>
+      <input id="usbQ${i}" placeholder="Write question #${i}..." />
+      <label style="margin:6px 0 4px">Answer #${i}</label>
+      <div class="pw-wrap">
+        <input id="usbA${i}" type="password" placeholder="Answer #${i} (spaces/accents ignored)" />
+        <button class="pw-eye" type="button" onclick="togglePw('usbA${i}', this)"></button>
+      </div>
+    </div>`;
+  }
+  root.innerHTML = html;
+  document.querySelectorAll('.pw-eye').forEach((b) => { b.innerHTML = EYE_OPEN_SVG; });
+}
+
 async function refresh() {
+  initUsbQaRows();
   const st = await (await fetch('/api/status')).json();
   document.getElementById('identityLine').textContent =
     `${st.address} (${st.mnemonicTag}) | Thunderbird: ${st.bridgeEmail} | Device: ${st.deviceIdHex.slice(0,8)}`;
   document.getElementById('policyPill').textContent = st.policy;
+  const isPersonal = String(st.address || '').startsWith('p:');
+  document.getElementById('usbQaCard').style.display = isPersonal ? 'block' : 'none';
+  document.getElementById('orgShamirCard').style.display = isPersonal ? 'none' : 'block';
   document.getElementById('crdtStats').textContent =
     `Ops in DAG: ${st.crdtOpsCount} | Active messages: ${st.messageCount} | Shredded: ${st.shreddedCount} | Relays: ${(st.relays || []).length} | Pinned keys: ${st.cachedContactsCount || 0}`;
 
@@ -493,9 +617,11 @@ async function recoverShamir() {
   el.textContent = JSON.stringify(data, null, 2);
 }
 async function exportFsmpId() {
-  const pass = document.getElementById('certPassInput').value.trim();
+  const pass = document.getElementById('certPassInput').value;
+  const pass2 = document.getElementById('certPassInput2').value;
   const st = document.getElementById('certStatus');
   if ([...pass].length < 16) { st.textContent = 'Enter a strong passphrase (>= 16 chars, e.g. 4 words).'; return; }
+  if (pass !== pass2) { st.textContent = 'Passphrases do not match — please verify both fields.'; return; }
   const res = await fetch('/api/cert/export', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ passphrase: pass })
@@ -508,6 +634,31 @@ async function exportFsmpId() {
   a.download = data.fileName;
   a.click();
   st.textContent = 'Downloaded ' + data.fileName;
+}
+async function exportUsbQaVault() {
+  const st = document.getElementById('usbQaStatus');
+  const questions = [];
+  for (let i = 1; i <= 5; i++) {
+    const q = document.getElementById('usbQ' + i).value.trim();
+    const a = document.getElementById('usbA' + i).value;
+    if (!q || a.trim().length < 2) {
+      st.textContent = `Please fill both Question #${i} and Answer #${i}.`;
+      return;
+    }
+    questions.push({ question: q, answer: a });
+  }
+  const res = await fetch('/api/recovery/usb-export', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ questions })
+  });
+  const data = await res.json();
+  if (!res.ok) { st.textContent = 'Error: ' + data.error; return; }
+  const blob = new Blob([JSON.stringify(data.recoveryVault, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = data.fileName;
+  a.click();
+  st.textContent = 'Downloaded ' + data.fileName + ' — store on a single offline USB stick!';
 }
 refresh();
 setInterval(refresh, 3000);

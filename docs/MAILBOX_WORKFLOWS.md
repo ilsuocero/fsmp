@@ -13,10 +13,10 @@ flowchart TD
     A["1. Enter desired address (e.g. p:mario.rossi)"] --> B["Check Relay Ledger (409?)"]
     B -- "Free" --> C["Mine PoW NameClaim & lock on Merkle Tree"]
     B -- "Taken (409)" --> D["Suggest memorable tag (p:mario.rossi#vela42)"] --> C
-    C --> E["2. Export Encrypted .fsmpid Certificate (Passphrase + BLAKE3 KDF + XChaCha20)"]
+    C --> E["2. Export Encrypted .fsmpid Certificate (16+ chars + Double-Check + Eye)"]
     E --> F["3a. Pair 2nd Device (Desktop <-> Phone CRDT Sync)"]
     E --> G["3b. House-Fire Survival: Blind Cloud .fsmpid Backup"]
-    E --> H["3c. House-Fire Survival: 3-of-5 Shamir Social Guardians"]
+    E --> H["3c. Forgot Passphrase: 1 Offline USB (.fsmp-usb-recovery, 5 Questions / 3-of-5)"]
 ```
 
 ### Step-by-Step Lifecycle
@@ -25,13 +25,13 @@ flowchart TD
    - The library generates a local CSPRNG `256`-bit Master Seed (`64` hex chars), derives `Ed25519` (`FSMP-MASTER-SK-v1`), `X-Wing` (`X25519 + ML-KEM-768`), and `CRDT` sync keys, plus a random loopback password (`FSMP_LOCAL_PASSWORD`).
    - It checks the PoW Merkle Ledger: if `p:mario.rossi` is already claimed (`409`), the UI offers the deterministic memorable suffix derived from the user's public key (e.g. `p:mario.rossi#vela42` → bridge email `mario.rossi.vela42@p.fsmp`).
 2. **Mandatory Encrypted Identity Certificate (`.fsmpid`):**
-   - Immediately after registration, the user supplies a protection passphrase (minimum **16 characters** — `MIN_CERT_PASSPHRASE_CHARS = 16`, e.g., a 4-word passphrase — to resist AI-assisted cracking and Post-Quantum Grover search on offline cloud backups).
+   - Immediately after registration, the user supplies a protection passphrase (minimum **16 characters** — `MIN_CERT_PASSPHRASE_CHARS = 16`, e.g., a 4-word passphrase — entered with a Show/Hide Eye toggle and mandatory double confirmation to prevent typos) to resist AI-assisted cracking and Post-Quantum Grover search on offline cloud backups.
    - The library writes `<alias>.fsmpid` (`fsmp-encrypted-cert-v1`), encrypting the JSON seed bundle with **`blake3-iter-65536`** (`FSMP-CERT-KDF-v1`) + **`XChaCha20-Poly1305`**.
 3. **Second Device Pairing & Live Sync:**
    - On Desktop (or another device), choose **Import `.fsmpid` Certificate**, enter the passphrase, and the second device generates its own device key and converges via encrypted `CRDT` operations (`FrameKind::CrdtSync`).
-4. **Total-Loss / House-Fire Recovery (Two Complementary Lifelines):**
+4. **Total-Loss / House-Fire & Forgotten-Passphrase Recovery (`p:` Standard):**
    - **Lifeline A — Blind Cloud Backup:** Upload `<alias>.fsmpid` to Google Drive, iCloud, Dropbox, or a USB drive. Without your passphrase, the `XChaCha20-Poly1305` ciphertext is computationally indistinguishable from random noise.
-   - **Lifeline B — Sovereign Social Recovery (`3-of-5` Shamir):** Split the Master Seed using `fsmp-recovery` into `5` `VerifiableShare` pieces sent to `5` trusted contacts or physical locations. Any `1` or `2` shares leak zero information; collecting any `3` offline restores the entire account without trusting any server or remembering a passphrase.
+   - **Lifeline B — Single-USB 5-Question Emergency Key (`.fsmp-usb-recovery`, `3-of-5`):** Exclusive personal recovery standard (`fsmp-personal-usb-recovery-v1`). The owner writes **5 free-form personal questions** and answers; the 256-bit Master Seed is Shamir-split `3-of-5`, and each share is XOR-masked with **`blake3-iter-131072`** (`FSMP-USB-QA-KDF-v1`) over the normalized answer (case/accents/spaces/hyphens stripped) **with zero per-question MAC oracle**. Store `<alias>.fsmp-usb-recovery` on one offline USB drive (never in cloud). Even if up to 2 answers are forgotten later, any **3 of 5** matching answers unlock full account recovery without needing any passphrase.
 
 ---
 
@@ -47,7 +47,7 @@ sequenceDiagram
 
     Note over Admin,Relay: Phase 0: Found #org (Browser-side K_org_root)
     Admin->>Relay: POST /api/v1/ledger/org-claim (FSMP-ORG-ROOT-v1)
-    Admin-->>Admin: Download encrypted .fsmp-org + 3-of-5 Shamir shares
+    Admin-->>Admin: Download encrypted .fsmp-org + 5 individual .fsmp-share USB files (3-of-5)
 
     Note over Admin,Staff: Mode A: Zero-Knowledge Collaborator Invite (.fsmp-invite)
     Admin-->>Admin: Unlock .fsmp-org in browser & sign 1-time invite voucher
@@ -64,8 +64,8 @@ sequenceDiagram
 ### Step-by-Step Lifecycle
 
 1. **Phase 0 — Founding the Organization (`#<org>`):**
-   - Admin opens `https://<relay>/org`, enters `<org>` and a Master Passphrase (minimum **16 characters**, e.g., 4 words).
-   - Browser generates `K_org_root`, mines `OrgRootClaim` (`FSMP_POW_BITS + 2`), registers it on `POST /api/v1/ledger/org-claim`, and exports `<org>.fsmp-org` + `3-of-5` Shamir root shares.
+   - Admin opens `https://<relay>/org`, enters `<org>` and a Master Passphrase (minimum **16 characters**, e.g., 4 words, with Show/Hide Eye toggle and mandatory double-entry confirmation).
+   - Browser generates `K_org_root`, mines `OrgRootClaim` (`FSMP_POW_BITS + 2`), registers it on `POST /api/v1/ledger/org-claim`, exports `<org>.fsmp-org`, and provides **5 individual `.fsmp-share` USB files** (`3-of-5` Multi-USB Shamir Kit). Organizations never rely on single-person security questions: storing the 5 shares on separate USB drives / trustees allows resetting a forgotten `.fsmp-org` passphrase from any 3 shares sequentially on `/org`.
 2. **Actor 1 — Creating Mailboxes from `/org`:**
    - Admin unlocks `<org>.fsmp-org` (or reconstructs it via 3 Shamir shares) in browser memory and chooses a handle + policy (`model-a` Zero-Knowledge or `model-b` 2-of-3 legal escrow):
    - **Mode A (Personal Staff — `.fsmp-invite`):** Browser creates a single-use, time-bounded `.fsmp-invite` (`FSMP-ORG-INVITE-v1` signed by `K_org_root`) containing an ephemeral invitation keypair (`invitePkHex`/`inviteSkHex`). The Admin never learns the collaborator's private mailbox keys!

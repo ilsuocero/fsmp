@@ -28,8 +28,22 @@ export const ORG_PORTAL_HTML = `<!doctype html>
   .sub { font-size:12px; color:var(--muted); line-height:1.5; margin-bottom:8px; }
   label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
   input, select, textarea { width:100%; padding:9px 10px; border-radius:8px; border:1px solid var(--border); background:#070c19; color:var(--text); font-size:14px; }
+  .pw-wrap { position:relative; display:flex; align-items:center; }
+  .pw-wrap input { padding-right:42px; }
+  .pw-eye { position:absolute; right:6px; top:50%; transform:translateY(-50%); width:30px; height:30px; margin:0; padding:0; display:flex; align-items:center; justify-content:center; background:transparent; border:1px solid transparent; border-radius:6px; color:var(--muted); cursor:pointer; }
+  .pw-eye:hover { color:var(--accent); background:#11192e; }
+  .pw-hint { font-size:12px; margin-top:6px; min-height:18px; color:var(--muted); }
+  .pw-hint.ok { color:var(--ok); }
+  .pw-hint.warn { color:var(--warn); }
+  .pw-hint.err { color:var(--danger); }
+  .share-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; margin-top:8px; }
+  .usb-slot { border:1px solid var(--border); border-radius:8px; padding:8px 10px; background:#070c19; margin-top:8px; }
+  .usb-slot-status { font-size:11px; margin-top:4px; color:var(--muted); }
+  .usb-slot-status.ok { color:var(--ok); }
+  .usb-slot-status.err { color:var(--danger); }
   button { margin-top:10px; padding:10px 14px; border:0; border-radius:8px; background:var(--accent); color:#04101f; font-weight:700; font-size:13px; cursor:pointer; width:100%; }
   button.secondary { background:#1c2744; color:var(--text); border:1px solid var(--border); }
+  button.done-btn { background:#10382d; color:var(--ok); border:1px solid var(--ok); }
   .row { display:flex; gap:10px; flex-wrap:wrap; }
   .row > div { flex:1; min-width:160px; }
   pre { background:#060a14; padding:10px; border-radius:8px; overflow:auto; font-size:11px; color:#93c5fd; white-space:pre-wrap; word-break:break-word; max-height:280px; }
@@ -52,7 +66,7 @@ export const ORG_PORTAL_HTML = `<!doctype html>
 <main>
   <section class="card">
     <h2>1. Found New Organization (#org)</h2>
-    <div class="sub">Claims your <code>#org</code> namespace on the PoW Merkle Ledger, generates an offline Shamir <code>3-of-5</code> backup, and downloads an encrypted <code>.fsmp-org</code> root vault.</div>
+    <div class="sub">Claims your <code>#org</code> namespace on the PoW Merkle Ledger, prepares your <code>3-of-5</code> Multi-USB Shamir Recovery Kit, and downloads your encrypted <code>.fsmp-org</code> root vault.</div>
     <label>Organization Name (e.g. acme-corp)</label>
     <input id="fOrg" placeholder="acme-corp" />
     <label>Default Policy</label>
@@ -61,27 +75,70 @@ export const ORG_PORTAL_HTML = `<!doctype html>
       <option value="model-b">Model B — Transparent Legal Escrow</option>
     </select>
     <label>Master Passphrase (encrypts .fsmp-org — min 16 chars)</label>
-    <input id="fPass" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars, e.g. 4 words)" />
+    <div class="pw-wrap">
+      <input id="fPass" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars, e.g. 4 words)" oninput="checkPwPair('fPass','fPass2','fPassHint')" />
+      <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('fPass', this)" aria-label="Show passphrase"></button>
+    </div>
+    <label>Confirm Master Passphrase</label>
+    <div class="pw-wrap">
+      <input id="fPass2" type="password" minlength="16" placeholder="Re-enter Master Passphrase" oninput="checkPwPair('fPass','fPass2','fPassHint')" />
+      <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('fPass2', this)" aria-label="Show passphrase"></button>
+    </div>
+    <div id="fPassHint" class="pw-hint">Minimum 16 characters required for Post-Quantum offline backup safety.</div>
     <button id="btnFound" type="button" onclick="foundOrg()">Mine PoW &amp; Found Organization</button>
     <pre id="foundOut" style="display:none;margin-top:10px"></pre>
   </section>
 
   <section class="card">
-    <h2>2. Unlock Existing .fsmp-org (or Recover Shamir)</h2>
-    <div class="sub">Load your <code>.fsmp-org</code> file and passphrase into browser memory, or paste <code>3</code> of <code>5</code> Shamir recovery shares after device loss.</div>
+    <h2>2. Unlock .fsmp-org or Recover via 3-of-5 Multi-USB Kit</h2>
+    <div class="sub">Load your <code>.fsmp-org</code> file and passphrase into browser memory, OR load any <strong>3 of 5</strong> organizational <code>.fsmp-share</code> USB files to set a new Master Passphrase.</div>
     <label>Load .fsmp-org File</label>
     <input id="uFile" type="file" accept=".fsmp-org,.json" />
     <label>Master Passphrase</label>
-    <input id="uPass" type="password" placeholder="Passphrase" />
+    <div class="pw-wrap">
+      <input id="uPass" type="password" placeholder="Passphrase" />
+      <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('uPass', this)" aria-label="Show passphrase"></button>
+    </div>
     <button type="button" onclick="unlockVault()">Unlock .fsmp-org Session</button>
     <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
-    <label>House-Fire Recovery: Paste JSON array of 3 Shamir shares + Org Name</label>
-    <div class="row">
-      <div><input id="rOrg" placeholder="Organization (e.g. acme-corp)" /></div>
-      <div><input id="rPass" type="password" minlength="16" placeholder="New .fsmp-org passphrase (min 16 chars)" /></div>
+    <strong style="color:var(--warn);font-size:13px">Forgot Master Passphrase? (3-of-5 Multi-USB Organization Standard)</strong>
+    <div class="sub" style="margin-top:4px">Load 3 separate <code>.fsmp-share</code> files from 3 USB drives (even one USB stick at a time — each file stays in browser RAM once loaded).</div>
+    <div class="usb-slot">
+      <label style="margin:0 0 4px">USB Drive / Share Slot #1</label>
+      <input id="uShareSlot1" type="file" accept=".fsmp-share,.json" onchange="onRecoveryShareFile(0, this)" />
+      <div id="uShareStatus1" class="usb-slot-status">No USB share loaded yet.</div>
     </div>
-    <textarea id="rShares" rows="3" placeholder='[ {"index":1, ...}, {"index":3, ...}, {"index":5, ...} ]'></textarea>
-    <button class="secondary" type="button" onclick="recoverOrg()">Reconstruct Root Authority from 3 Shares</button>
+    <div class="usb-slot">
+      <label style="margin:0 0 4px">USB Drive / Share Slot #2</label>
+      <input id="uShareSlot2" type="file" accept=".fsmp-share,.json" onchange="onRecoveryShareFile(1, this)" />
+      <div id="uShareStatus2" class="usb-slot-status">No USB share loaded yet.</div>
+    </div>
+    <div class="usb-slot">
+      <label style="margin:0 0 4px">USB Drive / Share Slot #3</label>
+      <input id="uShareSlot3" type="file" accept=".fsmp-share,.json" onchange="onRecoveryShareFile(2, this)" />
+      <div id="uShareStatus3" class="usb-slot-status">No USB share loaded yet.</div>
+    </div>
+    <label>Organization Name (auto-filled from .fsmp-share)</label>
+    <input id="rOrg" placeholder="Organization (e.g. acme-corp)" />
+    <label>New Master Passphrase (min 16 chars)</label>
+    <div class="pw-wrap">
+      <input id="rPass" type="password" minlength="16" placeholder="New .fsmp-org passphrase (min 16 chars)" oninput="checkPwPair('rPass','rPass2','rPassHint')" />
+      <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('rPass', this)" aria-label="Show passphrase"></button>
+    </div>
+    <label>Confirm New Master Passphrase</label>
+    <div class="pw-wrap">
+      <input id="rPass2" type="password" minlength="16" placeholder="Re-enter new Master Passphrase" oninput="checkPwPair('rPass','rPass2','rPassHint')" />
+      <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('rPass2', this)" aria-label="Show passphrase"></button>
+    </div>
+    <div id="rPassHint" class="pw-hint">Enter and confirm your new 16+ char Master Passphrase.</div>
+    <button class="secondary" type="button" onclick="recoverOrg()">Reconstruct Root Authority &amp; Export New .fsmp-org</button>
+  </section>
+
+  <section id="usbKitCard" class="card full" style="display:none">
+    <h2>3-of-5 Multi-USB Shamir Recovery Kit (<span id="kitOrgLabel">-</span>)</h2>
+    <div class="sub"><strong>Recommended Organization Standard:</strong> Export all 5 independent <code>.fsmp-share</code> files onto 5 separate USB drives or trustees (e.g. Vault USB #1, Office USB #2, Partner/Legal USB #3-#5). Any <strong>3 of 5</strong> shares reconstruct full authority without needing any password.</div>
+    <div id="shareButtonsGrid" class="share-grid"></div>
+    <button class="secondary" type="button" onclick="downloadAllShares()">Download All 5 USB Share Files (Staggered)</button>
   </section>
 
   <section id="provisionCard" class="card full" style="display:none">
@@ -114,7 +171,16 @@ export const ORG_PORTAL_HTML = `<!doctype html>
         <strong style="color:var(--accent);font-size:13px">Mode B — Pre-Configured Role Mailbox (.fsmpid)</strong>
         <div class="sub" style="margin-top:4px">Ready-to-run encrypted certificate (ideal for <code>info@</code>, <code>support@</code>, or dedicated Desktop/Docker bridges).</div>
         <label>Department Certificate Passphrase (min 16 chars)</label>
-        <input id="pCertPass" type="password" minlength="16" placeholder="Strong passphrase for .fsmpid (min 16 chars)" />
+        <div class="pw-wrap">
+          <input id="pCertPass" type="password" minlength="16" placeholder="Strong passphrase for .fsmpid (min 16 chars)" oninput="checkPwPair('pCertPass','pCertPass2','pCertPassHint')" />
+          <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('pCertPass', this)" aria-label="Show passphrase"></button>
+        </div>
+        <label>Confirm Department Certificate Passphrase</label>
+        <div class="pw-wrap">
+          <input id="pCertPass2" type="password" minlength="16" placeholder="Re-enter Department Passphrase" oninput="checkPwPair('pCertPass','pCertPass2','pCertPassHint')" />
+          <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('pCertPass2', this)" aria-label="Show passphrase"></button>
+        </div>
+        <div id="pCertPassHint" class="pw-hint">Minimum 16 characters required.</div>
         <label>IMAP/SMTP Loopback Port Offset (optional: 0=1143/1025, 1=2143/2025, 2=3143/3025)</label>
         <input id="pPortOffset" type="number" value="2" min="0" max="50" />
         <button class="secondary" type="button" onclick="createPreconfigured()">Issue &amp; Download .fsmpid + Docker Config</button>
@@ -131,6 +197,52 @@ export const ORG_PORTAL_HTML = `<!doctype html>
 <script>
 let unlockedVault = null;
 let relayPowBits = 14;
+const loadedRecoveryShares = [null, null, null];
+let downloadedShareFlags = [false, false, false, false, false];
+
+const EYE_OPEN_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+
+document.querySelectorAll('.pw-eye').forEach((btn) => { btn.innerHTML = EYE_OPEN_SVG; });
+
+function togglePw(inputId, btn) {
+  const inp = document.getElementById(inputId);
+  if (!inp) return;
+  const showing = inp.type === 'text';
+  inp.type = showing ? 'password' : 'text';
+  btn.innerHTML = showing ? EYE_OPEN_SVG : EYE_OFF_SVG;
+  btn.setAttribute('aria-label', showing ? 'Show passphrase' : 'Hide passphrase');
+}
+
+function checkPwPair(id1, id2, hintId) {
+  const p1 = document.getElementById(id1).value;
+  const p2 = document.getElementById(id2).value;
+  const hint = document.getElementById(hintId);
+  const len1 = [...p1].length;
+  if (len1 === 0 && p2.length === 0) {
+    hint.className = 'pw-hint';
+    hint.textContent = 'Minimum 16 characters required for Post-Quantum offline safety.';
+    return false;
+  }
+  if (len1 < 16) {
+    hint.className = 'pw-hint warn';
+    hint.textContent = \`Length: \${len1}/16 chars minimum (add \${16 - len1} more).\`;
+    return false;
+  }
+  if (p2.length === 0) {
+    hint.className = 'pw-hint warn';
+    hint.textContent = \`\${len1} chars OK — re-enter passphrase in confirmation field.\`;
+    return false;
+  }
+  if (p1 !== p2) {
+    hint.className = 'pw-hint err';
+    hint.textContent = 'Passphrases do not match yet.';
+    return false;
+  }
+  hint.className = 'pw-hint ok';
+  hint.textContent = \`Passphrases match (\${len1} chars — ready).\`;
+  return true;
+}
 
 function setBanner(msg, err = false) {
   const b = document.getElementById('banner');
@@ -161,7 +273,9 @@ async function foundOrg() {
     const org = FsmpCert.normalizeOrgLabel(document.getElementById('fOrg').value);
     const pol = document.getElementById('fPolicy').value;
     const pass = document.getElementById('fPass').value;
+    const pass2 = document.getElementById('fPass2').value;
     if ([...pass].length < 16) throw new Error('Master passphrase must be at least 16 characters');
+    if (pass !== pass2) throw new Error('Master passphrases do not match — please verify both fields');
 
     setBanner(\`Mining \${relayPowBits + 2}-bit PoW for #\${org} in browser...\`);
     await new Promise((r) => setTimeout(r, 30));
@@ -180,14 +294,14 @@ async function foundOrg() {
     const vault = FsmpCert.buildOrgRootVaultPayload(org, location.origin, seedHex, mined.orgClaim, pol);
     const encVault = FsmpCert.encryptSovereignCert('org-root', org, pass, vault);
     downloadJson(\`\${org}.fsmp-org\`, encVault);
-    downloadJson(\`\${org}.shamir-shares.json\`, vault.shamirShares);
 
     unlockedVault = vault;
+    downloadedShareFlags = [false, false, false, false, false];
     showUnlocked();
     const out = document.getElementById('foundOut');
     out.style.display = 'block';
-    out.textContent = \`Founded #\${org}!\\norgRootPkHex: \${vault.orgRootPkHex}\\nDownloaded \${org}.fsmp-org AND \${org}.shamir-shares.json (store safely offline!).\`;
-    setBanner(\`Organization #\${org} founded & anchored on PoW Ledger!\`);
+    out.textContent = \`Founded #\${org}!\\norgRootPkHex: \${vault.orgRootPkHex}\\nDownloaded \${org}.fsmp-org.\\nIMPORTANT: Now save the 5 individual USB shares (.fsmp-share) in the 3-of-5 Kit panel below!\`;
+    setBanner(\`Organization #\${org} founded! Save the 5 USB .fsmp-share files below.\`);
   } catch (e) {
     setBanner('Found org error: ' + e.message, true);
   }
@@ -202,6 +316,7 @@ async function unlockVault() {
     const vault = FsmpCert.decryptSovereignCert(env, pass);
     if (!vault.orgRootSeedHex) throw new Error('Not a valid .fsmp-org root vault');
     unlockedVault = vault;
+    downloadedShareFlags = [false, false, false, false, false];
     showUnlocked();
     setBanner(\`Unlocked #\${vault.org} in browser RAM (private key never sent to server).\`);
   } catch (e) {
@@ -209,12 +324,44 @@ async function unlockVault() {
   }
 }
 
+async function onRecoveryShareFile(slotIdx, inputEl) {
+  const statusEl = document.getElementById(\`uShareStatus\${slotIdx + 1}\`);
+  try {
+    const file = inputEl.files && inputEl.files[0];
+    if (!file) {
+      loadedRecoveryShares[slotIdx] = null;
+      statusEl.className = 'usb-slot-status';
+      statusEl.textContent = 'No USB share loaded yet.';
+      return;
+    }
+    const parsed = JSON.parse(await file.text());
+    const info = FsmpCert.extractOrgShamirShare(parsed);
+    loadedRecoveryShares[slotIdx] = info.share;
+    if (info.org && !document.getElementById('rOrg').value.trim()) {
+      document.getElementById('rOrg').value = info.org;
+    }
+    statusEl.className = 'usb-slot-status ok';
+    statusEl.textContent = \`Loaded Share #\${info.share.index} of 5\${info.org ? ' (#' + info.org + ')' : ''} — safe to remove/swap USB.\`;
+  } catch (e) {
+    loadedRecoveryShares[slotIdx] = null;
+    statusEl.className = 'usb-slot-status err';
+    statusEl.textContent = 'Invalid share file: ' + e.message;
+  }
+}
+
 async function recoverOrg() {
   try {
+    const shares = loadedRecoveryShares.filter(Boolean);
+    if (shares.length < 3) throw new Error('Load 3 separate .fsmp-share files into the 3 USB slots above');
+    const uniqueIdx = new Set(shares.map((s) => s.index));
+    if (uniqueIdx.size < 3) throw new Error('You must load 3 DIFFERENT share indices (duplicate USB file detected)');
+
     const org = FsmpCert.normalizeOrgLabel(document.getElementById('rOrg').value);
     const pass = document.getElementById('rPass').value;
-    if ([...pass].length < 16) throw new Error('New passphrase must be at least 16 characters');
-    const shares = JSON.parse(document.getElementById('rShares').value);
+    const pass2 = document.getElementById('rPass2').value;
+    if ([...pass].length < 16) throw new Error('New Master passphrase must be at least 16 characters');
+    if (pass !== pass2) throw new Error('New Master passphrases do not match');
+
     const seedHex = FsmpCert.recoverShamirSeedHex(shares);
     const res = await fetch('/api/v1/ledger/org/' + encodeURIComponent(org));
     if (!res.ok) throw new Error('Organization not found on ledger');
@@ -227,10 +374,45 @@ async function recoverOrg() {
     const encVault = FsmpCert.encryptSovereignCert('org-root', org, pass, vault);
     downloadJson(\`\${org}.fsmp-org\`, encVault);
     unlockedVault = vault;
+    downloadedShareFlags = [false, false, false, false, false];
     showUnlocked();
-    setBanner(\`Recovered #\${org} from 3 Shamir shares and exported new \${org}.fsmp-org!\`);
+    setBanner(\`Recovered #\${org} from 3 USB Shamir shares and exported new \${org}.fsmp-org!\`);
   } catch (e) {
     setBanner('Recovery failed: ' + e.message, true);
+  }
+}
+
+function renderShareKitButtons() {
+  if (!unlockedVault) return;
+  document.getElementById('usbKitCard').style.display = 'block';
+  document.getElementById('kitOrgLabel').textContent = '#' + unlockedVault.org;
+  const grid = document.getElementById('shareButtonsGrid');
+  grid.innerHTML = '';
+  for (let i = 0; i < 5; i++) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = downloadedShareFlags[i] ? 'done-btn' : 'secondary';
+    btn.textContent = downloadedShareFlags[i] ? \`Share #\${i + 1}/5 Downloaded\` : \`Download USB Share #\${i + 1} of 5\`;
+    btn.onclick = () => downloadSingleShare(i);
+    grid.appendChild(btn);
+  }
+}
+
+function downloadSingleShare(zeroIdx) {
+  if (!unlockedVault) return;
+  const files = FsmpCert.buildOrgShamirShareFiles(unlockedVault.org, unlockedVault.relayUrl, unlockedVault.shamirShares);
+  const f = files[zeroIdx];
+  if (!f) return;
+  downloadJson(f.fileName, f.content);
+  downloadedShareFlags[zeroIdx] = true;
+  renderShareKitButtons();
+  setBanner(\`Downloaded \${f.fileName} — copy it onto USB drive #\${zeroIdx + 1}.\`);
+}
+
+function downloadAllShares() {
+  if (!unlockedVault) return;
+  for (let i = 0; i < 5; i++) {
+    setTimeout(() => downloadSingleShare(i), i * 260);
   }
 }
 
@@ -238,6 +420,7 @@ function showUnlocked() {
   const pill = document.getElementById('sessionPill');
   pill.textContent = 'UNLOCKED: #' + unlockedVault.org;
   pill.className = 'pill ok';
+  renderShareKitButtons();
   document.getElementById('provisionCard').style.display = 'block';
   document.getElementById('activeOrgLabel').textContent = '#' + unlockedVault.org;
   document.getElementById('activeOrgMeta').textContent =
@@ -270,7 +453,9 @@ function createPreconfigured() {
     const policyMode = document.getElementById('pPolicy').value;
     const claimEpoch = Number(document.getElementById('pEpoch').value) || 1;
     const pass = document.getElementById('pCertPass').value;
+    const pass2 = document.getElementById('pCertPass2').value;
     if ([...pass].length < 16) throw new Error('Department passphrase must be at least 16 characters');
+    if (pass !== pass2) throw new Error('Department passphrases do not match');
 
     const offset = Number(document.getElementById('pPortOffset').value) || 0;
     const imapPort = 1143 + offset * 1000;
