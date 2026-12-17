@@ -3,7 +3,7 @@ use fsmp_identity::{parse_bridge_recipient, FsmpAddress, RouteTarget};
 use fsmp_recovery::{parse_any_shamir_share_json, recover_from_shamir_share_files, SovereignShamirShareFile};
 use fsmp_wire::{
     decrypt_sovereign_cert, redeem_org_invite_file, MailboxCertPayload, OrgInviteFile,
-    SovereignCertEnvelope,
+    QrPairingReceiver, SovereignCertEnvelope,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -219,6 +219,9 @@ pub struct AccountRegistry {
     pub p2p_addr: Option<String>,
     pub direct_endpoint: Option<String>,
     pub default_inbound_policy: String,
+    pub allow_empty_bootstrap: bool,
+    pub active_pairing: RwLock<Option<QrPairingReceiver>>,
+    pub http_client: reqwest::Client,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -486,7 +489,12 @@ impl AccountRegistry {
         let raw_relays = std::env::var("FSMP_RELAYS")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| env_or("FSMP_RELAY_URL", "https://fsmp.narrasite.com"));
+            .unwrap_or_else(|| {
+                env_or(
+                    "FSMP_RELAY_URL",
+                    "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com",
+                )
+            });
         let default_relay_urls = parse_csv_list(&raw_relays);
         let default_relay_resolve = std::env::var("FSMP_RELAY_RESOLVE")
             .ok()
@@ -505,6 +513,7 @@ impl AccountRegistry {
             .filter(|s| !s.is_empty())
             .or_else(|| direct_endpoint.as_ref().map(|_| "0.0.0.0:7790".to_string()));
         let default_inbound_policy = env_or("FSMP_INBOUND_POLICY", "requests-triage");
+        let allow_empty_bootstrap = env_or("FSMP_ALLOW_EMPTY_BOOTSTRAP", "0") == "1";
 
         let admin_token = resolve_admin_token(&root_data_dir)?;
         let bootstrap_local_pw = resolve_bootstrap_local_password(&root_data_dir)?;
@@ -563,16 +572,31 @@ impl AccountRegistry {
             }
         }
 
-        if persisted.accounts.is_empty() {
+        if persisted.accounts.is_empty() && !allow_empty_bootstrap {
             return Err(
                 "No FSMP identity configured: provide FSMP_SELF_SYNC_SEED_HEX (64 hex chars) + FSMP_ADDRESS, FSMP_CERT_FILE, FSMP_INVITE_FILE, or an initialized accounts.json"
                     .into(),
             );
         }
 
-        if persisted.primary_address.is_none() {
+        if persisted.primary_address.is_none() && !persisted.accounts.is_empty() {
             persisted.primary_address = Some(persisted.accounts[0].address.clone());
         }
+
+        let mut client_builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(6))
+            .timeout(std::time::Duration::from_secs(20));
+        for res_spec in &default_relay_resolve {
+            let parts: Vec<&str> = res_spec.split(':').collect();
+            if parts.len() == 3 {
+                if let Ok(sock) =
+                    format!("{}:{}", parts[1], parts[2]).parse::<std::net::SocketAddr>()
+                {
+                    client_builder = client_builder.resolve(parts[0], sock);
+                }
+            }
+        }
+        let http_client = client_builder.build()?;
 
         let registry = Arc::new(Self {
             root_data_dir: root_data_dir.clone(),
@@ -582,20 +606,33 @@ impl AccountRegistry {
             admin_token,
             primary_address: RwLock::new(persisted.primary_address.clone()),
             accounts: RwLock::new(Vec::new()),
-            default_relay_urls,
-            default_relay_resolve,
+            default_relay_urls: default_relay_urls.clone(),
+            default_relay_resolve: default_relay_resolve.clone(),
             default_claim_pow_bits,
             default_stamp_pow_bits,
             default_cover_traffic_secs,
             p2p_addr,
             direct_endpoint,
             default_inbound_policy,
+            allow_empty_bootstrap,
+            active_pairing: RwLock::new(None),
+            http_client,
         });
 
         let cover_override = std::env::var("FSMP_COVER_SECS").is_ok();
+        let relays_override = std::env::var("FSMP_RELAYS")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+        let resolve_override = std::env::var("FSMP_RELAY_RESOLVE").is_ok();
         for mut rec in persisted.accounts {
             if cover_override {
                 rec.cover_traffic_secs = default_cover_traffic_secs;
+            }
+            if relays_override && !default_relay_urls.is_empty() {
+                rec.relay_urls = default_relay_urls.clone();
+            }
+            if resolve_override {
+                rec.relay_resolve = default_relay_resolve.clone();
             }
             registry.activate_record(rec).await?;
         }
@@ -941,6 +978,146 @@ impl AccountRegistry {
         }
         self.persist_accounts().await?;
         Ok(self.list_summaries().await)
+    }
+
+    pub async fn export_account_payloads(
+        &self,
+        filter_addr: Option<&str>,
+    ) -> Result<Vec<MailboxCertPayload>, String> {
+        let filter_clean = filter_addr
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*")
+            .map(|s| FsmpAddress::parse(s).map(|a| a.canonical()))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+
+        let guard = self.accounts.read().await;
+        let mut out = Vec::new();
+        for entry in guard.iter() {
+            if let Some(ref target) = filter_clean {
+                if &entry.record.address != target {
+                    continue;
+                }
+            }
+            let st = &entry.state;
+            let fsmp_org_cert = st
+                .config
+                .org_cert
+                .as_ref()
+                .map(|(pk, sig)| format!("{pk}:{sig}"));
+            out.push(MailboxCertPayload {
+                version: 1,
+                address: st.config.address.canonical(),
+                seed_hex: hex::encode(st.config.self_sync_seed),
+                relay_urls: st.active_relays().await,
+                policy_mode: st.config.org_policy_mode.clone(),
+                claim_epoch: st.config.claim_epoch,
+                fsmp_org_cert,
+            });
+        }
+        if out.is_empty() {
+            return Err("No matching active mailboxes to export".to_string());
+        }
+        Ok(out)
+    }
+
+    pub async fn import_account_payloads(
+        &self,
+        payloads: Vec<MailboxCertPayload>,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let mut imported = Vec::new();
+        let mut skipped_existing = Vec::new();
+        for payload in payloads {
+            let parsed = FsmpAddress::parse(&payload.address).map_err(|e| e.to_string())?;
+            let canonical = parsed.canonical();
+            let already = {
+                let guard = self.accounts.read().await;
+                guard.iter().any(|e| e.record.address == canonical)
+            };
+            if already {
+                skipped_existing.push(canonical);
+                continue;
+            }
+            let seed = parse_strict_seed_hex(&payload.seed_hex)?;
+            let addr = parsed;
+            let relays: Vec<String> = payload
+                .relay_urls
+                .into_iter()
+                .map(|u| u.trim().trim_end_matches('/').to_string())
+                .filter(|u| !u.is_empty())
+                .collect();
+            let relay_urls = if relays.is_empty() {
+                self.default_relay_urls.clone()
+            } else {
+                relays
+            };
+            let org_cert = payload.fsmp_org_cert.as_deref().and_then(parse_org_cert);
+            let storage_subdir = format!("accounts/{}", &hex::encode(addr.address_hash())[..16]);
+            let rec = PersistedAccountRecord {
+                address: canonical.clone(),
+                seed_hex: hex::encode(seed),
+                relay_urls,
+                relay_resolve: self.default_relay_resolve.clone(),
+                org_policy_mode: payload.policy_mode,
+                claim_epoch: payload.claim_epoch.max(1),
+                org_cert,
+                org_root_seed_hex: None,
+                claim_pow_bits: self.default_claim_pow_bits,
+                stamp_pow_bits: self.default_stamp_pow_bits,
+                cover_traffic_secs: self.default_cover_traffic_secs,
+                local_password: generate_local_password(),
+                storage_subdir,
+            };
+            self.activate_record(rec)
+                .await
+                .map_err(|e| e.to_string())?;
+            {
+                let mut p = self.primary_address.write().await;
+                if p.is_none() {
+                    *p = Some(canonical.clone());
+                }
+            }
+            imported.push(canonical);
+        }
+        if !imported.is_empty() {
+            self.persist_accounts().await?;
+        }
+        Ok((imported, skipped_existing))
+    }
+
+    pub async fn update_network_settings(
+        &self,
+        relay_urls: Vec<String>,
+        cover_secs: Option<u64>,
+    ) -> Result<Vec<String>, String> {
+        let mut clean_relays = Vec::new();
+        for r in relay_urls {
+            let trimmed = r.trim().trim_end_matches('/').to_string();
+            if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                && !clean_relays.contains(&trimmed)
+            {
+                clean_relays.push(trimmed);
+            }
+        }
+        if clean_relays.is_empty() {
+            return Err("At least one valid http(s) relay URL is required".to_string());
+        }
+        {
+            let mut guard = self.accounts.write().await;
+            for entry in guard.iter_mut() {
+                entry.record.relay_urls = clean_relays.clone();
+                if let Some(secs) = cover_secs {
+                    entry.record.cover_traffic_secs = secs.min(3600);
+                }
+                {
+                    let mut kr = entry.state.known_relays.write().await;
+                    *kr = clean_relays.clone();
+                }
+                entry.state.persist_state().await;
+            }
+        }
+        self.persist_accounts().await?;
+        Ok(clean_relays)
     }
 
     /// Resolves an IMAP/SMTP username + password against all active accounts using constant-time comparison.

@@ -22,6 +22,9 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -36,6 +39,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Locale;
@@ -43,8 +47,15 @@ import java.util.UUID;
 
 public class MainActivity extends Activity {
     private static final int REQ_PICK_CERT = 2001;
+    private static final int REQ_CREATE_DOC = 2002;
+    private static final int REQ_CAMERA_PERM = 2003;
+    private static final int REQ_FILE_CHOOSER = 2004;
     private WebView webView;
     private String pendingPickPurpose = "";
+    private ValueCallback<Uri[]> filePathCallback;
+    private PermissionRequest pendingPermissionRequest;
+    private String pendingCloudContent = "";
+    private String pendingCloudFileName = "";
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -62,19 +73,76 @@ public class MainActivity extends Activity {
             }
         }
 
-        // Auto-start foreground bridge + persisted keepalive job if user already completed onboarding
+        // Always start native fsmpd daemon on open so onboarding, QR pairing, and vault restore work immediately
         SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
         if (prefs.getBoolean("configured", false)) {
             FsmpKeepaliveJobService.schedule(this);
-            FsmpBridgeService.ensureRunningSafely(this, "activity_open");
         }
+        FsmpBridgeService.ensureRunningSafely(this, "activity_open");
 
         webView = new WebView(this);
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
         ws.setAllowFileAccess(true);
+        ws.setMediaPlaybackRequiresUserGesture(false);
         webView.setWebViewClient(new WebViewClient());
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(
+                    WebView view,
+                    ValueCallback<Uri[]> callback,
+                    FileChooserParams fileChooserParams
+            ) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                    filePathCallback = null;
+                }
+                filePathCallback = callback;
+                try {
+                    Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    if (fileChooserParams != null && fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
+                    startActivityForResult(Intent.createChooser(intent, "Select File"), REQ_FILE_CHOOSER);
+                    return true;
+                } catch (Exception e) {
+                    if (filePathCallback != null) {
+                        filePathCallback.onReceiveValue(null);
+                        filePathCallback = null;
+                    }
+                    return false;
+                }
+            }
+
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                runOnUiThread(() -> {
+                    String[] resources = request.getResources();
+                    boolean wantsVideo = false;
+                    if (resources != null) {
+                        for (String r : resources) {
+                            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) {
+                                wantsVideo = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (wantsVideo && Build.VERSION.SDK_INT >= 23
+                            && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                        if (pendingPermissionRequest != null) {
+                            pendingPermissionRequest.deny();
+                        }
+                        pendingPermissionRequest = request;
+                        requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_PERM);
+                        return;
+                    }
+                    request.grant(resources);
+                });
+            }
+        });
         webView.addJavascriptInterface(new FsmpBridgeCtl(), "FsmpBridgeCtl");
 
         setContentView(webView);
@@ -102,8 +170,75 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CAMERA_PERM && pendingPermissionRequest != null) {
+            PermissionRequest req = pendingPermissionRequest;
+            pendingPermissionRequest = null;
+            boolean granted = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                req.grant(req.getResources());
+            } else {
+                req.deny();
+            }
+        }
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_FILE_CHOOSER) {
+            if (filePathCallback != null) {
+                Uri[] results = null;
+                if (resultCode == RESULT_OK && data != null) {
+                    if (data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                        int count = data.getClipData().getItemCount();
+                        results = new Uri[count];
+                        for (int i = 0; i < count; i++) {
+                            results[i] = data.getClipData().getItemAt(i).getUri();
+                        }
+                    } else if (data.getData() != null) {
+                        results = new Uri[]{data.getData()};
+                    }
+                }
+                filePathCallback.onReceiveValue(results);
+                filePathCallback = null;
+            }
+            return;
+        }
+        if (requestCode == REQ_CREATE_DOC) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                final Uri uri = data.getData();
+                final String content = pendingCloudContent;
+                final String fn = pendingCloudFileName;
+                new Thread(() -> {
+                    boolean ok = false;
+                    String msg;
+                    try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                        if (os == null) throw new Exception("Unable to open destination URI");
+                        os.write(content.getBytes(StandardCharsets.UTF_8));
+                        ok = true;
+                        msg = "Saved " + fn + " to selected Cloud / Folder";
+                    } catch (Exception e) {
+                        msg = "Cloud save failed: " + e.getMessage();
+                    }
+                    final boolean finalOk = ok;
+                    final String finalMsg = msg;
+                    if (webView != null) {
+                        webView.post(() -> webView.evaluateJavascript(
+                                "if(window.onNativeCloudSaved)window.onNativeCloudSaved(" + finalOk + "," + JSONObject.quote(finalMsg) + ");",
+                                null
+                        ));
+                    }
+                }).start();
+            } else if (webView != null) {
+                webView.post(() -> webView.evaluateJavascript(
+                        "if(window.onNativeCloudSaved)window.onNativeCloudSaved(false,\"Save cancelled\");",
+                        null
+                ));
+            }
+            return;
+        }
         if (requestCode == REQ_PICK_CERT && resultCode == RESULT_OK && data != null && data.getData() != null) {
             final Uri uri = data.getData();
             final String purpose = pendingPickPurpose;
@@ -162,8 +297,8 @@ public class MainActivity extends Activity {
                 out.put("configured", prefs.getBoolean("configured", false));
                 out.put("address", prefs.getString("address", ""));
                 out.put("seedHex", prefs.getString("seedHex", ""));
-                out.put("relayUrl", prefs.getString("relayUrl", "http://fsmp.lan"));
-                out.put("lanIp", prefs.getString("lanIp", "192.168.11.59"));
+                out.put("relayUrl", prefs.getString("relayUrl", "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com"));
+                out.put("lanIp", prefs.getString("lanIp", ""));
                 out.put("orgCert", prefs.getString("orgCert", ""));
                 boolean wasConfigured = prefs.getBoolean("configured", false);
                 String localPass = prefs.getString("localPass", "");
@@ -178,12 +313,12 @@ public class MainActivity extends Activity {
                 out.put("coverSecs", prefs.getInt("coverSecs", 300));
                 try {
                     PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
-                    out.put("appVersionName", pInfo.versionName != null ? pInfo.versionName : "0.7.3");
+                    out.put("appVersionName", pInfo.versionName != null ? pInfo.versionName : "0.8.0");
                     long vCode = Build.VERSION.SDK_INT >= 28 ? pInfo.getLongVersionCode() : pInfo.versionCode;
                     out.put("appVersionCode", vCode);
                 } catch (Exception ignored) {
-                    out.put("appVersionName", "0.7.3");
-                    out.put("appVersionCode", 17);
+                    out.put("appVersionName", "0.8.0");
+                    out.put("appVersionCode", 18);
                 }
                 out.put("logs", new JSONArray(FsmpBridgeService.getLogsSnapshot()));
 
@@ -223,7 +358,7 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "http://fsmp.lan";
+                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com";
 
                 SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
                 boolean wasConfigured = prefs.getBoolean("configured", false);
@@ -312,7 +447,7 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "http://fsmp.lan";
+                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com";
                 int clampedCover = Math.max(0, Math.min(3600, coverSecs));
                 SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
                 prefs.edit()
@@ -496,6 +631,96 @@ public class MainActivity extends Activity {
                 out.put("ok", true);
                 out.put("fileName", cleanName);
                 return out.toString();
+            } catch (Exception e) {
+                return "{\"error\":\"" + e.getMessage() + "\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public void saveFileToCloudPicker(String fileName, String content, String mimeType) {
+            String cleanName = (fileName != null ? fileName : "fsmp-mail-backup.fsmp-vault")
+                    .replaceAll("[^a-zA-Z0-9._-]", "_");
+            pendingCloudFileName = cleanName;
+            pendingCloudContent = content != null ? content : "";
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType((mimeType != null && !mimeType.trim().isEmpty()) ? mimeType.trim() : "application/json");
+                    intent.putExtra(Intent.EXTRA_TITLE, cleanName);
+                    startActivityForResult(intent, REQ_CREATE_DOC);
+                } catch (Exception e) {
+                    if (webView != null) {
+                        webView.post(() -> webView.evaluateJavascript(
+                                "if(window.onNativeCloudSaved)window.onNativeCloudSaved(false," + JSONObject.quote(e.getMessage()) + ");",
+                                null
+                        ));
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String downloadAttachmentToDownloads(String account, String msgId, int idx, String fileName) {
+            HttpURLConnection conn = null;
+            try {
+                SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
+                String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
+                String encMsg = URLEncoder.encode(msgId != null ? msgId : "", "UTF-8").replace("+", "%20");
+                String encAcc = URLEncoder.encode(account != null ? account : "", "UTF-8");
+                URL u = new URL("http://127.0.0.1:7780/api/messages/" + encMsg + "/attachments/" + idx + "?account=" + encAcc);
+                conn = (HttpURLConnection) u.openConnection();
+                conn.setConnectTimeout(4000);
+                conn.setReadTimeout(20000);
+                if (adminToken != null && !adminToken.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + adminToken);
+                }
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    return "{\"error\":\"Attachment fetch failed (HTTP " + code + ")\"}";
+                }
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                try (InputStream is = conn.getInputStream()) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        baos.write(buf, 0, n);
+                    }
+                }
+                String rawName = (fileName != null && !fileName.trim().isEmpty()) ? fileName : "attachment.bin";
+                String cleanName = rawName.replaceAll("[^a-zA-Z0-9._-]", "_");
+                writeBytesToDownloads(cleanName, baos.toByteArray());
+                JSONObject out = new JSONObject();
+                out.put("ok", true);
+                out.put("fileName", cleanName);
+                return out.toString();
+            } catch (Exception e) {
+                return "{\"error\":\"" + e.getMessage() + "\"}";
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+
+        @JavascriptInterface
+        public String markConfiguredFromDaemon(String primaryAddress, String seedHex, String relayCsv, String lanIp) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
+                SharedPreferences.Editor ed = prefs.edit().putBoolean("configured", true);
+                if (primaryAddress != null && !primaryAddress.trim().isEmpty()) {
+                    ed.putString("address", primaryAddress.trim().toLowerCase(Locale.ROOT));
+                }
+                if (seedHex != null && seedHex.trim().matches("^[0-9a-fA-F]{64}$")) {
+                    ed.putString("seedHex", seedHex.trim().toLowerCase(Locale.ROOT));
+                }
+                if (relayCsv != null && !relayCsv.trim().isEmpty()) {
+                    ed.putString("relayUrl", relayCsv.trim());
+                }
+                if (lanIp != null && !lanIp.trim().isEmpty()) {
+                    ed.putString("lanIp", lanIp.trim());
+                }
+                ed.apply();
+                FsmpKeepaliveJobService.schedule(MainActivity.this);
+                return "{\"ok\":true}";
             } catch (Exception e) {
                 return "{\"error\":\"" + e.getMessage() + "\"}";
             }

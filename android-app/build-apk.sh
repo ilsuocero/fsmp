@@ -10,9 +10,13 @@ KEYSTORE_DIR="${APP_DIR}/keystore"
 SDK_CACHE="${FSMP_ANDROID_SDK_CACHE:-${HOME}/.cache/fsmp-android-sdk}"
 NDK_CACHE="${FSMP_ANDROID_NDK_CACHE:-${HOME}/.cache/fsmp-android-ndk}"
 CARGO_CACHE="${FSMP_ANDROID_CARGO_CACHE:-${HOME}/.cache/fsmp-cargo-android}"
-APK_OUT="${DIST_DIR}/FSMP-Bridge-v0.7.3.apk"
+APK_OUT="${DIST_DIR}/FSMP-Mail-v0.8.0.apk"
 
 mkdir -p "${BUILD_DIR}/jni/lib/arm64-v8a" "${DIST_DIR}" "${KEYSTORE_DIR}" "${SDK_CACHE}" "${NDK_CACHE}" "${CARGO_CACHE}"
+
+echo "=== 0. Syncing shared FSMP Mail web UI assets from bins/fsmpd/ui ==="
+cp "${ROOT_DIR}/bins/fsmpd/ui/index.html" "${SRC_MAIN}/assets/www/index.html"
+cp "${ROOT_DIR}/bins/fsmpd/ui/fsmp-cert.js" "${SRC_MAIN}/assets/www/fsmp-cert.js"
 
 echo "=== 1. Ensuring Android NDK r26d is cached on /home (preserving symlinks via unzip) ==="
 if [[ ! -L "${NDK_CACHE}/android-ndk-r26d/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
@@ -62,7 +66,7 @@ if [[ ! -f "${KEYSTORE_DIR}/fsmp-alpha.jks" ]]; then
       -dname "CN=FSMP Alpha, O=FSMP Open Standard, C=IT"
 fi
 
-echo "=== 4. Building & Signing FSMP-Bridge-v0.7.3.apk ==="
+echo "=== 4. Building & Signing FSMP-Mail-v0.8.0.apk ==="
 docker run --rm \
   -v "${ROOT_DIR}:/work" \
   -v "${SDK_CACHE}:/sdk" \
@@ -120,10 +124,10 @@ docker run --rm \
       --ks-pass pass:fsmpalpha2026 \
       --key-pass pass:fsmpalpha2026 \
       --ks-key-alias fsmpalpha \
-      --out /work/dist/FSMP-Bridge-v0.7.3.apk \
+      --out /work/dist/FSMP-Mail-v0.8.0.apk \
       "${BLD}/aligned.apk"
 
-    "${BT}/apksigner" verify --verbose /work/dist/FSMP-Bridge-v0.7.3.apk
+    "${BT}/apksigner" verify --verbose /work/dist/FSMP-Mail-v0.8.0.apk
     chown -R "$(stat -c %u:%g /work)" "${BLD}" /work/dist
   '
 

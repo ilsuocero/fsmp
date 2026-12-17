@@ -2,6 +2,14 @@
 /target/
 **/target/
 Cargo.lock
+**/Cargo.lock
+
+# Desktop Tauri build artifacts (bundles go to Releases)
+desktop-tauri/src-tauri/target/
+desktop-tauri/src-tauri/Cargo.lock
+dist/*.deb
+dist/*.AppImage
+dist/fsmp-mail-desktop*
 
 # Node.js
 node_modules/

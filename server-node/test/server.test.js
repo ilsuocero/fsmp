@@ -1164,3 +1164,101 @@ test('FSMP v0.7.3 Anti-DoS: XFF spoofing guard, stream cap, and global frame evi
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('FSMP v0.8.0 QR Pairing Rendezvous: ephemeral init, auth commits, fulfill, consume & one-time wipe', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-pairing-test-'));
+  const { server } = createFsmpRelayServer({
+    dataDir: dir,
+    claimPowBits: 8,
+    stampPowBits: 8,
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const h = await (await fetch(`${baseUrl}/health`)).json();
+    assert.equal(h.version, '0.8.0');
+
+    const sessionIdHex = '01'.repeat(16);
+    const xwingPkHex = 'ab'.repeat(1216);
+    const writeTokenHex = '22'.repeat(32);
+    const readTokenHex = '33'.repeat(32);
+    const writeTokenCommitHex = bytesToHex(blake3(Buffer.from(writeTokenHex, 'hex')));
+    const readTokenCommitHex = bytesToHex(blake3(Buffer.from(readTokenHex, 'hex')));
+
+    const initRes = await fetch(`${baseUrl}/api/v1/pairing/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionIdHex,
+        xwingPkHex,
+        writeTokenCommitHex,
+        readTokenCommitHex,
+      }),
+    });
+    assert.equal(initRes.status, 201);
+
+    const getRes = await fetch(`${baseUrl}/api/v1/pairing/${sessionIdHex}`);
+    assert.equal(getRes.status, 200);
+    const getJson = await getRes.json();
+    assert.equal(getJson.xwingPkHex, xwingPkHex);
+    assert.equal(getJson.fulfilled, false);
+
+    // Reject wrong write token
+    const badFulfill = await fetch(`${baseUrl}/api/v1/pairing/${sessionIdHex}/fulfill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        writeTokenHex: '99'.repeat(32),
+        kemCtHex: 'cd'.repeat(1120),
+        nonceHex: 'ef'.repeat(24),
+        ciphertextHex: 'aa'.repeat(64),
+      }),
+    });
+    assert.equal(badFulfill.status, 401);
+
+    // Fulfill with valid token
+    const okFulfill = await fetch(`${baseUrl}/api/v1/pairing/${sessionIdHex}/fulfill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        writeTokenHex,
+        kemCtHex: 'cd'.repeat(1120),
+        nonceHex: 'ef'.repeat(24),
+        ciphertextHex: 'aa'.repeat(64),
+      }),
+    });
+    assert.equal(okFulfill.status, 200);
+
+    // Reject wrong read token
+    const badConsume = await fetch(`${baseUrl}/api/v1/pairing/${sessionIdHex}/consume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ readTokenHex: '88'.repeat(32) }),
+    });
+    assert.equal(badConsume.status, 401);
+
+    // Consume succeeds and deletes session from RAM immediately
+    const okConsume = await fetch(`${baseUrl}/api/v1/pairing/${sessionIdHex}/consume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ readTokenHex }),
+    });
+    assert.equal(okConsume.status, 200);
+    const consumeJson = await okConsume.json();
+    assert.equal(consumeJson.status, 'ready');
+    assert.equal(consumeJson.ciphertextHex, 'aa'.repeat(64));
+
+    const secondConsume = await fetch(`${baseUrl}/api/v1/pairing/${sessionIdHex}/consume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ readTokenHex }),
+    });
+    assert.equal(secondConsume.status, 404);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

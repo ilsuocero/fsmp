@@ -35,6 +35,21 @@ const MAX_KNOWN_PEERS = 64;
 const MAX_TRACKED_IPS = 16_384;
 const MAX_SEEN_AUTH_SIGS = 65_536;
 const MAX_LIVE_WAITERS_PER_TAG = 8;
+const MAX_PAIRING_SESSIONS = 1024;
+const PAIRING_TTL_MS = 180_000;
+
+function constantTimeHexEq(aHex, bHex) {
+  if (typeof aHex !== 'string' || typeof bHex !== 'string') return false;
+  const aClean = aHex.trim().toLowerCase();
+  const bClean = bHex.trim().toLowerCase();
+  if (aClean.length !== bClean.length || aClean.length === 0 || aClean.length % 2 !== 0) {
+    return false;
+  }
+  const aBuf = Buffer.from(aClean, 'hex');
+  const bBuf = Buffer.from(bClean, 'hex');
+  if (aBuf.length !== bBuf.length) return false;
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
 
 function isLoopbackSocket(addr) {
   if (!addr) return false;
@@ -114,6 +129,8 @@ export function createFsmpRelayServer(options = {}) {
   const liveWaiters = new Map();
   // Pending live cut-through ACKs: liveToken -> { tag, resolve, timer }
   const pendingLiveAcks = new Map();
+  // Ephemeral RAM-only PQ QR device pairing rendezvous sessions (never persisted to SQLite)
+  const pairingSessions = new Map();
   let liveCutThroughCount = 0;
 
   function refreshMerkle() {
@@ -815,6 +832,7 @@ export function createFsmpRelayServer(options = {}) {
       const isWriteOp =
         req.method === 'POST' &&
         (pathname.startsWith('/api/v1/ledger/') ||
+          pathname.startsWith('/api/v1/pairing/') ||
           pathname === '/api/v1/relay/frame' ||
           pathname === '/api/v1/blobs' ||
           pathname === '/api/v1/peers/announce');
@@ -837,7 +855,7 @@ export function createFsmpRelayServer(options = {}) {
       if (req.method === 'GET' && pathname === '/health') {
         return sendJson(res, 200, {
           protocol: 'FSMP',
-          version: '0.7.3',
+          version: '0.8.0',
           role: 'seed-ledger-zk-relay',
           zeroKnowledge: true,
           claimPowBits,
@@ -1376,6 +1394,122 @@ export function createFsmpRelayServer(options = {}) {
         return sendJson(res, 201, { locatorId: locatorHex, size: BLOB_CHUNK_SIZE });
       }
 
+      if (req.method === 'POST' && pathname === '/api/v1/pairing/init') {
+        const body = await readJson(req, 16 * 1024);
+        const sessionIdHex = String(body.sessionIdHex ?? '').trim().toLowerCase();
+        const xwingPkHex = String(body.xwingPkHex ?? '').trim().toLowerCase();
+        const writeTokenCommitHex = String(body.writeTokenCommitHex ?? '').trim().toLowerCase();
+        const readTokenCommitHex = String(body.readTokenCommitHex ?? '').trim().toLowerCase();
+        if (
+          !/^[0-9a-f]{32}$/.test(sessionIdHex) ||
+          !/^[0-9a-f]{2432}$/.test(xwingPkHex) ||
+          !/^[0-9a-f]{64}$/.test(writeTokenCommitHex) ||
+          !/^[0-9a-f]{64}$/.test(readTokenCommitHex)
+        ) {
+          return sendJson(res, 400, { error: 'Malformed pairing init fields' });
+        }
+        const now = Date.now();
+        for (const [sid, s] of pairingSessions.entries()) {
+          if (s.expiresAtMs <= now) pairingSessions.delete(sid);
+        }
+        if (pairingSessions.has(sessionIdHex)) {
+          return sendJson(res, 409, { error: 'Pairing session ID already exists' });
+        }
+        if (pairingSessions.size >= MAX_PAIRING_SESSIONS) {
+          const oldestSid = pairingSessions.keys().next().value;
+          if (oldestSid !== undefined) pairingSessions.delete(oldestSid);
+        }
+        const expiresAtMs = now + PAIRING_TTL_MS;
+        pairingSessions.set(sessionIdHex, {
+          xwingPkHex,
+          writeTokenCommitHex,
+          readTokenCommitHex,
+          expiresAtMs,
+          envelope: null,
+        });
+        return sendJson(res, 201, { sessionIdHex, expiresAtMs });
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/v1/pairing/')) {
+        const sessionIdHex = pathname.slice('/api/v1/pairing/'.length).trim().toLowerCase();
+        if (!/^[0-9a-f]{32}$/.test(sessionIdHex)) {
+          return sendJson(res, 400, { error: 'Invalid pairing session ID' });
+        }
+        const entry = pairingSessions.get(sessionIdHex);
+        if (!entry || Date.now() > entry.expiresAtMs) {
+          if (entry) pairingSessions.delete(sessionIdHex);
+          return sendJson(res, 404, { error: 'Pairing session not found or expired' });
+        }
+        return sendJson(res, 200, {
+          sessionIdHex,
+          xwingPkHex: entry.xwingPkHex,
+          fulfilled: Boolean(entry.envelope),
+          expiresAtMs: entry.expiresAtMs,
+        });
+      }
+
+      if (req.method === 'POST' && pathname.startsWith('/api/v1/pairing/') && pathname.endsWith('/fulfill')) {
+        const inner = pathname.slice('/api/v1/pairing/'.length, -'/fulfill'.length).trim().toLowerCase();
+        if (!/^[0-9a-f]{32}$/.test(inner)) {
+          return sendJson(res, 400, { error: 'Invalid pairing session ID' });
+        }
+        const entry = pairingSessions.get(inner);
+        if (!entry || Date.now() > entry.expiresAtMs) {
+          if (entry) pairingSessions.delete(inner);
+          return sendJson(res, 404, { error: 'Pairing session not found or expired' });
+        }
+        if (entry.envelope) {
+          return sendJson(res, 409, { error: 'Pairing session already fulfilled' });
+        }
+        const body = await readJson(req, 64 * 1024);
+        const writeTokenHex = String(body.writeTokenHex ?? '').trim().toLowerCase();
+        const kemCtHex = String(body.kemCtHex ?? '').trim().toLowerCase();
+        const nonceHex = String(body.nonceHex ?? '').trim().toLowerCase();
+        const ciphertextHex = String(body.ciphertextHex ?? '').trim().toLowerCase();
+        if (
+          !/^[0-9a-f]{64}$/.test(writeTokenHex) ||
+          !/^[0-9a-f]{2240}$/.test(kemCtHex) ||
+          !/^[0-9a-f]{48}$/.test(nonceHex) ||
+          !/^[0-9a-f]{32,98304}$/.test(ciphertextHex) ||
+          ciphertextHex.length % 2 !== 0
+        ) {
+          return sendJson(res, 400, { error: 'Malformed pairing fulfill payload' });
+        }
+        const actualCommit = bytesToHex(blake3(hexToBytes(writeTokenHex)));
+        if (!constantTimeHexEq(actualCommit, entry.writeTokenCommitHex)) {
+          return sendJson(res, 401, { error: 'Invalid pairing write token' });
+        }
+        entry.envelope = { kemCtHex, nonceHex, ciphertextHex };
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'POST' && pathname.startsWith('/api/v1/pairing/') && pathname.endsWith('/consume')) {
+        const inner = pathname.slice('/api/v1/pairing/'.length, -'/consume'.length).trim().toLowerCase();
+        if (!/^[0-9a-f]{32}$/.test(inner)) {
+          return sendJson(res, 400, { error: 'Invalid pairing session ID' });
+        }
+        const entry = pairingSessions.get(inner);
+        if (!entry || Date.now() > entry.expiresAtMs) {
+          if (entry) pairingSessions.delete(inner);
+          return sendJson(res, 404, { error: 'Pairing session not found or expired' });
+        }
+        const body = await readJson(req, 4 * 1024);
+        const readTokenHex = String(body.readTokenHex ?? '').trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(readTokenHex)) {
+          return sendJson(res, 400, { error: 'Malformed pairing readTokenHex' });
+        }
+        const actualCommit = bytesToHex(blake3(hexToBytes(readTokenHex)));
+        if (!constantTimeHexEq(actualCommit, entry.readTokenCommitHex)) {
+          return sendJson(res, 401, { error: 'Invalid pairing read token' });
+        }
+        if (!entry.envelope) {
+          return sendJson(res, 200, { status: 'pending', expiresAtMs: entry.expiresAtMs });
+        }
+        const env = entry.envelope;
+        pairingSessions.delete(inner);
+        return sendJson(res, 200, { status: 'ready', ...env });
+      }
+
       if (req.method === 'GET' && pathname.startsWith('/api/v1/blobs/')) {
         const locatorHex = pathname.slice('/api/v1/blobs/'.length).toLowerCase();
         const data = storage.getBlob(locatorHex);
@@ -1483,6 +1617,9 @@ export function createFsmpRelayServer(options = {}) {
     for (const [tag, pres] of presenceMap.entries()) {
       if (pres.expiresAtMs <= now) presenceMap.delete(tag);
     }
+    for (const [sid, p] of pairingSessions.entries()) {
+      if (p.expiresAtMs <= now) pairingSessions.delete(sid);
+    }
   }, 10 * 60_000);
   pruneInterval.unref();
 
@@ -1515,6 +1652,7 @@ export function createFsmpRelayServer(options = {}) {
       entry.resolve(false);
     }
     pendingLiveAcks.clear();
+    pairingSessions.clear();
     storage.close();
   });
 

@@ -1,6 +1,6 @@
-# FSMP Mailbox Creation, Identity Certificates & Recovery Workflows (`v0.7.0`)
+# FSMP Mailbox Creation, Cloud Vault Backup, QR Pairing & Recovery (`v0.8.0`)
 
-> **Unified lifecycle for both today's Multi-Account Transition Bridge (`FSMP Bridge` / `fsmpd` + Thunderbird / Gmail) and native FSMP mail clients.**
+> **Unified lifecycle across the built-in multi-mailbox `FSMP Mail` app (Android + Desktop Tauri v2) and external IMAP/SMTP clients (`Thunderbird`, `Gmail App`, `K-9 Mail`, `Outlook`).**
 
 ---
 
@@ -25,12 +25,14 @@ flowchart TD
    - The client generates a CSPRNG `256`-bit Master Seed (`64` hex chars), derives `Ed25519` (`FSMP-MASTER-SK-v1`), `X-Wing` (`X25519 + ML-KEM-768`), PQXDH prekeys, and `CRDT` sync keys, plus a per-account CSPRNG loopback password (`localPassword`).
    - Relays check both exact availability and Unicode confusable skeleton collisions (`409`). If `p:mario.rossi` is already claimed, the UI offers the deterministic memorable suffix derived from `Ed25519` (`p:mario.rossi#stel42` → bridge email `mario.rossi.stel42@p.fsmp`).
    - Clients verify both the binary `NameClaim` Merkle inclusion proof and the RFC 6962 Key Transparency consistency proof, pinning the relay's Signed Tree Head (`STH`).
-2. **Mandatory Encrypted Identity Certificate (`.fsmpid` — `v2 Argon2id`):**
-   - Immediately after registration, the user sets a protection passphrase (minimum **16 characters** — `MIN_CERT_PASSPHRASE_CHARS = 16` — entered with Show/Hide Eye toggle and mandatory double confirmation).
-   - The client exports `<alias>.fsmpid` (`fsmp-encrypted-cert-v2`), encrypting the JSON seed bundle with **`Argon2id` (`m=19456 KiB, t=2, p=1`)** + **`XChaCha20-Poly1305`** (authenticated with AAD `FSMP-CERT-v2|<certKind>|<hint>`). Legacy `fsmp-encrypted-cert-v1` backups remain readable on import for smooth migration.
-3. **Second Device Pairing, PQXDH Sync & Device Governance:**
-   - Importing `.fsmpid` on a second device registers a new device key signed by `MasterSeed` (`DeviceGrant`) and synchronizes mailbox folders, trusted contacts, shredded tombstones, and device-namespaced PQXDH one-time prekey seeds over encrypted `FrameKind::CrdtDelta` frames.
-   - Compromised devices can be revoked at any time via `POST /api/devices/revoke` (`DeviceRevocation` signed by `MasterSeed`).
+2. **Zero-Friction 1-Click Encrypted Cloud Backup (`.fsmp-vault` — `Argon2id`):**
+   - Instead of forcing a complex multi-USB ceremony before sending a user's first message, **FSMP Mail** lets users export **all active `p:` and `o:` mailboxes together** into one `<fsmp-mail-backup>.fsmp-vault` (`multi-account-vault`, `fsmp-encrypted-cert-v2`) protected by **`Argon2id` (`m=19456 KiB, t=2, p=1`) + `XChaCha20-Poly1305`**.
+   - A built-in memorable passphrase generator (`generate_memorable_recovery_passphrase()`, e.g. 5 words + hex suffix) and native Android **Google Drive / Cloud Picker** (`ACTION_CREATE_DOCUMENT`) + printable HTML Recovery Sheet let users store the ciphertext in their everyday cloud storage with zero plaintext key exposure.
+   - Single-account `.fsmpid` exports and legacy `fsmp-encrypted-cert-v1` backups remain seamlessly readable on import.
+3. **Post-Quantum `X-Wing` QR Device Pairing (`fsmp-pair://v1`):**
+   - **Device B (receiver)** generates an ephemeral `X-Wing` (`ML-KEM-768 + X25519`) keypair + `session_id` + `qr_auth_secret`, registers `BLAKE3` commitments (`writeTokenCommitHex`, `readTokenCommitHex`) and its public key on a relay (`POST /api/v1/pairing/init`, RAM-only `180s` TTL), and renders the QR URI carrying a `16`-byte `BLAKE3` tag (`pk_tag_16`) of its `X-Wing` public key.
+   - **Device A (sender)** scans the QR (or pastes the URI), fetches `xwingPkHex` from the relay, verifies `pk_tag_16` in constant time (blocking relay MITM key substitution), encapsulates the `MultiAccountVaultPayload` via `X-Wing` + `XChaCha20-Poly1305` (`FSMP-QR-PAIR-AEAD-v1`), and posts to `/api/v1/pairing/:id/fulfill`.
+   - **Device B** polls `/api/v1/pairing/:id/consume` (relay wipes the session from RAM immediately on pickup), decrypts, activates all transferred mailboxes, and joins CRDT `DeviceGrant` sync.
 4. **Unified Disaster & Passphrase-Loss Recovery (`3-of-5` `.fsmp-share`):**
    - **Lifeline A — Blind Cloud Backup:** Store `<alias>.fsmpid` anywhere (cloud drive or offline media). Without the 16+ char passphrase, `Argon2id` + `XChaCha20-Poly1305` reveals no metadata or key material.
    - **Lifeline B — Unified `3-of-5` Shamir Kit (`fsmp-shamir-share-v2`):** Both `p:` and `o:` accounts share the unified `SovereignShamirShareFile` standard (`POST /api/recovery/shamir-kit`), exporting 5 individual `.fsmp-share` files distributed across trusted USB sticks, safes, or custodians. Any **3 of 5** shares reconstruct the 256-bit Master Seed via `GF(2^8)` Lagrange interpolation with `BLAKE3` commitment verification. (Previously generated `.fsmp-usb-recovery` vaults remain supported for restore.)

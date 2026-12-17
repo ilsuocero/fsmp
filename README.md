@@ -1,4 +1,4 @@
-# FSMP — Free Sovereign Mail Protocol (`v0.7.0`)
+# FSMP — Free Sovereign Mail Protocol (`v0.8.0`)
 
 > **A free, open, Post-Quantum Hybrid, metadata-shielded, peer-to-peer replacement for legacy email (`SMTP / IMAP / DNS-MX`).**
 
@@ -10,7 +10,10 @@
 
 ---
 
-## Core Capabilities (`v0.7.0`)
+## Core Capabilities (`v0.8.0`)
+
+- **All-in-One `FSMP Mail` Client + Loopback Bridge (Android & Desktop Tauri v2):** Zero-configuration built-in multi-mailbox client (`p:` + multiple `o:` accounts with unified & per-mailbox views, Compose, Reply, file attachments up to `25 MiB`, `Requests` triage, and cryptographic signature/receipt badges) running alongside the authenticated loopback `IMAP (:1143)` / `SMTP (:1025)` bridge for Thunderbird, Gmail mobile IMAP, K-9 Mail, and Outlook.
+- **1-Click Zero-Knowledge Cloud Backup (`.fsmp-vault`) & Post-Quantum `X-Wing` QR Pairing:** Back up all active mailboxes in a single `Argon2id + XChaCha20-Poly1305` `.fsmp-vault` file (with memorable recovery-key generator, native Cloud/Google Drive picker on Android, and printable emergency sheet) or link Phone &harr; PC instantaneously via ephemeral `X-Wing` QR pairing (`/api/v1/pairing/*`, RAM-only 180s TTL, `BLAKE3` public-key pin blocking relay MITM).
 
 - **Self-Sovereign Human-Readable Addresses (`p:` / `o:`):** Register `p:alice` or `o:bob@acme` via CPU-fair `BLAKE3` Proof-of-Work and verify bindings via compact Merkle inclusion proofs plus **RFC 6962 Key Transparency (`STH` + consistency proof pinning)**. Unicode confusable skeletons are rejected (`409 Conflict`), and organizations (`o:`) support **Dual-Tier Anchoring**: sovereign PoW-only (`sovereign-pow`) or optional DNS / HTTPS domain binding (`dns-verified` via `_fsmp-org.<domain>` TXT + `/.well-known/fsmp-org.json`).
 - **Post-Quantum Hybrid E2E Encryption + Forward Secrecy (PQXDH):** One-shot **IETF CFRG `X-Wing` (`X25519` + `ML-KEM-768` FIPS 203, `SHA3-256` with `\.//^\` domain separation)** combined with **PQXDH signed rotating & one-time prekeys** (CRDT-synchronized across user devices and erased on first decrypt) and `XChaCha20-Poly1305` (`40 B` header AAD).
@@ -88,8 +91,9 @@ Many jurisdictions rely on statutory certified email frameworks operated by accr
 │   ├── fsmp-wire/             # IETF X-Wing + PQXDH, FSMP02 4096 B frames, Argon2id certs, PADMÉ chunks
 │   ├── fsmp-crdt/             # Encrypted Causal Merkle-DAG CRDT, DeviceGrant/Revocation & Right-to-Shred
 │   └── fsmp-recovery/         # Unified 3-of-5 SovereignShamirShareFile over GF(2^8)
-├── bins/fsmpd/                # Client daemon: Multi-Account Bridge (IMAP/SMTP/P2P), auth dashboard (:7780), fsmp-org
-├── android-app/               # Android Foreground Bridge (ARM64 libfsmpd.so, FLAG_SECURE, multi-account .k9s)
+├── bins/fsmpd/                # Client daemon + unified FSMP Mail UI, Multi-Account Bridge (:1143/:1025), fsmp-org
+├── desktop-tauri/             # Native Tauri v2 desktop wrapper + Debian (.deb) & GitHub Actions cross-OS builders
+├── android-app/               # Android FSMP Mail App (ARM64 libfsmpd.so, FLAG_SECURE, Cloud picker, QR Camera)
 ├── docker-compose.yml         # Multi-node local lab (Relay + Alice PC + Alice Phone + Bob Acme)
 └── scripts/verify-lab.sh      # Automated 12-section E2E cryptographic & delivery verification suite
 ```
@@ -122,16 +126,17 @@ Once running, use the daemon's `admin_token` (`<FSMP_DATA_DIR>/admin_token` or `
 4. **Outgoing (SMTP):** `127.0.0.1`, Port `1025`, Connection security: `None`, Auth: `Normal password` (same username & `localPassword`, matching `MAIL FROM` ownership).
 5. Use one `fsmpd` daemon to host multiple `p:` and `o:` accounts concurrently—each account authenticates on `:1143` and `:1025` with its own bridge address and password.
 
-### Android Loopback Bridge (`FSMP-Bridge-v0.7.0.apk`)
+### `FSMP Mail` Desktop & Android App (`v0.8.0` — No Docker Required)
 
-1. Download `FSMP-Bridge-v0.7.0.apk` from [GitHub Releases](https://github.com/ilsuocero/fsmp/releases/latest) (or your self-hosted Forgejo releases) and install/upgrade with `adb install -r`.
-2. Open **FSMP Bridge**, choose **`https://fsmp.narrasite.com`** (or your self-hosted relay), and initialize, import `.fsmpid`, or add secondary `p:` / `o:` accounts.
-3. Tap **Export Thunderbird Config (.k9s)** to import all active accounts directly into **Thunderbird for Android** (or **K-9 Mail**).
+1. Download `FSMP-Mail-v0.8.0.apk` (Android ARM64) or `fsmp-mail_0.8.0_amd64.deb` (Desktop Linux) from [GitHub Releases](https://github.com/ilsuocero/fsmp/releases/latest) (or Forgejo releases). Upgrade existing Android installs non-destructively with `adb install -r`.
+2. Open **FSMP Mail**: create your first `p:` / `o:` mailbox in one click (federated default mesh **`https://fsmp.narrasite.com`** + **`https://fsmp.costadelgrillo.com`**), scan a **QR Code** from an existing device, or restore an encrypted `.fsmp-vault` / `.fsmpid` / `.fsmp-invite`.
+3. Read and send encrypted mail & attachments directly inside the app — or open the **Bridge** tab anytime to export `.k9s` credentials for **Thunderbird**, **K-9 Mail**, or **Gmail IMAP**.
 
 ---
 
 ## Deploying a Public Seed & Blind ZK-Relay (`server-node`)
 
 - **Public Testnet Seed #1:** [`https://fsmp.narrasite.com`](https://fsmp.narrasite.com) (sponsored by [Narrasite](https://narrasite.com))
+- **Public Testnet Seed #2 (Federated Peer):** [`https://fsmp.costadelgrillo.com`](https://fsmp.costadelgrillo.com)
 
-`server-node` requires **Node.js >= 22.5.0** (for built-in `node:sqlite` WAL storage). See [server-node/deploy/DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md) for deployment behind Nginx + Let's Encrypt TLS (`wss://`), and read the **[Enterprise Organization Guide](docs/ENTERPRISE_GUIDE.md)** for `fsmp-org`, `/org`, DNS verification, and multi-relay resilience.
+`server-node` requires **Node.js >= 22.5.0** (for built-in `node:sqlite` WAL storage). See [server-node/deploy/DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md) for deployment behind Nginx or Apache 2.4 (`MUST` reverse-proxy checklist + Let's Encrypt `HTTPS`/`WSS`), and read the **[Enterprise Organization Guide](docs/ENTERPRISE_GUIDE.md)** for `fsmp-org`, `/org`, DNS verification, and multi-relay resilience.

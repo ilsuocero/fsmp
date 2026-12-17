@@ -112,28 +112,24 @@ public class FsmpBridgeService extends Service {
         boolean configured = prefs.getBoolean("configured", false);
         String address = prefs.getString("address", "");
         String seedHex = prefs.getString("seedHex", "");
-        String relayUrl = prefs.getString("relayUrl", "http://fsmp.lan");
-        String lanIp = prefs.getString("lanIp", "192.168.11.59");
+        String relayUrl = prefs.getString("relayUrl", "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com");
+        String lanIp = prefs.getString("lanIp", "");
         String orgCert = prefs.getString("orgCert", "");
         String localPass = prefs.getString("localPass", "");
         String adminToken = ensureAdminToken(prefs);
         ensureDataDirName(prefs, address, seedHex);
         int coverSecs = prefs.getInt("coverSecs", 300);
 
-        if (!configured || address.isEmpty() || seedHex.isEmpty()) {
-            shouldRun = false;
-            stopSelf();
-            return START_NOT_STICKY;
-        }
-
-        if (localPass.isEmpty()) {
+        if (configured && localPass.isEmpty()) {
             // Preserve seamless upgrade for profiles created before localPass existed
             localPass = "fsmp";
             prefs.edit().putString("localPass", localPass).apply();
         }
 
         shouldRun = true;
-        FsmpKeepaliveJobService.schedule(this);
+        if (configured) {
+            FsmpKeepaliveJobService.schedule(this);
+        }
 
         Notification notif = buildNotification(address);
         if (Build.VERSION.SDK_INT >= 29) {
@@ -142,7 +138,7 @@ public class FsmpBridgeService extends Service {
             startForeground(NOTIF_ID, notif);
         }
 
-        String cfgSig = address + "|" + seedHex + "|" + relayUrl + "|" + lanIp + "|" + orgCert + "|" + localPass + "|" + adminToken + "|" + coverSecs;
+        String cfgSig = configured + "|" + address + "|" + seedHex + "|" + relayUrl + "|" + lanIp + "|" + orgCert + "|" + localPass + "|" + adminToken + "|" + coverSecs;
         if (ACTION_ENSURE_RUNNING.equals(action) && isDaemonAlive() && cfgSig.equals(activeConfigSignature)) {
             return START_STICKY;
         }
@@ -170,7 +166,9 @@ public class FsmpBridgeService extends Service {
         if (existing != null && !existing.trim().isEmpty()) {
             return existing.trim();
         }
-        String computed = "fsmpd_" + shortHash(address + ":" + seedHex);
+        String computed = (address == null || address.trim().isEmpty() || seedHex == null || seedHex.trim().isEmpty())
+                ? "fsmpd_multi"
+                : "fsmpd_" + shortHash(address + ":" + seedHex);
         prefs.edit().putString("dataDirName", computed).apply();
         return computed;
     }
@@ -272,14 +270,15 @@ public class FsmpBridgeService extends Service {
             boolean hasPersistedAccounts = accountsFile.exists() && accountsFile.length() > 10L;
 
             String[] relayParts = relayUrl.split(",");
-            String primaryRelay = relayParts.length > 0 ? relayParts[0].trim() : "http://fsmp.lan";
-            if (primaryRelay.isEmpty()) primaryRelay = "http://fsmp.lan";
+            String primaryRelay = relayParts.length > 0 ? relayParts[0].trim() : "https://fsmp.narrasite.com";
+            if (primaryRelay.isEmpty()) primaryRelay = "https://fsmp.narrasite.com";
 
             ProcessBuilder pb = new ProcessBuilder(binFile.getAbsolutePath());
             pb.redirectErrorStream(true);
             Map<String, String> env = pb.environment();
-            if (hasPersistedAccounts) {
-                // accounts.json is the single source of truth once initialized so removed or rotated primaries are not resurrected
+            env.put("FSMP_ALLOW_EMPTY_BOOTSTRAP", "1");
+            if (hasPersistedAccounts || address == null || address.isEmpty() || seedHex == null || seedHex.isEmpty()) {
+                // accounts.json is the single source of truth once initialized; empty startup enters onboarding UI cleanly
                 env.remove("FSMP_ADDRESS");
                 env.remove("FSMP_SELF_SYNC_SEED_HEX");
                 env.remove("FSMP_ORG_CERT");
@@ -305,7 +304,7 @@ public class FsmpBridgeService extends Service {
             } else {
                 env.remove("FSMP_RELAY_RESOLVE");
             }
-            if (!hasPersistedAccounts) {
+            if (!hasPersistedAccounts && address != null && !address.isEmpty() && seedHex != null && !seedHex.isEmpty()) {
                 if (orgCert != null && !orgCert.trim().isEmpty()) {
                     env.put("FSMP_ORG_CERT", orgCert.trim());
                 } else {
@@ -323,7 +322,7 @@ public class FsmpBridgeService extends Service {
                 env.remove("FSMP_ADMIN_TOKEN");
             }
 
-            appendLog("[bridge] Starting native ARM64 fsmpd for " + address + " -> " + relayUrl);
+            appendLog("[bridge] Starting native ARM64 fsmpd -> " + relayUrl);
             final Process p = pb.start();
             daemonProcess = p;
 
@@ -462,8 +461,11 @@ public class FsmpBridgeService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
 
-        return b.setContentTitle("FSMP Bridge Active (" + address + ")")
-                .setContentText("IMAP 127.0.0.1:1143 • SMTP 127.0.0.1:1025")
+        String title = (address == null || address.isEmpty())
+                ? "FSMP Mail Ready"
+                : "FSMP Mail Active (" + address + ")";
+        return b.setContentTitle(title)
+                .setContentText("Built-in Client + IMAP 127.0.0.1:1143 • SMTP 127.0.0.1:1025")
                 .setSmallIcon(R.drawable.ic_launcher)
                 .setContentIntent(pi)
                 .setOngoing(true)

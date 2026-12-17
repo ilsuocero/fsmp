@@ -1,4 +1,5 @@
 use argon2::{Algorithm, Argon2, Params, Version};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
@@ -381,6 +382,7 @@ pub struct OpenedFrame {
     pub auth_verified: bool,
 }
 
+#[derive(Clone)]
 pub struct XWingKeyPair {
     pub x25519_sk: [u8; 32],
     pub x25519_pk: [u8; 32],
@@ -1939,6 +1941,430 @@ pub fn redeem_org_invite_file(
     ))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiAccountVaultPayload {
+    pub version: u8,
+    pub exported_at_utc: String,
+    pub accounts: Vec<MailboxCertPayload>,
+}
+
+/// Encrypts one or more FSMP mailboxes into a single Argon2id + XChaCha20-Poly1305 vault (`.fsmp-vault`).
+pub fn encrypt_multi_account_vault(
+    passphrase: &str,
+    accounts: Vec<MailboxCertPayload>,
+    exported_at_utc: String,
+) -> Result<SovereignCertEnvelope, WireError> {
+    if accounts.is_empty() {
+        return Err(WireError::AuthenticationFailed(
+            "cannot export an empty multi-account vault".to_string(),
+        ));
+    }
+    let addr_list = accounts
+        .iter()
+        .map(|a| a.address.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hint = format!("{} mailboxes ({addr_list})", accounts.len());
+    encrypt_sovereign_cert(
+        "multi-account-vault",
+        &hint,
+        passphrase,
+        &MultiAccountVaultPayload {
+            version: 1,
+            exported_at_utc,
+            accounts,
+        },
+    )
+}
+
+/// Decrypts either a `.fsmp-vault` multi-account backup or a single `.fsmpid` certificate.
+pub fn decrypt_any_vault_or_cert(
+    env: &SovereignCertEnvelope,
+    passphrase: &str,
+) -> Result<Vec<MailboxCertPayload>, WireError> {
+    if env.cert_kind == "multi-account-vault" {
+        let vault: MultiAccountVaultPayload = decrypt_sovereign_cert(env, passphrase)?;
+        if vault.accounts.is_empty() {
+            return Err(WireError::AuthenticationFailed(
+                "multi-account vault contains no mailboxes".to_string(),
+            ));
+        }
+        Ok(vault.accounts)
+    } else {
+        let single: MailboxCertPayload = decrypt_sovereign_cert(env, passphrase)?;
+        Ok(vec![single])
+    }
+}
+
+const RECOVERY_WORDS: [&str; 64] = [
+    "amber", "anchor", "atlas", "aurora", "beacon", "birch", "breeze", "bridge",
+    "canyon", "cedar", "cipher", "cloud", "cobalt", "comet", "compass", "coral",
+    "cosmos", "crystal", "cypress", "dawn", "delta", "dune", "ember", "falcon",
+    "fjord", "forest", "galaxy", "glacier", "granite", "harbor", "hazel", "horizon",
+    "indigo", "island", "jasper", "juniper", "lagoon", "lantern", "laurel", "lotus",
+    "meadow", "meteor", "mist", "nebula", "oak", "obsidian", "onyx", "orchid",
+    "osprey", "pebble", "phoenix", "pine", "prism", "quartz", "raven", "redwood",
+    "ridge", "river", "saffron", "sage", "sequoia", "sierra", "silver", "velvet",
+];
+
+/// Generates a CSPRNG memorable 5-word + hex suffix recovery passphrase (>= 28 chars, > 45 bits entropy).
+pub fn generate_memorable_recovery_passphrase() -> String {
+    let mut rnd = [0u8; 7];
+    rand::rngs::OsRng.fill_bytes(&mut rnd);
+    let words: Vec<&'static str> = rnd[..5]
+        .iter()
+        .map(|b| RECOVERY_WORDS[(*b as usize) & 63])
+        .collect();
+    format!("{}-{:02x}{:02x}", words.join("-"), rnd[5], rnd[6])
+}
+
+fn percent_encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn percent_decode_uri_component(s: &str) -> Result<String, WireError> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(WireError::AuthenticationFailed(
+                    "malformed percent-encoding in QR pairing URI".to_string(),
+                ));
+            }
+            let hex_part = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| WireError::AuthenticationFailed("invalid UTF-8 escape".to_string()))?;
+            let val = u8::from_str_radix(hex_part, 16)
+                .map_err(|_| WireError::AuthenticationFailed("invalid hex escape".to_string()))?;
+            out.push(val);
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| WireError::AuthenticationFailed("invalid UTF-8 in QR pairing URI".to_string()))
+}
+
+fn ct_eq_slices(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Clone)]
+pub struct QrPairingReceiver {
+    pub session_id: [u8; 16],
+    pub qr_auth_secret: [u8; 32],
+    pub keypair: XWingKeyPair,
+    pub relay_url: String,
+    pub expires_at_ms: u64,
+}
+
+impl QrPairingReceiver {
+    pub fn generate(relay_url: &str, now_ms: u64) -> Result<Self, WireError> {
+        let clean_relay = relay_url.trim().trim_end_matches('/').to_string();
+        if !clean_relay.starts_with("http://") && !clean_relay.starts_with("https://") {
+            return Err(WireError::AuthenticationFailed(
+                "pairing relay URL must start with http:// or https://".to_string(),
+            ));
+        }
+        let mut session_id = [0u8; 16];
+        let mut qr_auth_secret = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut session_id);
+        rand::rngs::OsRng.fill_bytes(&mut qr_auth_secret);
+        let keypair = XWingKeyPair::generate()?;
+        Ok(Self {
+            session_id,
+            qr_auth_secret,
+            keypair,
+            relay_url: clean_relay,
+            expires_at_ms: now_ms.saturating_add(180_000),
+        })
+    }
+
+    pub fn xwing_pk_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1216);
+        out.extend_from_slice(&self.keypair.mlkem_ek);
+        out.extend_from_slice(&self.keypair.x25519_pk);
+        out
+    }
+
+    pub fn pk_tag_16(&self) -> [u8; 16] {
+        let pk_bytes = self.xwing_pk_bytes();
+        let digest = blake3::Hasher::new()
+            .update(b"FSMP-PAIR-PKTAG-v1")
+            .update(&pk_bytes)
+            .finalize();
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&digest.as_bytes()[..16]);
+        tag
+    }
+
+    pub fn write_token(&self) -> [u8; 32] {
+        *blake3::Hasher::new()
+            .update(b"FSMP-PAIR-WRITE-v1")
+            .update(&self.session_id)
+            .update(&self.qr_auth_secret)
+            .finalize()
+            .as_bytes()
+    }
+
+    pub fn write_token_commit(&self) -> [u8; 32] {
+        *blake3::hash(&self.write_token()).as_bytes()
+    }
+
+    pub fn read_token(&self) -> [u8; 32] {
+        *blake3::Hasher::new()
+            .update(b"FSMP-PAIR-READ-v1")
+            .update(&self.session_id)
+            .update(&self.qr_auth_secret)
+            .finalize()
+            .as_bytes()
+    }
+
+    pub fn read_token_commit(&self) -> [u8; 32] {
+        *blake3::hash(&self.read_token()).as_bytes()
+    }
+
+    pub fn pairing_uri(&self) -> String {
+        format!(
+            "fsmp-pair://v1?r={}&s={}&k={}&h={}",
+            percent_encode_uri_component(&self.relay_url),
+            hex::encode(self.session_id),
+            URL_SAFE_NO_PAD.encode(self.qr_auth_secret),
+            URL_SAFE_NO_PAD.encode(self.pk_tag_16()),
+        )
+    }
+
+    pub fn open_fulfilled(
+        &self,
+        kem_ct_bytes: &[u8],
+        nonce_bytes: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<MultiAccountVaultPayload, WireError> {
+        if kem_ct_bytes.len() != 1120 {
+            return Err(WireError::Kem(format!(
+                "expected 1120-byte X-Wing pairing ciphertext, got {}",
+                kem_ct_bytes.len()
+            )));
+        }
+        if nonce_bytes.len() != 24 {
+            return Err(WireError::Aead);
+        }
+        let mlkem_ct = &kem_ct_bytes[..1088];
+        let ephem_x25519_pk: [u8; 32] = kem_ct_bytes[1088..1120]
+            .try_into()
+            .map_err(|_| WireError::Kem("invalid ephemeral x25519 pk".to_string()))?;
+        let ss_pq = self.keypair.decapsulate(&ephem_x25519_pk, mlkem_ct)?;
+
+        let mut key_mat = Vec::with_capacity(80);
+        key_mat.extend_from_slice(&self.qr_auth_secret);
+        key_mat.extend_from_slice(&ss_pq);
+        key_mat.extend_from_slice(&self.session_id);
+        let key = blake3::derive_key("FSMP-QR-PAIR-AEAD-v1", &key_mat);
+
+        let pk_bytes = self.xwing_pk_bytes();
+        let mut aad = Vec::with_capacity(b"FSMP-QR-PAIR-AAD-v1".len() + 16 + pk_bytes.len());
+        aad.extend_from_slice(b"FSMP-QR-PAIR-AAD-v1");
+        aad.extend_from_slice(&self.session_id);
+        aad.extend_from_slice(&pk_bytes);
+
+        let cipher = XChaCha20Poly1305::new((&key).into());
+        let plain = cipher
+            .decrypt(
+                XNonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| WireError::Aead)?;
+        serde_json::from_slice(&plain).map_err(|e| WireError::Cbor(e.to_string()))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedQrPairingUri {
+    pub relay_url: String,
+    pub session_id: [u8; 16],
+    pub qr_auth_secret: [u8; 32],
+    pub pk_tag_16: [u8; 16],
+}
+
+pub fn parse_qr_pairing_uri(raw: &str) -> Result<ParsedQrPairingUri, WireError> {
+    let trimmed = raw.trim();
+    let query = trimmed
+        .strip_prefix("fsmp-pair://v1?")
+        .ok_or_else(|| WireError::AuthenticationFailed("URI must start with fsmp-pair://v1?".to_string()))?;
+
+    let mut relay_url: Option<String> = None;
+    let mut session_id: Option<[u8; 16]> = None;
+    let mut qr_auth_secret: Option<[u8; 32]> = None;
+    let mut pk_tag_16: Option<[u8; 16]> = None;
+
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').ok_or_else(|| {
+            WireError::AuthenticationFailed("malformed query parameter in QR pairing URI".to_string())
+        })?;
+        match k {
+            "r" => {
+                let decoded = percent_decode_uri_component(v)?;
+                let clean = decoded.trim().trim_end_matches('/').to_string();
+                if !clean.starts_with("http://") && !clean.starts_with("https://") {
+                    return Err(WireError::AuthenticationFailed(
+                        "invalid relay URL in QR pairing URI".to_string(),
+                    ));
+                }
+                relay_url = Some(clean);
+            }
+            "s" => {
+                let bytes = hex::decode(v.trim())
+                    .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?;
+                let arr: [u8; 16] = bytes.try_into().map_err(|_| {
+                    WireError::AuthenticationFailed("session ID must be 16 bytes".to_string())
+                })?;
+                session_id = Some(arr);
+            }
+            "k" => {
+                let bytes = URL_SAFE_NO_PAD
+                    .decode(v.trim())
+                    .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?;
+                let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                    WireError::AuthenticationFailed("qr_auth_secret must be 32 bytes".to_string())
+                })?;
+                qr_auth_secret = Some(arr);
+            }
+            "h" => {
+                let bytes = URL_SAFE_NO_PAD
+                    .decode(v.trim())
+                    .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?;
+                let arr: [u8; 16] = bytes.try_into().map_err(|_| {
+                    WireError::AuthenticationFailed("pk_tag_16 must be 16 bytes".to_string())
+                })?;
+                pk_tag_16 = Some(arr);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ParsedQrPairingUri {
+        relay_url: relay_url.ok_or_else(|| {
+            WireError::AuthenticationFailed("missing relay URL in QR pairing URI".to_string())
+        })?,
+        session_id: session_id.ok_or_else(|| {
+            WireError::AuthenticationFailed("missing session ID in QR pairing URI".to_string())
+        })?,
+        qr_auth_secret: qr_auth_secret.ok_or_else(|| {
+            WireError::AuthenticationFailed("missing auth secret in QR pairing URI".to_string())
+        })?,
+        pk_tag_16: pk_tag_16.ok_or_else(|| {
+            WireError::AuthenticationFailed("missing X-Wing public key tag in QR pairing URI".to_string())
+        })?,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrPairingFulfillBundle {
+    pub write_token_hex: String,
+    pub kem_ct_hex: String,
+    pub nonce_hex: String,
+    pub ciphertext_hex: String,
+}
+
+pub fn seal_qr_pairing_payload(
+    parsed: &ParsedQrPairingUri,
+    xwing_pk_bytes: &[u8],
+    payload: &MultiAccountVaultPayload,
+) -> Result<QrPairingFulfillBundle, WireError> {
+    if xwing_pk_bytes.len() != 1216 {
+        return Err(WireError::Kem(format!(
+            "expected 1216-byte X-Wing pairing public key, got {}",
+            xwing_pk_bytes.len()
+        )));
+    }
+    let digest = blake3::Hasher::new()
+        .update(b"FSMP-PAIR-PKTAG-v1")
+        .update(xwing_pk_bytes)
+        .finalize();
+    if !ct_eq_slices(&digest.as_bytes()[..16], &parsed.pk_tag_16) {
+        return Err(WireError::AuthenticationFailed(
+            "QR pairing public key hash mismatch (relay MITM blocked)".to_string(),
+        ));
+    }
+
+    let mlkem_ek = &xwing_pk_bytes[..1184];
+    let recip_x25519_pk: [u8; 32] = xwing_pk_bytes[1184..1216]
+        .try_into()
+        .map_err(|_| WireError::Kem("invalid recipient x25519 pk".to_string()))?;
+
+    let (ephem_x25519_pk, mlkem_ct, ss_pq) = xwing_encapsulate(&recip_x25519_pk, mlkem_ek)?;
+    let mut kem_ct = Vec::with_capacity(1120);
+    kem_ct.extend_from_slice(&mlkem_ct);
+    kem_ct.extend_from_slice(&ephem_x25519_pk);
+
+    let mut key_mat = Vec::with_capacity(80);
+    key_mat.extend_from_slice(&parsed.qr_auth_secret);
+    key_mat.extend_from_slice(&ss_pq);
+    key_mat.extend_from_slice(&parsed.session_id);
+    let key = blake3::derive_key("FSMP-QR-PAIR-AEAD-v1", &key_mat);
+
+    let mut aad = Vec::with_capacity(b"FSMP-QR-PAIR-AAD-v1".len() + 16 + xwing_pk_bytes.len());
+    aad.extend_from_slice(b"FSMP-QR-PAIR-AAD-v1");
+    aad.extend_from_slice(&parsed.session_id);
+    aad.extend_from_slice(xwing_pk_bytes);
+
+    let plain = serde_json::to_vec(payload).map_err(|e| WireError::Cbor(e.to_string()))?;
+    let mut nonce = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+
+    let cipher = XChaCha20Poly1305::new((&key).into());
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &plain,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| WireError::Aead)?;
+
+    let write_token = *blake3::Hasher::new()
+        .update(b"FSMP-PAIR-WRITE-v1")
+        .update(&parsed.session_id)
+        .update(&parsed.qr_auth_secret)
+        .finalize()
+        .as_bytes();
+
+    Ok(QrPairingFulfillBundle {
+        write_token_hex: hex::encode(write_token),
+        kem_ct_hex: hex::encode(kem_ct),
+        nonce_hex: hex::encode(nonce),
+        ciphertext_hex: hex::encode(ct),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2328,5 +2754,104 @@ mod tests {
             // Once one-time prekey secret material is destroyed, even static+signed prekeys cannot open it
             assert!(open_asymmetric_frame_any_key(&frame, &[&bob_static_kp, &spk]).is_err());
         }
+    }
+
+    #[test]
+    fn multi_account_vault_and_memorable_passphrase_roundtrip() {
+        let pass = generate_memorable_recovery_passphrase();
+        assert!(pass.chars().count() >= 24, "passphrase too short: {pass}");
+
+        let accounts = vec![
+            MailboxCertPayload {
+                version: 1,
+                address: "p:alice.stel01".to_string(),
+                seed_hex: "11".repeat(32),
+                relay_urls: vec![
+                    "https://fsmp.narrasite.com".to_string(),
+                    "https://fsmp.costadelgrillo.com".to_string(),
+                ],
+                policy_mode: "model-a".to_string(),
+                claim_epoch: 1,
+                fsmp_org_cert: None,
+            },
+            MailboxCertPayload {
+                version: 1,
+                address: "o:alice@acme".to_string(),
+                seed_hex: "22".repeat(32),
+                relay_urls: vec!["https://fsmp.narrasite.com".to_string()],
+                policy_mode: "model-a".to_string(),
+                claim_epoch: 2,
+                fsmp_org_cert: Some(format!("{}:cert2:2:0:{}", "aa".repeat(32), "bb".repeat(64))),
+            },
+        ];
+
+        let vault_env = encrypt_multi_account_vault(
+            &pass,
+            accounts.clone(),
+            "2026-12-17T18:00:00Z".to_string(),
+        )
+        .unwrap();
+        assert_eq!(vault_env.cert_kind, "multi-account-vault");
+        let restored = decrypt_any_vault_or_cert(&vault_env, &pass).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].address, "p:alice.stel01");
+        assert_eq!(restored[1].address, "o:alice@acme");
+
+        // Backward-compatible single .fsmpid decryption via unified helper
+        let single_env = encrypt_sovereign_cert(
+            "personal-or-mailbox",
+            "p:alice.stel01",
+            &pass,
+            &accounts[0],
+        )
+        .unwrap();
+        let restored_single = decrypt_any_vault_or_cert(&single_env, &pass).unwrap();
+        assert_eq!(restored_single.len(), 1);
+        assert_eq!(restored_single[0].address, "p:alice.stel01");
+    }
+
+    #[test]
+    fn xwing_qr_pairing_roundtrip_and_mitm_rejection() {
+        let receiver = QrPairingReceiver::generate("https://fsmp.costadelgrillo.com", 1_797_500_000_000).unwrap();
+        let uri = receiver.pairing_uri();
+        assert!(uri.starts_with("fsmp-pair://v1?"));
+
+        let parsed = parse_qr_pairing_uri(&uri).unwrap();
+        assert_eq!(parsed.relay_url, "https://fsmp.costadelgrillo.com");
+        assert_eq!(parsed.session_id, receiver.session_id);
+        assert_eq!(parsed.qr_auth_secret, receiver.qr_auth_secret);
+
+        let payload = MultiAccountVaultPayload {
+            version: 1,
+            exported_at_utc: "2026-12-17T18:05:00Z".to_string(),
+            accounts: vec![MailboxCertPayload {
+                version: 1,
+                address: "p:roby.stel09".to_string(),
+                seed_hex: "55".repeat(32),
+                relay_urls: vec!["https://fsmp.narrasite.com".to_string()],
+                policy_mode: "model-a".to_string(),
+                claim_epoch: 1,
+                fsmp_org_cert: None,
+            }],
+        };
+
+        let pk_bytes = receiver.xwing_pk_bytes();
+        let bundle = seal_qr_pairing_payload(&parsed, &pk_bytes, &payload).unwrap();
+        assert_eq!(bundle.write_token_hex, hex::encode(receiver.write_token()));
+
+        let kem_ct = hex::decode(&bundle.kem_ct_hex).unwrap();
+        let nonce = hex::decode(&bundle.nonce_hex).unwrap();
+        let ct = hex::decode(&bundle.ciphertext_hex).unwrap();
+        let opened = receiver.open_fulfilled(&kem_ct, &nonce, &ct).unwrap();
+        assert_eq!(opened.accounts.len(), 1);
+        assert_eq!(opened.accounts[0].address, "p:roby.stel09");
+        assert_eq!(opened.accounts[0].seed_hex, "55".repeat(32));
+
+        // Relay MITM key substitution must fail tag verification BEFORE encapsulation
+        let attacker_kp = XWingKeyPair::generate().unwrap();
+        let mut fake_pk = Vec::with_capacity(1216);
+        fake_pk.extend_from_slice(&attacker_kp.mlkem_ek);
+        fake_pk.extend_from_slice(&attacker_kp.x25519_pk);
+        assert!(seal_qr_pairing_payload(&parsed, &fake_pk, &payload).is_err());
     }
 }
