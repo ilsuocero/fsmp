@@ -5,7 +5,7 @@ const encoder = new TextEncoder();
 
 export const FRAME_SIZE = 4096;
 export const BLOB_CHUNK_SIZE = 262144; // 256 KiB
-export const FRAME_MAGIC = new Uint8Array([0x46, 0x53, 0x4d, 0x50, 0x30, 0x31]); // "FSMP01"
+export const FRAME_MAGIC = new Uint8Array([0x46, 0x53, 0x4d, 0x50, 0x30, 0x32]); // "FSMP02"
 export const CLAIM_EXPIRY_DAYS = 730;
 
 export function utf8(str) {
@@ -54,6 +54,13 @@ export function hasLeadingZeroBits(bytes, bits) {
   return true;
 }
 
+export function labelSkeleton(s) {
+  return String(s || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
 export function isValidLabel(s) {
   return (
     typeof s === 'string' &&
@@ -61,8 +68,72 @@ export function isValidLabel(s) {
     s.length <= 64 &&
     /^[a-z0-9._-]+$/.test(s) &&
     !s.startsWith('.') &&
-    !s.endsWith('.')
+    !s.endsWith('.') &&
+    labelSkeleton(s).length > 0
   );
+}
+
+export function confusableAddressSkeleton(rawAddr) {
+  const addr = normalizeAddress(rawAddr);
+  if (addr.startsWith('p:')) {
+    const rest = addr.slice(2);
+    const hashIdx = rest.indexOf('#');
+    if (hashIdx >= 0) {
+      const alias = rest.slice(0, hashIdx);
+      const tag = rest.slice(hashIdx + 1);
+      return `p:${labelSkeleton(alias)}#${tag}`;
+    }
+    return `p:${labelSkeleton(rest)}`;
+  }
+  const rest = addr.slice(2);
+  const atIdx = rest.indexOf('@');
+  const handle = rest.slice(0, atIdx);
+  const org = rest.slice(atIdx + 1);
+  return `o:${labelSkeleton(handle)}@${org}`;
+}
+
+export function confusableOrgSkeleton(rawOrg) {
+  const clean = normalizeOrgName(rawOrg);
+  if (clean.includes('.')) {
+    const parts = clean.split('.').map((seg) => {
+      const skel = labelSkeleton(seg);
+      if (!skel) throw new Error('Invalid domain org label');
+      return skel;
+    });
+    return `domain:${parts.join('.')}`;
+  }
+  return `sovereign:${labelSkeleton(clean)}`;
+}
+
+export function validatePolicyTag(tag) {
+  if (tag === 'model-a') return true;
+  if (typeof tag !== 'string' || !tag.startsWith('model-b:')) {
+    throw new Error(`Invalid enterprise policyTag: ${tag}`);
+  }
+  const m = /^model-b:(\d+)-of-(\d+):([0-9a-fA-F]{64}):([0-9a-fA-F]{2368})$/.exec(tag);
+  if (!m) {
+    throw new Error(`Malformed Model B policyTag: ${tag}`);
+  }
+  const threshold = Number(m[1]);
+  const total = Number(m[2]);
+  if (!Number.isInteger(threshold) || !Number.isInteger(total) || threshold < 1 || threshold > total) {
+    throw new Error('Model B threshold/total out of range');
+  }
+  return true;
+}
+
+export function countLeadingZeroBits(bytes) {
+  let count = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 0) {
+      count += 8;
+    } else {
+      count += Math.clz32(b) - 24;
+      break;
+    }
+  }
+  return count;
 }
 
 export function normalizeOrgName(org) {
@@ -114,6 +185,7 @@ export function verifyOrgRootClaim(orgClaim, requiredOrgPowBits) {
   if (typeof orgClaim.defaultPolicyTag !== 'string' || orgClaim.defaultPolicyTag.length === 0) {
     throw new Error('defaultPolicyTag is required');
   }
+  validatePolicyTag(orgClaim.defaultPolicyTag);
   if (!Number.isInteger(orgClaim.epoch) || orgClaim.epoch < 1) {
     throw new Error('epoch must be a positive integer');
   }
@@ -153,6 +225,25 @@ export function computeOrgCertCanonical(address, ed25519PkHex, orgRootPkHex, pol
   ].join('|');
 }
 
+export function computeOrgCertV2Canonical(
+  address,
+  ed25519PkHex,
+  orgRootPkHex,
+  policyTag,
+  maxEpoch,
+  expiresAtMs,
+) {
+  return [
+    'FSMP-ORG-CERT-v2',
+    normalizeAddress(address),
+    ed25519PkHex.toLowerCase(),
+    orgRootPkHex.toLowerCase(),
+    policyTag,
+    String(maxEpoch),
+    String(expiresAtMs),
+  ].join('|');
+}
+
 export function computeOrgInviteCanonical(
   address,
   invitePkHex,
@@ -170,12 +261,48 @@ export function computeOrgInviteCanonical(
   ].join('|');
 }
 
+export function computeOrgInviteV2Canonical(
+  address,
+  invitePkHex,
+  orgRootPkHex,
+  policyTag,
+  maxEpoch,
+  expiresAtMs,
+) {
+  return [
+    'FSMP-ORG-INVITE-v2',
+    normalizeAddress(address),
+    invitePkHex.toLowerCase(),
+    orgRootPkHex.toLowerCase(),
+    policyTag,
+    String(maxEpoch),
+    String(expiresAtMs),
+  ].join('|');
+}
+
 export function computeInviteBindCanonical(address, mailboxEd25519PkHex, invitePkHex) {
   return [
     'FSMP-INVITE-BIND-v1',
     normalizeAddress(address),
     mailboxEd25519PkHex.toLowerCase(),
     invitePkHex.toLowerCase(),
+  ].join('|');
+}
+
+export function computeInviteBindV2Canonical(
+  address,
+  mailboxEd25519PkHex,
+  invitePkHex,
+  maxEpoch,
+  expiresAtMs,
+) {
+  return [
+    'FSMP-INVITE-BIND-v2',
+    normalizeAddress(address),
+    mailboxEd25519PkHex.toLowerCase(),
+    invitePkHex.toLowerCase(),
+    String(maxEpoch),
+    String(expiresAtMs),
   ].join('|');
 }
 
@@ -196,6 +323,92 @@ export function verifyOrgDelegationCert(
   if (orgRootPk.length !== 32) throw new Error('orgRootPkHex must be 32 bytes');
 
   const sigStr = String(orgCertSigHex || '').trim().toLowerCase();
+  if (sigStr.startsWith('cert2:')) {
+    const parts = sigStr.slice('cert2:'.length).split(':');
+    if (parts.length !== 3 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) {
+      throw new Error('Malformed cert2 delegation certificate');
+    }
+    const maxEpoch = Number(parts[0]);
+    const expiresAtNum = Number(parts[1]);
+    const sig = hexToBytes(parts[2]);
+    if (maxEpoch < 1 || sig.length !== 64) {
+      throw new Error('Invalid cert2 maxEpoch or signature length');
+    }
+    const digest = blake3(
+      utf8(
+        computeOrgCertV2Canonical(
+          addr,
+          bytesToHex(edPk),
+          bytesToHex(orgRootPk),
+          policyTag,
+          parts[0],
+          parts[1],
+        ),
+      ),
+    );
+    if (!ed25519.verify(sig, digest, orgRootPk)) {
+      throw new Error('Invalid Ed25519 cert2 org delegation certificate signature');
+    }
+    return {
+      orgRootPkHex: bytesToHex(orgRootPk),
+      orgCertSigHex: `cert2:${parts[0]}:${parts[1]}:${bytesToHex(sig)}`,
+      version: 2,
+      maxEpoch,
+      expiresAtMs: expiresAtNum > 0 ? expiresAtNum : null,
+    };
+  }
+
+  if (sigStr.startsWith('invite2:')) {
+    const parts = sigStr.slice('invite2:'.length).split(':');
+    if (parts.length !== 5 || !/^\d+$/.test(parts[1]) || !/^\d+$/.test(parts[2])) {
+      throw new Error('Malformed invite2 delegation certificate');
+    }
+    const [invitePkHex, maxEpochStr, expiresStr, grantSigHex, bindSigHex] = parts;
+    const maxEpoch = Number(maxEpochStr);
+    const invitePk = hexToBytes(invitePkHex);
+    const grantSig = hexToBytes(grantSigHex);
+    const bindSig = hexToBytes(bindSigHex);
+    if (maxEpoch < 1 || invitePk.length !== 32 || grantSig.length !== 64 || bindSig.length !== 64) {
+      throw new Error('Invalid invite2 key, epoch, or signature length');
+    }
+    const grantDigest = blake3(
+      utf8(
+        computeOrgInviteV2Canonical(
+          addr,
+          bytesToHex(invitePk),
+          bytesToHex(orgRootPk),
+          policyTag,
+          maxEpochStr,
+          expiresStr,
+        ),
+      ),
+    );
+    if (!ed25519.verify(grantSig, grantDigest, orgRootPk)) {
+      throw new Error('Invalid org root invite2 grant signature');
+    }
+    const bindDigest = blake3(
+      utf8(
+        computeInviteBindV2Canonical(
+          addr,
+          bytesToHex(edPk),
+          bytesToHex(invitePk),
+          maxEpochStr,
+          expiresStr,
+        ),
+      ),
+    );
+    if (!ed25519.verify(bindSig, bindDigest, invitePk)) {
+      throw new Error('Invalid invite2 binding signature');
+    }
+    return {
+      orgRootPkHex: bytesToHex(orgRootPk),
+      orgCertSigHex: `invite2:${bytesToHex(invitePk)}:${maxEpochStr}:${expiresStr}:${bytesToHex(grantSig)}:${bytesToHex(bindSig)}`,
+      version: 2,
+      maxEpoch,
+      expiresAtMs: Number(expiresStr),
+    };
+  }
+
   if (sigStr.startsWith('invite1:')) {
     const parts = sigStr.slice('invite1:'.length).split(':');
     if (parts.length !== 4) {
@@ -234,6 +447,8 @@ export function verifyOrgDelegationCert(
     return {
       orgRootPkHex: bytesToHex(orgRootPk),
       orgCertSigHex: `invite1:${bytesToHex(invitePk)}:${expiresStr}:${bytesToHex(grantSig)}:${bytesToHex(bindSig)}`,
+      version: 1,
+      maxEpoch: null,
       expiresAtMs: Number(expiresStr),
     };
   }
@@ -250,7 +465,54 @@ export function verifyOrgDelegationCert(
   return {
     orgRootPkHex: bytesToHex(orgRootPk),
     orgCertSigHex: bytesToHex(sig),
+    version: 1,
+    maxEpoch: null,
     expiresAtMs: null,
+  };
+}
+
+export function verifyOrgMailboxRevocation(raw) {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Revocation payload must be an object');
+  }
+  const address = normalizeAddress(raw.address);
+  if (!address.startsWith('o:')) {
+    throw new Error('Org revocation applies only to o: addresses');
+  }
+  const atIdx = address.indexOf('@');
+  const org = address.slice(atIdx + 1);
+  const orgRootPk = hexToBytes(raw.orgRootPkHex);
+  const sig = hexToBytes(raw.sigHex);
+  if (orgRootPk.length !== 32 || sig.length !== 64) {
+    throw new Error('Invalid orgRootPkHex or sigHex length');
+  }
+  const minValidEpoch = Number(raw.minValidEpoch);
+  if (!Number.isInteger(minValidEpoch) || minValidEpoch < 2) {
+    throw new Error('minValidEpoch must be an integer >= 2');
+  }
+  const tsMs = Number(raw.timestampMs);
+  if (!Number.isFinite(tsMs) || tsMs <= 0) {
+    throw new Error('Invalid revocation timestampMs');
+  }
+  let revokedNorm = '*';
+  if (raw.revokedEd25519PkHex && String(raw.revokedEd25519PkHex).trim() !== '*') {
+    const rPk = hexToBytes(String(raw.revokedEd25519PkHex).trim());
+    if (rPk.length !== 32) throw new Error('revokedEd25519PkHex must be 32 bytes');
+    revokedNorm = bytesToHex(rPk);
+  }
+  const canon = `FSMP-ORG-REVOKE-v1|${address}|${bytesToHex(orgRootPk)}|${minValidEpoch}|${revokedNorm}|${tsMs}`;
+  const digest = blake3(utf8(canon));
+  if (!ed25519.verify(sig, digest, orgRootPk)) {
+    throw new Error('Invalid Ed25519 org mailbox revocation signature');
+  }
+  return {
+    address,
+    org,
+    orgRootPkHex: bytesToHex(orgRootPk),
+    minValidEpoch,
+    revokedEd25519PkHex: revokedNorm === '*' ? null : revokedNorm,
+    timestampMs: tsMs,
+    sigHex: bytesToHex(sig),
   };
 }
 
@@ -289,6 +551,7 @@ export function verifyClaimSignatureAndPow(claim, requiredPowBits) {
   if (typeof claim.policyTag !== 'string' || claim.policyTag.length === 0) {
     throw new Error('policyTag is required');
   }
+  validatePolicyTag(claim.policyTag);
   if (!Number.isInteger(claim.epoch) || claim.epoch < 1) {
     throw new Error('epoch must be a positive integer');
   }
@@ -315,6 +578,8 @@ export function verifyClaimSignatureAndPow(claim, requiredPowBits) {
     sigHex: bytesToHex(sig),
   };
 
+  let certVersion = 1;
+  let certMaxEpoch = null;
   let certExpiresAtMs = null;
   if (claim.orgRootPkHex !== undefined || claim.orgCertSigHex !== undefined) {
     if (!claim.orgRootPkHex || !claim.orgCertSigHex) {
@@ -327,8 +592,16 @@ export function verifyClaimSignatureAndPow(claim, requiredPowBits) {
       normalizedClaim.policyTag,
       claim.orgCertSigHex,
     );
+    if (cert.maxEpoch !== null && normalizedClaim.epoch > cert.maxEpoch) {
+      throw Object.assign(
+        new Error(`Claim epoch ${normalizedClaim.epoch} exceeds org delegation cert maxEpoch ${cert.maxEpoch}`),
+        { statusCode: 403 },
+      );
+    }
     normalizedClaim.orgRootPkHex = cert.orgRootPkHex;
     normalizedClaim.orgCertSigHex = cert.orgCertSigHex;
+    certVersion = cert.version;
+    certMaxEpoch = cert.maxEpoch;
     certExpiresAtMs = cert.expiresAtMs;
   }
 
@@ -336,6 +609,8 @@ export function verifyClaimSignatureAndPow(claim, requiredPowBits) {
     normalizedClaim,
     claimHashHex: bytesToHex(claimHash),
     addressHashHex: bytesToHex(blake3(utf8(addr))),
+    certVersion,
+    certMaxEpoch,
     certExpiresAtMs,
   };
 }
@@ -352,11 +627,11 @@ export function computeFrameStampHash(frame) {
   }
   for (let i = 0; i < FRAME_MAGIC.length; i++) {
     if (frame[i] !== FRAME_MAGIC[i]) {
-      throw new Error('Invalid FSMP01 magic header');
+      throw new Error('Invalid FSMP02 magic header');
     }
   }
-  const payloadDigest = blake3(frame.subarray(81, FRAME_SIZE));
-  return blake3(concatBytes([utf8('FSMP-STAMP-v1'), frame.subarray(6, 49), payloadDigest]));
+  const payloadDigest = blake3(frame.subarray(80, FRAME_SIZE));
+  return blake3(concatBytes([utf8('FSMP-STAMP-v2'), frame.subarray(6, 48), payloadDigest]));
 }
 
 export function computeBlobStampHash(locatorBytes, nonceBigInt) {
@@ -371,19 +646,17 @@ export function parseFrameHeader(frame) {
   }
   for (let i = 0; i < FRAME_MAGIC.length; i++) {
     if (frame[i] !== FRAME_MAGIC[i]) {
-      throw new Error('Invalid FSMP01 magic');
+      throw new Error('Invalid FSMP02 magic');
     }
   }
-  const kind = frame[6];
-  const mailboxTag = frame.subarray(7, 39);
+  const mailboxTag = frame.subarray(6, 38);
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-  const coarseTtlDay = view.getUint16(39, false);
-  const powNonce = view.getBigUint64(41, false);
-  const blindPass = frame.subarray(49, 81);
+  const coarseTtlDay = view.getUint16(38, false);
+  const powNonce = view.getBigUint64(40, false);
+  const blindPass = frame.subarray(48, 80);
   const isZeroPass = blindPass.every((b) => b === 0);
 
   return {
-    kind,
     mailboxTagHex: bytesToHex(mailboxTag),
     coarseTtlDay,
     powNonce,
@@ -472,4 +745,317 @@ export function verifyMerkleProof(address, claimHashHex, proof) {
     }
   }
   return bytesToHex(current) === proof.rootHex;
+}
+
+export function computeRelayAuthDigest(action, mailboxTagHex, tsMs, scope = '') {
+  const canonical = `FSMP-RELAY-AUTH-v2|${action}|${mailboxTagHex.toLowerCase()}|${String(tsMs)}|${scope}`;
+  return blake3(utf8(canonical));
+}
+
+export function verifyRelayAuthSignature({
+  pkHex,
+  tsMs,
+  sigHex,
+  action,
+  mailboxTagHex,
+  scope = '',
+  claimRecordsForTag = [],
+  nowMs = Date.now(),
+}) {
+  if (typeof pkHex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(pkHex)) return false;
+  if (typeof mailboxTagHex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(mailboxTagHex)) return false;
+  if (typeof sigHex !== 'string' || !/^[0-9a-fA-F]{128}$/.test(sigHex)) return false;
+  const tsNum = Number(tsMs);
+  if (!Number.isFinite(tsNum) || Math.abs(nowMs - tsNum) > 300_000) return false;
+
+  const normPk = pkHex.toLowerCase();
+  const normTag = mailboxTagHex.toLowerCase();
+  const pkBytes = hexToBytes(normPk);
+
+  if (Array.isArray(claimRecordsForTag) && claimRecordsForTag.length > 0) {
+    const ownsTag = claimRecordsForTag.some(
+      (r) => r?.claim?.ed25519PkHex?.toLowerCase() === normPk,
+    );
+    if (!ownsTag) return false;
+  } else {
+    const derivedTagHex = bytesToHex(blake3(concatBytes([utf8('FSMP-MBOX-TAG-v1'), pkBytes])));
+    if (derivedTagHex !== normTag) return false;
+  }
+
+  const digest = computeRelayAuthDigest(action, normTag, tsNum, scope);
+  try {
+    return ed25519.verify(hexToBytes(sigHex), digest, pkBytes);
+  } catch {
+    return false;
+  }
+}
+
+export function isPrivateOrLoopbackIp(ipRaw) {
+  if (typeof ipRaw !== 'string' || !ipRaw.trim()) return true;
+  let ip = ipRaw.trim().toLowerCase();
+  if (ip.startsWith('[') && ip.endsWith(']')) {
+    ip = ip.slice(1, -1);
+  }
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
+
+  if (ip.startsWith('::ffff:')) {
+    ip = ip.slice(7);
+  }
+
+  if (ip.includes('.') && !ip.includes(':')) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+
+  if (ip === '::' || ip === '::1') return true;
+  if (ip.startsWith('fc') || ip.startsWith('fd')) return true;
+  if (/^fe[89ab][0-9a-f]:/.test(ip) || ip.startsWith('fe80:')) return true;
+  return false;
+}
+
+// --- RFC 6962 Append-Only Key Transparency Log ---
+export const KT_EMPTY_ROOT = blake3(utf8('FSMP-KT-EMPTY-v1'));
+export const KT_EMPTY_ROOT_HEX = bytesToHex(KT_EMPTY_ROOT);
+
+function largestPow2Lt(n) {
+  let k = 1;
+  while (k * 2 < n) k *= 2;
+  return k;
+}
+
+export function computeKtLeafHash(entry) {
+  const canon = `FSMP-KT-LEAF-v1|${entry.entryType}|${entry.subject}|${entry.pkHex.toLowerCase()}|${entry.claimHashHex.toLowerCase()}|${entry.epoch}|${entry.timestampMs}`;
+  return blake3(concatBytes([new Uint8Array([0x00]), utf8(canon)]));
+}
+
+export function ktParentHash(left, right) {
+  return blake3(concatBytes([new Uint8Array([0x01]), left, right]));
+}
+
+export function computeKtTreeRoot(leaves, start = 0, end = leaves.length) {
+  const n = end - start;
+  if (n <= 0) return KT_EMPTY_ROOT;
+  if (n === 1) return leaves[start];
+  const k = largestPow2Lt(n);
+  return ktParentHash(
+    computeKtTreeRoot(leaves, start, start + k),
+    computeKtTreeRoot(leaves, start + k, end),
+  );
+}
+
+function ktPathSlice(m, leaves, start, end) {
+  const n = end - start;
+  if (n <= 1) return [];
+  const k = largestPow2Lt(n);
+  if (m < k) {
+    const sub = ktPathSlice(m, leaves, start, start + k);
+    sub.push(bytesToHex(computeKtTreeRoot(leaves, start + k, end)));
+    return sub;
+  }
+  const sub = ktPathSlice(m - k, leaves, start + k, end);
+  sub.push(bytesToHex(computeKtTreeRoot(leaves, start, start + k)));
+  return sub;
+}
+
+export function buildKtInclusionProof(leafIndex, leaves, entry) {
+  if (leafIndex < 0 || leafIndex >= leaves.length) {
+    throw new Error('KT leafIndex out of bounds');
+  }
+  return {
+    leafIndex,
+    treeSize: leaves.length,
+    leafHashHex: bytesToHex(leaves[leafIndex]),
+    auditPath: ktPathSlice(leafIndex, leaves, 0, leaves.length),
+    entry,
+  };
+}
+
+function ktConsistencySubproof(m, start, end, complete, leaves) {
+  const n = end - start;
+  if (m === n) {
+    return complete ? [] : [bytesToHex(computeKtTreeRoot(leaves, start, end))];
+  }
+  const k = largestPow2Lt(n);
+  if (m <= k) {
+    const sub = ktConsistencySubproof(m, start, start + k, complete, leaves);
+    sub.push(bytesToHex(computeKtTreeRoot(leaves, start + k, end)));
+    return sub;
+  }
+  const sub = ktConsistencySubproof(m - k, start + k, end, false, leaves);
+  sub.push(bytesToHex(computeKtTreeRoot(leaves, start, start + k)));
+  return sub;
+}
+
+export function buildKtConsistencyProof(oldSize, newSize, leaves) {
+  if (oldSize < 0 || newSize < oldSize || newSize > leaves.length) {
+    throw new Error('Invalid KT consistency proof range');
+  }
+  if (oldSize === 0 || oldSize === newSize) return [];
+  return ktConsistencySubproof(oldSize, 0, newSize, true, leaves);
+}
+
+export function signKtSth(treeSize, rootHex, timestampMs, ktPrivKey, ktPkHex) {
+  const normRoot = rootHex.toLowerCase();
+  const digest = blake3(utf8(`FSMP-KT-STH-v1|${treeSize}|${normRoot}|${timestampMs}`));
+  const sigHex = bytesToHex(ed25519.sign(digest, ktPrivKey));
+  return {
+    treeSize,
+    rootHex: normRoot,
+    timestampMs,
+    relayKtPkHex: ktPkHex.toLowerCase(),
+    sigHex,
+  };
+}
+
+export function verifyKtSth(sth) {
+  if (!sth || typeof sth !== 'object' || !Number.isInteger(sth.treeSize) || sth.treeSize < 0) {
+    throw new Error('Invalid STH');
+  }
+  const root = hexToBytes(sth.rootHex);
+  if (root.length !== 32) throw new Error('Invalid STH rootHex length');
+  if (sth.treeSize === 0 && bytesToHex(root) !== KT_EMPTY_ROOT_HEX) {
+    throw new Error('Empty KT tree root mismatch');
+  }
+  const digest = blake3(utf8(`FSMP-KT-STH-v1|${sth.treeSize}|${bytesToHex(root)}|${sth.timestampMs}`));
+  if (!ed25519.verify(hexToBytes(sth.sigHex), digest, hexToBytes(sth.relayKtPkHex))) {
+    throw new Error('Invalid STH Ed25519 signature');
+  }
+  return root;
+}
+
+function evalKtInclusion(m, n, leafHash, path) {
+  if (n === 1) {
+    if (m !== 0 || path.length !== 0) throw new Error('Invalid inclusion path base');
+    return leafHash;
+  }
+  if (path.length === 0) throw new Error('Truncated inclusion path');
+  const k = largestPow2Lt(n);
+  const last = path[path.length - 1];
+  const sub = path.slice(0, -1);
+  if (m < k) {
+    return ktParentHash(evalKtInclusion(m, k, leafHash, sub), last);
+  }
+  return ktParentHash(last, evalKtInclusion(m - k, n - k, leafHash, sub));
+}
+
+export function verifyKtInclusionProof(proof, sth) {
+  const sthRoot = verifyKtSth(sth);
+  if (sth.treeSize === 0 || proof.treeSize !== sth.treeSize || proof.leafIndex >= sth.treeSize) {
+    throw new Error('KT inclusion proof bounds mismatch');
+  }
+  const leafHash = computeKtLeafHash(proof.entry);
+  if (bytesToHex(leafHash) !== String(proof.leafHashHex).toLowerCase()) {
+    throw new Error('KT leaf hash mismatch');
+  }
+  const path = (proof.auditPath || []).map(hexToBytes);
+  const root = evalKtInclusion(proof.leafIndex, proof.treeSize, leafHash, path);
+  if (bytesToHex(root) !== bytesToHex(sthRoot)) {
+    throw new Error('KT inclusion proof root mismatch');
+  }
+  return true;
+}
+
+function evalKtConsistencySubproof(m, n, complete, oldRoot, proof) {
+  if (m === n) {
+    if (complete) {
+      if (proof.length !== 0) throw new Error('Unexpected trailing consistency proof nodes');
+      return [oldRoot, oldRoot];
+    }
+    if (proof.length !== 1) throw new Error('Expected single subtree hash');
+    return [proof[0], proof[0]];
+  }
+  if (proof.length === 0) throw new Error('Truncated consistency proof');
+  const k = largestPow2Lt(n);
+  const last = proof[proof.length - 1];
+  const sub = proof.slice(0, -1);
+  if (m <= k) {
+    const [compOld, leftNew] = evalKtConsistencySubproof(m, k, complete, oldRoot, sub);
+    return [compOld, ktParentHash(leftNew, last)];
+  }
+  const [rightOld, rightNew] = evalKtConsistencySubproof(m - k, n - k, false, oldRoot, sub);
+  return [ktParentHash(last, rightOld), ktParentHash(last, rightNew)];
+}
+
+export function verifyKtConsistencyProof(oldSize, newSize, oldRootHex, newRootHex, proofHex) {
+  const oldRoot = hexToBytes(oldRootHex);
+  const newRoot = hexToBytes(newRootHex);
+  if (oldSize > newSize) throw new Error('KT rollback detected');
+  if (oldSize === 0) {
+    if ((proofHex || []).length !== 0) throw new Error('Expected empty proof for empty oldSize');
+    return true;
+  }
+  if (oldSize === newSize) {
+    if ((proofHex || []).length !== 0 || bytesToHex(oldRoot) !== bytesToHex(newRoot)) {
+      throw new Error('KT split-view mismatch');
+    }
+    return true;
+  }
+  const proof = (proofHex || []).map(hexToBytes);
+  const [compOld, compNew] = evalKtConsistencySubproof(oldSize, newSize, true, oldRoot, proof);
+  if (bytesToHex(compOld) !== bytesToHex(oldRoot) || bytesToHex(compNew) !== bytesToHex(newRoot)) {
+    throw new Error('KT consistency proof failed append-only invariant');
+  }
+  return true;
+}
+
+export function computePrekeyDigest(mailboxTagHex, prekeyId, kind, x25519PkHex, mlkem768PkHex, expiresAtMs) {
+  const canon = `FSMP-PREKEY-v1|${mailboxTagHex.toLowerCase()}|${prekeyId}|${kind}|${x25519PkHex.toLowerCase()}|${mlkem768PkHex.toLowerCase()}|${expiresAtMs}`;
+  return blake3(utf8(canon));
+}
+
+export function verifyPrekeyRecord(rec, mailboxTagHex, claimRecordsForTag, nowMs = Date.now()) {
+  if (!rec || typeof rec !== 'object') throw new Error('Invalid prekey record');
+  const prekeyId = Number(rec.prekeyId);
+  if (!Number.isInteger(prekeyId) || prekeyId < 0) throw new Error('Invalid prekeyId');
+  if (rec.kind !== 'signed' && rec.kind !== 'one-time') throw new Error('Invalid prekey kind');
+  const xPk = hexToBytes(rec.x25519PkHex);
+  const mlPk = hexToBytes(rec.mlkem768PkHex);
+  const sig = hexToBytes(rec.sigHex);
+  if (xPk.length !== 32 || mlPk.length !== 1184 || sig.length !== 64) {
+    throw new Error('Invalid prekey key or signature length');
+  }
+  const expiresAtMs = Number(rec.expiresAtMs);
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+    throw new Error('Prekey has expired');
+  }
+  if (!Array.isArray(claimRecordsForTag) || claimRecordsForTag.length === 0) {
+    throw new Error('Mailbox claim not found for prekey verification');
+  }
+  const digest = computePrekeyDigest(
+    mailboxTagHex,
+    prekeyId,
+    rec.kind,
+    bytesToHex(xPk),
+    bytesToHex(mlPk),
+    expiresAtMs,
+  );
+  const validOwner = claimRecordsForTag.some((r) => {
+    try {
+      return ed25519.verify(sig, digest, hexToBytes(r.claim.ed25519PkHex));
+    } catch {
+      return false;
+    }
+  });
+  if (!validOwner) {
+    throw new Error('Prekey Ed25519 signature invalid for mailbox owner');
+  }
+  return {
+    prekeyId,
+    kind: rec.kind,
+    x25519PkHex: bytesToHex(xPk),
+    mlkem768PkHex: bytesToHex(mlPk),
+    createdAtMs: Number(rec.createdAtMs || nowMs),
+    expiresAtMs,
+    sigHex: bytesToHex(sig),
+  };
 }

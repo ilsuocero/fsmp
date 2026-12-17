@@ -20,6 +20,8 @@ pub enum RecoveryError {
     InvalidQuestionSet(String),
     #[error("fewer than 3 answers matched the USB recovery commitment")]
     RecoveryAnswersMismatch,
+    #[error("invalid Shamir share file: {0}")]
+    InvalidShareFile(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +45,177 @@ pub struct OrgShamirShareFile {
     pub threshold: u8,
     pub total: u8,
     pub share: VerifiableShare,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SovereignShamirShareFile {
+    pub format: String,
+    pub scope: String,
+    pub target: String,
+    #[serde(default)]
+    pub relay_urls: Vec<String>,
+    pub share_index: u8,
+    pub threshold: u8,
+    pub total: u8,
+    pub share: VerifiableShare,
+}
+
+fn sanitize_share_filename_part(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace("p:", "")
+        .replace("o:", "");
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "sovereign".to_string()
+    } else {
+        out
+    }
+}
+
+/// Exports a high-entropy M-of-N Shamir recovery kit (`fsmp-shamir-share-v2`) unified for `p:` and `o:`.
+pub fn export_shamir_share_kit(
+    scope: &str,
+    target: &str,
+    secret: &[u8; 32],
+    relay_urls: Vec<String>,
+    threshold: u8,
+    total: u8,
+) -> Result<Vec<(String, SovereignShamirShareFile)>, RecoveryError> {
+    let clean_scope = scope.trim().to_ascii_lowercase();
+    if !matches!(clean_scope.as_str(), "personal" | "org-root" | "org-mailbox") {
+        return Err(RecoveryError::InvalidShareFile(format!(
+            "unsupported share scope '{scope}'"
+        )));
+    }
+    let clean_target = target.trim().to_ascii_lowercase();
+    if clean_target.is_empty() {
+        return Err(RecoveryError::InvalidShareFile(
+            "target cannot be empty".to_string(),
+        ));
+    }
+    let clean_relays: Vec<String> = relay_urls
+        .into_iter()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+
+    let shares = split_secret(secret, threshold, total)?;
+    let prefix = sanitize_share_filename_part(&clean_target);
+    let mut out = Vec::with_capacity(shares.len());
+    for share in shares {
+        let filename = format!("{prefix}-share-{}-of-{total}.fsmp-share", share.index);
+        let file = SovereignShamirShareFile {
+            format: "fsmp-shamir-share-v2".to_string(),
+            scope: clean_scope.clone(),
+            target: clean_target.clone(),
+            relay_urls: clean_relays.clone(),
+            share_index: share.index,
+            threshold: share.threshold,
+            total: share.total,
+            share,
+        };
+        out.push((filename, file));
+    }
+    Ok(out)
+}
+
+/// Parses either `fsmp-shamir-share-v2` or legacy `fsmp-org-shamir-share-v1` JSON into a unified share file.
+pub fn parse_any_shamir_share_json(raw: &str) -> Result<SovereignShamirShareFile, RecoveryError> {
+    let val: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| RecoveryError::InvalidShareFile(format!("invalid JSON: {e}")))?;
+    let format = val
+        .get("format")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if format == "fsmp-shamir-share-v2" {
+        let parsed: SovereignShamirShareFile = serde_json::from_value(val)
+            .map_err(|e| RecoveryError::InvalidShareFile(e.to_string()))?;
+        if parsed.target.trim().is_empty() || parsed.scope.trim().is_empty() {
+            return Err(RecoveryError::InvalidShareFile(
+                "missing target or scope in v2 share".to_string(),
+            ));
+        }
+        return Ok(parsed);
+    }
+    if format == "fsmp-org-shamir-share-v1" {
+        let legacy: OrgShamirShareFile = serde_json::from_value(val)
+            .map_err(|e| RecoveryError::InvalidShareFile(e.to_string()))?;
+        let target = legacy.org.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return Err(RecoveryError::InvalidShareFile(
+                "missing org in v1 share".to_string(),
+            ));
+        }
+        let relay = legacy.relay_url.trim().trim_end_matches('/').to_string();
+        return Ok(SovereignShamirShareFile {
+            format: "fsmp-shamir-share-v2".to_string(),
+            scope: "org-root".to_string(),
+            target,
+            relay_urls: if relay.is_empty() {
+                Vec::new()
+            } else {
+                vec![relay]
+            },
+            share_index: legacy.share_index,
+            threshold: legacy.threshold,
+            total: legacy.total,
+            share: legacy.share,
+        });
+    }
+    Err(RecoveryError::InvalidShareFile(format!(
+        "unsupported share format '{format}'"
+    )))
+}
+
+/// Recovers `(target, relay_urls, 32-byte secret)` from a set of unified Shamir share files.
+pub fn recover_from_shamir_share_files(
+    files: &[SovereignShamirShareFile],
+) -> Result<(String, Vec<String>, [u8; 32]), RecoveryError> {
+    if files.is_empty() {
+        return Err(RecoveryError::InsufficientShares { need: 1, got: 0 });
+    }
+    let first_target = files[0].target.trim().to_ascii_lowercase();
+    let first_scope = files[0].scope.trim().to_ascii_lowercase();
+    if first_target.is_empty() || first_scope.is_empty() {
+        return Err(RecoveryError::InvalidShareFile(
+            "share file missing target/scope".to_string(),
+        ));
+    }
+
+    let mut shares = Vec::with_capacity(files.len());
+    let mut relays = Vec::new();
+    for f in files {
+        if f.target.trim().to_ascii_lowercase() != first_target
+            || f.scope.trim().to_ascii_lowercase() != first_scope
+        {
+            return Err(RecoveryError::InvalidShareFile(
+                "mismatched target or scope across share files".to_string(),
+            ));
+        }
+        for r in &f.relay_urls {
+            let clean = r.trim().trim_end_matches('/').to_string();
+            if !clean.is_empty() && !relays.contains(&clean) {
+                relays.push(clean);
+            }
+        }
+        shares.push(f.share.clone());
+    }
+
+    let recovered = recover_secret(&shares)?;
+    let seed: [u8; 32] = recovered
+        .try_into()
+        .map_err(|_| RecoveryError::InvalidShareFile("recovered secret must be 32 bytes".to_string()))?;
+    Ok((first_target, relays, seed))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +302,7 @@ pub fn derive_usb_qa_mask(salt: &[u8; 16], slot_index: u8, normalized_answer: &s
 }
 
 /// Creates a 3-of-5 single-USB 5-question recovery vault for a personal (`p:`) mailbox.
+#[deprecated(note = "Deprecated in v0.7.0 due to OSINT risk; use 3-of-5 SovereignShamirShareFile kit")]
 pub fn create_personal_usb_recovery(
     address: &str,
     master_seed: &[u8; 32],
@@ -196,6 +370,7 @@ pub fn create_personal_usb_recovery(
 }
 
 /// Recovers a 32-byte personal master seed when at least 3 of the 5 answers match.
+#[deprecated(note = "Deprecated in v0.7.0 due to OSINT risk; use 3-of-5 SovereignShamirShareFile kit")]
 pub fn recover_personal_usb_recovery(
     vault: &PersonalUsbRecoveryFile,
     answers: &[UsbAnswerInput],
@@ -475,6 +650,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn normalizes_answers_and_recovers_3_of_5_personal_usb_vault() {
         assert_eq!(normalize_recovery_answer("02-123 456"), "02123456");
         assert_eq!(normalize_recovery_answer("Città Studi, 12!"), "cittastudi12");
@@ -558,5 +734,53 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, RecoveryError::RecoveryAnswersMismatch));
+    }
+
+    #[test]
+    fn exports_and_recovers_unified_shamir_kit_for_personal_and_org() {
+        let personal_seed = [0x5Cu8; 32];
+        let personal_kit = export_shamir_share_kit(
+            "personal",
+            "p:roby.mantega",
+            &personal_seed,
+            vec!["https://fsmp.narrasite.com/".to_string()],
+            3,
+            5,
+        )
+        .unwrap();
+        assert_eq!(personal_kit.len(), 5);
+        assert_eq!(personal_kit[0].0, "roby.mantega-share-1-of-5.fsmp-share");
+
+        let subset = vec![
+            personal_kit[0].1.clone(),
+            personal_kit[2].1.clone(),
+            personal_kit[4].1.clone(),
+        ];
+        let (target, relays, recovered) = recover_from_shamir_share_files(&subset).unwrap();
+        assert_eq!(target, "p:roby.mantega");
+        assert_eq!(relays, vec!["https://fsmp.narrasite.com".to_string()]);
+        assert_eq!(recovered, personal_seed);
+
+        // Legacy v1 org share file seamlessly upgrades via parse_any_shamir_share_json
+        let org_seed = [0x9Au8; 32];
+        let org_shares = split_secret(&org_seed, 3, 5).unwrap();
+        let legacy_files: Vec<SovereignShamirShareFile> = org_shares[..3]
+            .iter()
+            .map(|s| {
+                let v1 = OrgShamirShareFile {
+                    format: "fsmp-org-shamir-share-v1".to_string(),
+                    org: "narrasite".to_string(),
+                    relay_url: "https://fsmp.narrasite.com".to_string(),
+                    share_index: s.index,
+                    threshold: s.threshold,
+                    total: s.total,
+                    share: s.clone(),
+                };
+                parse_any_shamir_share_json(&serde_json::to_string(&v1).unwrap()).unwrap()
+            })
+            .collect();
+        let (org_target, _, org_rec) = recover_from_shamir_share_files(&legacy_files).unwrap();
+        assert_eq!(org_target, "narrasite");
+        assert_eq!(org_rec, org_seed);
     }
 }

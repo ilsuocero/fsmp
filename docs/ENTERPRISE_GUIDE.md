@@ -1,44 +1,42 @@
-# FSMP Enterprise Organization & Server Guide
+# FSMP Enterprise Organization & Server Guide (`v0.7.0`)
 
-> How to deploy an enterprise Zero-Knowledge relay, anchor your organization's cryptographic root authority (`K_org_root`), and provision employee mailboxes (`o:<user>@<org>`) without giving any server access to plaintext email.
+> How to deploy one or more Zero-Knowledge relays, anchor your organization's sovereign root key (`K_org_root`), optionally bind your DNS domain, issue bounded employee mailboxes (`cert2:` / `invite2:`), and revoke compromised credentials without ever exposing plaintext email to servers.
 >
-> See also **[MAILBOX_WORKFLOWS.md](MAILBOX_WORKFLOWS.md)** for the full visual workflows (browser `/org` admin portal, two-actor `.fsmp-invite` vouchers, `.fsmpid` backups, and house-fire recovery).
+> See also **[MAILBOX_WORKFLOWS.md](MAILBOX_WORKFLOWS.md)** for visual workflows and unified `3-of-5` Shamir `.fsmp-share` recovery.
 
 ---
 
-## 1. How an FSMP "Enterprise Server" Works
+## 1. How FSMP Enterprise Infrastructure Works
 
-Unlike legacy Exchange, Postfix, or Dovecot servers, an FSMP enterprise node **never holds plaintext emails, IMAP folders, or employee decryption keys**. It splits responsibility across two planes:
+Unlike legacy Exchange, Postfix, or Dovecot servers, an FSMP enterprise relay **never holds plaintext emails, IMAP folders, or employee decryption keys**:
 
-1. **Public/Private Enterprise Blind ZK-Relay (`server-node`):**
-   - Guarantees 24/7 availability for incoming `4096`-byte `X-Wing` frames (`X25519 + ML-KEM-768`) and `256 KiB` PADMÉ attachment blobs.
-   - Federates with the public FSMP testnet (e.g. `https://fsmp.narrasite.com`) via `POST /api/v1/peers/announce`.
-   - Even if compromised at the OS level, an attacker sees only random-padded `4096 B` ciphertext frames and content-addressed `BLAKE3` chunks.
-2. **Cryptographic Root Authority (`K_org_root` + `FSMP-ORG-CERT-v1`):**
-   - Held **offline** (and split via 3-of-5 Shamir Secret Sharing by default in `fsmp-org init`).
-   - Anchored on the ledger via `OrgRootClaim` (`POST /api/v1/ledger/org-claim`, `FSMP-ORG-ROOT-v1`).
-   - **Once `<org>` is claimed, all relays reject (`403 Forbidden`) any `o:<handle>@<org>` mailbox registration unless it carries a valid `Ed25519` delegation certificate signed by `K_org_root`.**
+1. **Blind ZK-Relay (`server-node` on Node.js 22+ SQLite WAL):**
+   - Parks `4096`-byte `FSMP02` encrypted frames (`priority` & `pow` queues) only when direct P2P and zero-disk live cut-through are unavailable, deleting parked frames immediately upon recipient ACK (`/api/v1/relay/ack`).
+   - Can operate simultaneously as a public community relay and an enterprise domain host (`POST /api/v1/peers/announce`).
+   - **High Availability & Sovereign Resurrection:** Because authority flows from `K_org_root` (offline / `3-of-5` `.fsmp-share` kit) rather than server-bound secrets, an administrator can spin up secondary relays (`fsmp2.example.com`) for redundancy or recover the entire organization on new hardware using their offline keys.
+2. **Cryptographic Root Authority (`K_org_root` + Bounded Delegations):**
+   - Anchored via `OrgRootClaim` (`POST /api/v1/ledger/org-claim`, `FSMP-ORG-ROOT-v1`) in the RFC 6962 Key Transparency Log (`kt_log`).
+   - Relays reject (`403 Forbidden`) any `o:<handle>@<org>` registration lacking a valid, unexpired, unrevoked delegation (`cert2:` or `invite2:` signed by `K_org_root`).
 
 ---
 
 ## 2. Step 1 — Deploy or Scale Your Enterprise ZK-Relay
 
-Follow [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md) to run `server-node` behind Nginx + Let's Encrypt TLS (`access_log off`).
-
-For enterprise attachment workloads (`25 MiB` real limit per message = `100` chunks of `256 KiB`), configure capacity in `server-node/deploy/ecosystem.config.cjs`:
+`server-node` requires **Node.js >= 22.5.0** (for built-in `node:sqlite` WAL storage). Follow [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md) to deploy behind Nginx + Let's Encrypt TLS (`access_log off`).
 
 | Environment Variable | Default | Recommended Enterprise (`16 GiB`) | Purpose |
 | :--- | :--- | :--- | :--- |
-| `FSMP_MAX_BLOBS` | `8192` (`2 GiB`) | **`65536`** (`16 GiB`) | Uniform `256 KiB` attachment chunk quota |
-| `FSMP_MAX_FRAMES_PER_MAILBOX` | `2000` | **`10000`** | Max queued encrypted `4096 B` frames per mailbox |
-| `FSMP_BLOB_TTL_DAYS` | `14` | `14`–`30` | Automatic encrypted chunk garbage collection |
+| `FSMP_MAX_BLOBS` | `8192` (`2 GiB`) | **`65536`** (`16 GiB`) | Uniform `256 KiB` attachment chunk quota (with per-uploader caps) |
+| `FSMP_MAX_FRAMES_PER_MAILBOX` | `2000` | **`10000`** | Max `priority` encrypted `4096 B` frames per mailbox |
+| `FSMP_MAX_POW_FRAMES_PER_MAILBOX` | `256` | `256`–`512` | Isolated `pow` lane cap protecting against cold-contact flooding |
+| `FSMP_BLOB_TTL_DAYS` | `14` | `14`–`30` | Maximum encrypted chunk TTL (clamped to `30` days) |
 | `FSMP_POW_BITS` / `FSMP_STAMP_BITS` | `14` / `12` | `14` / `12` | Claim ledger & anti-spam PoW difficulty (`OrgRootClaim` uses `FSMP_POW_BITS + 2`) |
 
 ---
 
-## 3. Step 2 — Found Your Organization (`fsmp-org init`)
+## 3. Step 2 — Found Your Organization (`fsmp-org init` or `/org`)
 
-Run `fsmp-org` (built alongside `fsmpd` or inside the Docker image) on a trusted admin machine. Keep the generated JSON vault (`chmod 0600`) **strictly outside any Git repository**:
+Run `fsmp-org` on a trusted admin machine (keeping vault files `chmod 0600` strictly outside any Git repository), or use the browser-local `https://<relay>/org` portal:
 
 ```bash
 mkdir -p ~/.config/fsmp-orgs/acme && chmod 700 ~/.config/fsmp-orgs/acme
@@ -53,40 +51,54 @@ docker run --rm --user "$(id -u):$(id -g)" \
     --policy model-a
 ```
 
-This creates `/orgs/org-root-vault.json` containing `orgRootSeedHex`, its `3-of-5` Shamir shares, and submits the PoW-mined `OrgRootClaim` to `POST /api/v1/ledger/org-claim`. Verify anytime via:
+Verify the organization and its Key Transparency inclusion proof anytime:
 
 ```bash
 curl -s https://fsmp.narrasite.com/api/v1/ledger/org/acme
+curl -s https://fsmp.narrasite.com/api/v1/kt/sth
 ```
 
 ---
 
-## 4. Step 3 — Issue Employee & Role Mailboxes (`fsmp-org issue`)
+## 4. Step 3 — Optional Dual-Tier Domain Anchoring (`dns-verified`)
 
-### Mode A: Strict Zero-Knowledge Onboarding (`--mailbox-pubkey-hex`)
-The employee generates their own `256`-bit seed locally on their PC/Android device and gives the admin **only their public `Ed25519` key** (`ed25519PkHex`). The organization never learns the employee's private decryption keys:
+Organizations can optionally bind a DNS domain (e.g., `acme.com` for `#acme`) to upgrade `anchorTier` from `"sovereign-pow"` to `"dns-verified"`:
+
+1. Host a JSON document at `https://<domain>/.well-known/fsmp-org.json` containing `{ "org": "acme", "orgRootPkHex": "<64-hex>" }`.
+2. Publish a DNS TXT record at `_fsmp-org.<domain>` containing `v=fsmp1; org=acme; pk=<orgRootPkHex>`.
+3. Trigger verification signed by `K_org_root` (`FSMP-ORG-DNS-v1`) via `POST /api/v1/ledger/org-verify-dns` (or the `/org` portal).
+
+---
+
+## 5. Step 4 — Issue Bounded Employee & Role Mailboxes (`fsmp-org issue`)
+
+All new issuances default to bounded `cert2:` / `invite2:` delegations carrying explicit expiration (`--ttl-days`, default `365` days) and maximum epoch (`--max-epoch`) limits:
+
+### Mode A: Strict Zero-Knowledge Onboarding (`--mailbox-pubkey-hex` or `.fsmp-invite`)
+The employee generates their own 256-bit seed locally and shares only `ed25519PkHex` (or redeems a bounded `.fsmp-invite` from `/org`):
 
 ```bash
 fsmp-org issue \
   --vault ~/.config/fsmp-orgs/acme/org-root-vault.json \
   --handle alice \
-  --mailbox-pubkey-hex <EMPLOYEE_64_HEX_PUBKEY>
+  --mailbox-pubkey-hex <EMPLOYEE_64_HEX_PUBKEY> \
+  --ttl-days 365 \
+  --max-epoch 10
 ```
 
 ### Mode B: Managed Role Provisioning (e.g., `o:info@acme`, `o:support@acme`)
-Omit `--mailbox-pubkey-hex` to generate a dedicated `256`-bit mailbox seed and delegation cert (`FSMP_ORG_CERT`) saved securely with `0600` permissions:
+Omit `--mailbox-pubkey-hex` to generate a dedicated seed + bounded `cert2:` string saved with `0600` permissions:
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" \
-  -v ~/.config/fsmp-orgs/acme:/orgs \
-  newemail-bob-acme:latest \
-  fsmp-org issue \
-    --vault /orgs/org-root-vault.json \
-    --handle info \
-    --out /orgs/info.json
+fsmp-org issue \
+  --vault ~/.config/fsmp-orgs/acme/org-root-vault.json \
+  --handle info \
+  --ttl-days 365 \
+  --max-epoch 10 \
+  --out /orgs/info.json
 ```
 
-Pass the issued credentials to a dedicated `fsmpd` container (or enter `FSMP_ORG_CERT` directly in **FSMP Bridge** on Android `v0.5.0-alpha+`):
+Start a dedicated or multi-account `fsmpd` instance (recommended: encrypted `.fsmpid` import with `FSMP_CERT_FILE` + `FSMP_CERT_PASSPHRASE` and a strong `FSMP_LOCAL_PASSWORD`):
 
 ```yaml
 environment:
@@ -94,21 +106,28 @@ environment:
   FSMP_SELF_SYNC_SEED_HEX: "<mailboxSeedHex from info.json>"
   FSMP_ORG_CERT: "<fsmpOrgCert from info.json>"
   FSMP_RELAY_URL: "https://fsmp.narrasite.com"
-  FSMP_ORG_POLICY: "model-a" # or "model-b" for 2-of-3 legal compliance escrow
+  FSMP_ORG_POLICY: "model-a" # or declared "model-b:<threshold>-of-3:<escrow_pk_hex>"
   FSMP_CLAIM_EPOCH: "1"
 ```
 
 ---
 
-## 5. Rotating Role Keys & Offboarding
+## 6. Revocation & Key Rotation (`fsmp-org revoke`)
 
-When rotating custody of a shared organizational address (e.g. `o:support@acme`), issue a new seed and cert with `fsmp-org issue`, increment `FSMP_CLAIM_EPOCH` (`epoch > previous`), and restart that `fsmpd` instance. The relay verifies the valid `K_org_root` delegation signature (`FSMP-ORG-CERT-v1`) and updates the Merkle tree to the new keypair while cutting off the old device.
+To offboard an employee or cut off a leaked mailbox credential immediately:
+
+```bash
+fsmp-org revoke \
+  --vault ~/.config/fsmp-orgs/acme/org-root-vault.json \
+  --handle alice \
+  --min-valid-epoch 2 \
+  --reason "offboarded"
+```
+
+This signs an `OrgMailboxRevocation` (`FSMP-ORG-REVOKE-v1`) submitted to `POST /api/v1/ledger/org-revoke` (also available in `/org`), immediately evicting older claims on the relay ledger, recording the revocation in `kt_log`, and blocking prior `cert2:` / `invite2:` tokens below `minValidEpoch`.
 
 ---
 
-## 6. Connecting Thunderbird & Gmail for Android
+## 7. Connecting MUAs (Single or Multi-Account `fsmpd`)
 
-For every provisioned organizational mailbox, connect any standard MUA to the `fsmpd` loopback ports:
-- **Email / Login Address:** `<handle>@<org>.o.fsmp` (e.g., `info@acme.o.fsmp`)
-- **Incoming (IMAP):** `127.0.0.1`, security `None`, password `fsmp` (or any local non-empty string)
-- **Outgoing (SMTP):** `127.0.0.1`, security `None`, `PLAIN`/`LOGIN`
+A single `fsmpd` daemon can host personal (`p:`) and multiple organizational (`o:`) mailboxes concurrently via `accounts.json` / `POST /api/accounts`. Connect Thunderbird or Android MUAs to `127.0.0.1:1143` (IMAP) and `127.0.0.1:1025` (SMTP) using each account's bridge address (`info@acme.o.fsmp`) and its unique CSPRNG `localPassword` (`PLAIN` auth on both IMAP and SMTP).

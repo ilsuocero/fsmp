@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import test from 'node:test';
 import { ed25519 } from '@noble/curves/ed25519';
+import WebSocket from 'ws';
 import {
   BLOB_CHUNK_SIZE,
   FRAME_MAGIC,
@@ -15,14 +16,33 @@ import {
   computeClaimHash,
   computeFrameStampHash,
   computeInviteBindCanonical,
+  computeInviteBindV2Canonical,
   computeOrgCertCanonical,
+  computeOrgCertV2Canonical,
   computeOrgInviteCanonical,
+  computeOrgInviteV2Canonical,
   computeOrgRootHash,
+  computePrekeyDigest,
+  computeRelayAuthDigest,
+  concatBytes,
   hasLeadingZeroBits,
   utf8,
+  verifyKtConsistencyProof,
+  verifyKtInclusionProof,
+  verifyKtSth,
   verifyMerkleProof,
 } from '../src/crypto.js';
 import { createFsmpRelayServer } from '../src/server.js';
+
+function relayAuthHeaders(priv, ed25519PkHex, action, mailboxTagHex, scope = '', tsMs = Date.now()) {
+  const digest = computeRelayAuthDigest(action, mailboxTagHex, tsMs, scope);
+  const sigHex = bytesToHex(ed25519.sign(digest, priv));
+  return {
+    'X-FSMP-Auth-Pk': ed25519PkHex,
+    'X-FSMP-Auth-Ts': String(tsMs),
+    'X-FSMP-Auth-Sig': sigHex,
+  };
+}
 
 function mineOrgClaim(org, powBits, defaultPolicyTag = 'model-a') {
   const priv = ed25519.utils.randomPrivateKey();
@@ -54,7 +74,7 @@ function mineClaim(address, powBits, orgSigner = null) {
   const ed25519PkHex = bytesToHex(edPk);
   const xPk = crypto.randomBytes(32);
   const mlPk = crypto.randomBytes(1184);
-  const mailboxTag = blake3(utf8(`box:${address}`));
+  const mailboxTag = blake3(concatBytes([utf8('FSMP-MBOX-TAG-v1'), edPk]));
 
   const base = {
     address,
@@ -89,32 +109,33 @@ function mineClaim(address, powBits, orgSigner = null) {
       }
       return {
         priv,
+        ed25519PkHex,
         mailboxTag,
+        mailboxTagHex: bytesToHex(mailboxTag),
         claim,
       };
     }
   }
 }
 
-function buildFrame({ kind, mailboxTag, blindPass, payloadText, stampBits }) {
+function buildFrame({ mailboxTag, blindPass, payloadText, stampBits }) {
   const frame = new Uint8Array(FRAME_SIZE);
   frame.set(FRAME_MAGIC, 0);
-  frame[6] = kind;
-  frame.set(mailboxTag, 7);
+  frame.set(mailboxTag, 6);
   const view = new DataView(frame.buffer);
-  view.setUint16(39, Math.floor(Date.now() / 86_400_000) + 14, false);
+  view.setUint16(38, Math.floor(Date.now() / 86_400_000) + 14, false);
   if (blindPass) {
-    frame.set(blindPass, 49);
+    frame.set(blindPass, 48);
   }
   const secretBytes = utf8(payloadText);
-  // Fill payload with random noise + embedded test ciphertext bytes
-  frame.set(crypto.randomBytes(FRAME_SIZE - 81), 81);
-  view.setUint16(81, secretBytes.length, false);
-  frame.set(secretBytes, 83);
+  // Fill opaque region [80..4096] with random noise + embedded test ciphertext bytes
+  frame.set(crypto.randomBytes(FRAME_SIZE - 80), 80);
+  view.setUint16(80, secretBytes.length, false);
+  frame.set(secretBytes, 82);
 
   if (stampBits > 0) {
     for (let nonce = 0n; ; nonce++) {
-      view.setBigUint64(41, nonce, false);
+      view.setBigUint64(40, nonce, false);
       const stamp = computeFrameStampHash(frame);
       if (hasLeadingZeroBits(stamp, stampBits)) break;
     }
@@ -237,7 +258,6 @@ test('FSMP Relay: PoW claim, Merkle proof, 16-bit bucket, 4096B frames, blind pa
 
     // 4. Reject 4096-byte frame without PoW or Blind Pass
     const badPowFrame = buildFrame({
-      kind: 0x01,
       mailboxTag: bob.mailboxTag,
       payloadText: 'ciphertext-only',
       stampBits: 0,
@@ -250,7 +270,6 @@ test('FSMP Relay: PoW claim, Merkle proof, 16-bit bucket, 4096B frames, blind pa
 
     // 5. Accept 4096-byte frame with valid Micro-PoW
     const goodFrame = buildFrame({
-      kind: 0x01,
       mailboxTag: bob.mailboxTag,
       payloadText: 'opaque-sealed-payload',
       stampBits: 10,
@@ -261,10 +280,9 @@ test('FSMP Relay: PoW claim, Merkle proof, 16-bit bucket, 4096B frames, blind pa
     });
     assert.equal(goodRes.status, 202);
 
-    // 6. Cover traffic 0xFF passes PoW but is not queued in mailbox
+    // 6. Cover traffic uses unlinkable decoy tag and is indistinguishable from real mail on the wire
     const coverFrame = buildFrame({
-      kind: 0xff,
-      mailboxTag: bob.mailboxTag,
+      mailboxTag: blake3(utf8('unlinkable-decoy-cover-tag')),
       payloadText: 'dummy-cover',
       stampBits: 10,
     });
@@ -274,23 +292,26 @@ test('FSMP Relay: PoW claim, Merkle proof, 16-bit bucket, 4096B frames, blind pa
     });
     assert.equal(coverRes.status, 202);
     const coverJson = await coverRes.json();
-    assert.equal(coverJson.coverTraffic, true);
+    assert.equal(coverJson.accepted, true);
+    assert.equal('coverTraffic' in coverJson, false);
 
-    // 7. Single-use Blind Contact Pass bypasses PoW once, then fails on replay
+    // 7. Authenticated single-use Blind Contact Pass bypasses PoW once, then fails on replay
     const passToken = crypto.randomBytes(32);
     const passCommitHex = bytesToHex(blake3(passToken));
     const regPass = await fetch(`${baseUrl}/api/v1/passes/register`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...relayAuthHeaders(bob.priv, bob.ed25519PkHex, 'passes_register', bob.mailboxTagHex, bytesToHex(blake3(utf8(passCommitHex)))),
+      },
       body: JSON.stringify({
-        mailboxTagHex: bytesToHex(bob.mailboxTag),
+        mailboxTagHex: bob.mailboxTagHex,
         commitmentsHex: [passCommitHex],
       }),
     });
     assert.equal(regPass.status, 200);
 
     const passFrame = buildFrame({
-      kind: 0x01,
       mailboxTag: bob.mailboxTag,
       blindPass: passToken,
       payloadText: 'instant-pass-delivery',
@@ -308,8 +329,11 @@ test('FSMP Relay: PoW claim, Merkle proof, 16-bit bucket, 4096B frames, blind pa
     });
     assert.equal(passReplay.status, 402);
 
-    // 8. Pull mailbox confirms exactly 2 real frames queued (cover traffic discarded)
-    const pullRes = await fetch(`${baseUrl}/api/v1/relay/pull/${bytesToHex(bob.mailboxTag)}`);
+    // 8. Authenticated pull mailbox confirms exactly 2 real frames queued (cover decoy tag isolated)
+    const pullRes = await fetch(`${baseUrl}/api/v1/relay/pull/${bob.mailboxTagHex}`, {
+      headers: relayAuthHeaders(bob.priv, bob.ed25519PkHex, 'relay_pull', bob.mailboxTagHex, '0'),
+    });
+    assert.equal(pullRes.status, 200);
     const pullJson = await pullRes.json();
     assert.equal(pullJson.frames.length, 2);
 
@@ -333,10 +357,10 @@ test('FSMP Relay: PoW claim, Merkle proof, 16-bit bucket, 4096B frames, blind pa
     assert.equal(downloaded.length, BLOB_CHUNK_SIZE);
     assert.equal(Buffer.compare(blob, downloaded), 0);
 
-    // 10. Verify Zero-Knowledge invariant in storage state.json
-    const stateRaw = fs.readFileSync(path.join(tmpDir, 'state.json'), 'utf8');
-    assert.equal(stateRaw.includes('opaque-sealed-payload'), false);
-    assert.equal(stateRaw.includes('instant-pass-delivery'), false);
+    // 10. Verify Zero-Knowledge invariant in SQLite database (zero plaintext leaks)
+    const dbRaw = fs.readFileSync(path.join(tmpDir, 'relay.sqlite'));
+    assert.equal(dbRaw.includes(Buffer.from('opaque-sealed-payload')), false);
+    assert.equal(dbRaw.includes(Buffer.from('instant-pass-delivery')), false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -352,6 +376,7 @@ test('FSMP Relay Federation: multi-relay ledger gossip & TTL/quota garbage colle
     claimPowBits: 10,
     stampPowBits: 10,
     maxFramesPerMailbox: 2,
+    allowPrivatePeers: true,
   });
   await new Promise((resolve) => relayA.server.listen(0, '127.0.0.1', resolve));
   const urlA = `http://127.0.0.1:${relayA.server.address().port}`;
@@ -361,6 +386,7 @@ test('FSMP Relay Federation: multi-relay ledger gossip & TTL/quota garbage colle
     claimPowBits: 10,
     stampPowBits: 10,
     peers: [urlA],
+    allowPrivatePeers: true,
   });
   await new Promise((resolve) => relayB.server.listen(0, '127.0.0.1', resolve));
   const urlB = `http://127.0.0.1:${relayB.server.address().port}`;
@@ -395,7 +421,6 @@ test('FSMP Relay Federation: multi-relay ledger gossip & TTL/quota garbage colle
     // Verify maxFramesPerMailbox=2 caps queue and deletes evicted .bin file
     for (let i = 1; i <= 3; i++) {
       const f = buildFrame({
-        kind: 0x01,
         mailboxTag: carol.mailboxTag,
         payloadText: `msg-${i}`,
         stampBits: 10,
@@ -404,7 +429,9 @@ test('FSMP Relay Federation: multi-relay ledger gossip & TTL/quota garbage colle
       assert.equal(r.status, 202);
     }
     const pullAfterCap = await (
-      await fetch(`${urlA}/api/v1/relay/pull/${bytesToHex(carol.mailboxTag)}`)
+      await fetch(`${urlA}/api/v1/relay/pull/${carol.mailboxTagHex}`, {
+        headers: relayAuthHeaders(carol.priv, carol.ed25519PkHex, 'relay_pull', carol.mailboxTagHex, '0'),
+      })
     ).json();
     assert.equal(pullAfterCap.frames.length, 2);
     assert.equal(fs.readdirSync(path.join(dirA, 'frames')).length, 2);
@@ -419,5 +446,629 @@ test('FSMP Relay Federation: multi-relay ledger gossip & TTL/quota garbage colle
     await new Promise((resolve) => relayA.server.close(resolve));
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('FSMP Milestone 3: Auth 401/WS, Multi-Lane Isolation, Zero-Disk Cut-Through, Delete-on-ACK, Migration & SSRF Guard', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-relay-m3-'));
+  // Seed legacy state.json before server startup to test auto-migration -> relay.sqlite
+  const legacyAlice = mineClaim('p:legacy.alice', 10);
+  fs.mkdirSync(path.join(dir, 'frames'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'blobs'), { recursive: true });
+  const legacyFrame = buildFrame({
+    mailboxTag: legacyAlice.mailboxTag,
+    payloadText: 'legacy-migrated-frame',
+    stampBits: 10,
+  });
+  fs.writeFileSync(path.join(dir, 'frames', '0000000005.bin'), legacyFrame);
+  fs.writeFileSync(
+    path.join(dir, 'state.json'),
+    JSON.stringify({
+      orgs: {},
+      claims: {
+        [legacyAlice.claim.address]: {
+          claim: legacyAlice.claim,
+          claimHashHex: bytesToHex(computeClaimHash(legacyAlice.claim)),
+          addressHashHex: bytesToHex(blake3(utf8(legacyAlice.claim.address))),
+          updatedAtMs: Date.now(),
+          expiresAtMs: Date.now() + 730 * 86_400_000,
+        },
+      },
+      mailboxes: {
+        [legacyAlice.mailboxTagHex]: [
+          {
+            seq: 5,
+            file: '0000000005.bin',
+            frameKind: 1,
+            coarseTtlDay: Math.floor(Date.now() / 86_400_000) + 14,
+          },
+        ],
+      },
+      passes: {},
+      nextSeq: 6,
+    }),
+  );
+
+  const { server } = createFsmpRelayServer({
+    dataDir: dir,
+    claimPowBits: 10,
+    stampPowBits: 10,
+    maxFramesPerMailbox: 8,
+    maxPowFramesPerMailbox: 2,
+    allowPrivatePeers: false,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const wsUrl = `ws://127.0.0.1:${server.address().port}/ws`;
+
+  try {
+    // 1. Auto-migration verified
+    assert.equal(fs.existsSync(path.join(dir, 'state.json.migrated')), true);
+    assert.equal(fs.existsSync(path.join(dir, 'relay.sqlite')), true);
+
+    const pullLegacy = await fetch(`${baseUrl}/api/v1/relay/pull/${legacyAlice.mailboxTagHex}?after=0`, {
+      headers: relayAuthHeaders(
+        legacyAlice.priv,
+        legacyAlice.ed25519PkHex,
+        'relay_pull',
+        legacyAlice.mailboxTagHex,
+        '0',
+      ),
+    });
+    assert.equal(pullLegacy.status, 200);
+    const pullLegacyJson = await pullLegacy.json();
+    assert.equal(pullLegacyJson.frames.length, 1);
+    assert.equal(pullLegacyJson.frames[0].seq, 5);
+
+    // Delete-on-ACK deletes legacy frame #5
+    const ackLegRes = await fetch(`${baseUrl}/api/v1/relay/ack`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...relayAuthHeaders(legacyAlice.priv, legacyAlice.ed25519PkHex, 'relay_ack', legacyAlice.mailboxTagHex, '5|'),
+      },
+      body: JSON.stringify({ mailboxTagHex: legacyAlice.mailboxTagHex, seqs: [5], liveTokens: [] }),
+    });
+    assert.equal(ackLegRes.status, 200);
+    const ackLegJson = await ackLegRes.json();
+    assert.equal(ackLegJson.deletedParked, 1);
+    assert.equal(fs.existsSync(path.join(dir, 'frames', '0000000005.bin')), false);
+
+    // Register bob & mallory
+    const bob = mineClaim('p:m3bob', 10);
+    const mallory = mineClaim('p:m3mallory', 10);
+    for (const u of [bob, mallory]) {
+      const r = await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(u.claim),
+      });
+      assert.equal(r.status, 200);
+    }
+
+    // 2. Unauthenticated & cross-owner 401 checks + replay check
+    const unauthPull = await fetch(`${baseUrl}/api/v1/relay/pull/${bob.mailboxTagHex}`);
+    assert.equal(unauthPull.status, 401);
+
+    const passTok = crypto.randomBytes(32);
+    const commitHex = bytesToHex(blake3(passTok));
+    const scopePass = bytesToHex(blake3(utf8(commitHex)));
+
+    const unauthPass = await fetch(`${baseUrl}/api/v1/passes/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mailboxTagHex: bob.mailboxTagHex, commitmentsHex: [commitHex] }),
+    });
+    assert.equal(unauthPass.status, 401);
+
+    const wrongOwnerPass = await fetch(`${baseUrl}/api/v1/passes/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...relayAuthHeaders(mallory.priv, mallory.ed25519PkHex, 'passes_register', bob.mailboxTagHex, scopePass),
+      },
+      body: JSON.stringify({ mailboxTagHex: bob.mailboxTagHex, commitmentsHex: [commitHex] }),
+    });
+    assert.equal(wrongOwnerPass.status, 401);
+
+    const signedPassHdrs = relayAuthHeaders(bob.priv, bob.ed25519PkHex, 'passes_register', bob.mailboxTagHex, scopePass);
+    const goodPass = await fetch(`${baseUrl}/api/v1/passes/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signedPassHdrs },
+      body: JSON.stringify({ mailboxTagHex: bob.mailboxTagHex, commitmentsHex: [commitHex] }),
+    });
+    assert.equal(goodPass.status, 200);
+
+    // Replay of signed passes_register must return 401
+    const replayPass = await fetch(`${baseUrl}/api/v1/passes/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signedPassHdrs },
+      body: JSON.stringify({ mailboxTagHex: bob.mailboxTagHex, commitmentsHex: [commitHex] }),
+    });
+    assert.equal(replayPass.status, 401);
+
+    // WS unauthenticated subscribe rejected with code 401
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ action: 'subscribe', mailboxTags: [bob.mailboxTagHex] }));
+      });
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString());
+        assert.equal(msg.type, 'error');
+        assert.equal(msg.code, 401);
+        ws.close();
+        resolve();
+      });
+      ws.on('error', reject);
+    });
+
+    // 3. Multi-lane isolation: 1 priority pass frame + 4 PoW frames (cap=2) -> priority survives!
+    const priFrame = buildFrame({
+      mailboxTag: bob.mailboxTag,
+      blindPass: passTok,
+      payloadText: 'priority-vip-frame',
+      stampBits: 0,
+    });
+    assert.equal((await fetch(`${baseUrl}/api/v1/relay/frame`, { method: 'POST', body: priFrame })).status, 202);
+    for (let i = 0; i < 4; i++) {
+      const f = buildFrame({
+        mailboxTag: bob.mailboxTag,
+        payloadText: `pow-flood-${i}`,
+        stampBits: 10,
+      });
+      assert.equal((await fetch(`${baseUrl}/api/v1/relay/frame`, { method: 'POST', body: f })).status, 202);
+    }
+    const pulledBob = await (
+      await fetch(`${baseUrl}/api/v1/relay/pull/${bob.mailboxTagHex}?after=0`, {
+        headers: relayAuthHeaders(bob.priv, bob.ed25519PkHex, 'relay_pull', bob.mailboxTagHex, '0'),
+      })
+    ).json();
+    assert.equal(pulledBob.frames.length, 3); // 1 priority + 2 newest pow
+    assert.equal(pulledBob.frames.some((f) => f.lane === 'priority'), true);
+
+    // Delete-on-ACK removes all 3 frames from SQLite + disk
+    const bobSeqs = pulledBob.frames.map((f) => f.seq).sort((a, b) => a - b);
+    await fetch(`${baseUrl}/api/v1/relay/ack`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...relayAuthHeaders(bob.priv, bob.ed25519PkHex, 'relay_ack', bob.mailboxTagHex, `${bobSeqs.join(',')}|`),
+      },
+      body: JSON.stringify({ mailboxTagHex: bob.mailboxTagHex, seqs: bobSeqs, liveTokens: [] }),
+    });
+    assert.equal(fs.readdirSync(path.join(dir, 'frames')).length, 0);
+
+    // 4. Zero-Disk Live Cut-Through: bob opens /relay/live, sender posts -> 200 live-cut-through & 0 disk files!
+    const liveReqPromise = fetch(`${baseUrl}/api/v1/relay/live/${bob.mailboxTagHex}?timeoutMs=5000`, {
+      headers: relayAuthHeaders(bob.priv, bob.ed25519PkHex, 'relay_live', bob.mailboxTagHex, 'live'),
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const liveFrame = buildFrame({
+      mailboxTag: bob.mailboxTag,
+      payloadText: 'zero-disk-cut-through',
+      stampBits: 10,
+    });
+    const sendLivePromise = fetch(`${baseUrl}/api/v1/relay/frame`, { method: 'POST', body: liveFrame });
+
+    const liveResp = await liveReqPromise;
+    assert.equal(liveResp.status, 200);
+    const liveJson = await liveResp.json();
+    assert.equal(liveJson.mode, 'live');
+    assert.equal(liveJson.frames.length, 1);
+    const tok = liveJson.frames[0].liveToken;
+    assert.ok(tok);
+
+    const ackLiveRes = await fetch(`${baseUrl}/api/v1/relay/ack`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...relayAuthHeaders(bob.priv, bob.ed25519PkHex, 'relay_ack', bob.mailboxTagHex, `|${tok}`),
+      },
+      body: JSON.stringify({ mailboxTagHex: bob.mailboxTagHex, seqs: [], liveTokens: [tok] }),
+    });
+    assert.equal(ackLiveRes.status, 200);
+    const sendLiveRes = await sendLivePromise;
+    assert.equal(sendLiveRes.status, 200);
+    const sendLiveJson = await sendLiveRes.json();
+    assert.equal(sendLiveJson.delivery, 'live-cut-through');
+    assert.equal(sendLiveJson.parked, false);
+    assert.equal(fs.readdirSync(path.join(dir, 'frames')).length, 0);
+
+    const healthJson = await (await fetch(`${baseUrl}/health`)).json();
+    assert.equal(healthJson.storageEngine, 'sqlite-wal');
+    assert.equal(healthJson.liveCutThroughCount, 1);
+    assert.equal(healthJson.deletedOnAckCount, 4);
+
+    // 5. SSRF guard blocks private/loopback endpoints on /peers/announce and /presence/heartbeat
+    for (const ssrfUrl of ['http://127.0.0.1:7700', 'http://169.254.169.254']) {
+      const annSsrf = await fetch(`${baseUrl}/api/v1/peers/announce`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: ssrfUrl }),
+      });
+      assert.equal(annSsrf.status, 403);
+
+      const presSsrf = await fetch(`${baseUrl}/api/v1/presence/heartbeat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...relayAuthHeaders(bob.priv, bob.ed25519PkHex, 'presence_heartbeat', bob.mailboxTagHex, ssrfUrl),
+        },
+        body: JSON.stringify({ mailboxTagHex: bob.mailboxTagHex, directEndpoint: ssrfUrl }),
+      });
+      assert.equal(presSsrf.status, 403);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('FSMP Milestone 4: Org cert2/invite2 Revocation, Model B Org Escrow, Confusable Guard, DNS Tier, KT Consistency & Prekeys', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-relay-m4-'));
+  const dnsOrgPriv = ed25519.utils.randomPrivateKey();
+  const dnsOrgPkHex = bytesToHex(ed25519.getPublicKey(dnsOrgPriv));
+  let allowDnsAnchor = false;
+
+  const { server } = createFsmpRelayServer({
+    dataDir: dir,
+    claimPowBits: 10,
+    stampPowBits: 10,
+    dnsTxtResolver: async (domain) => {
+      if (domain === 'acme.example' && allowDnsAnchor) {
+        return [[`fsmp-org-root=${dnsOrgPkHex}`]];
+      }
+      throw new Error('ENOTFOUND');
+    },
+    wellKnownFetcher: async () => null,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const mineOrgWithPriv = (org, priv, defaultPolicyTag = 'model-a', epoch = 1) => {
+    const orgRootPkHex = bytesToHex(ed25519.getPublicKey(priv));
+    const base = { org, orgRootPkHex, defaultPolicyTag, epoch, powNonce: 0 };
+    for (let nonce = 0; ; nonce++) {
+      const cand = { ...base, powNonce: nonce };
+      const h = computeOrgRootHash(cand);
+      if (hasLeadingZeroBits(h, 12)) {
+        return {
+          priv,
+          orgRootPkHex,
+          orgClaim: { ...cand, sigHex: bytesToHex(ed25519.sign(h, priv)) },
+        };
+      }
+    }
+  };
+
+  const mineClaimWithCustom = (address, priv, { epoch = 1, policyTag = 'model-a', certSigner = null } = {}) => {
+    const edPk = ed25519.getPublicKey(priv);
+    const ed25519PkHex = bytesToHex(edPk);
+    const mailboxTag = blake3(concatBytes([utf8('FSMP-MBOX-TAG-v1'), edPk]));
+    const base = {
+      address,
+      ed25519PkHex,
+      x25519PkHex: bytesToHex(crypto.randomBytes(32)),
+      mlkem768PkHex: bytesToHex(crypto.randomBytes(1184)),
+      mailboxTagHex: bytesToHex(mailboxTag),
+      policyTag,
+      epoch,
+      powNonce: 0,
+    };
+    for (let nonce = 0; ; nonce++) {
+      const cand = { ...base, powNonce: nonce };
+      const h = computeClaimHash(cand);
+      if (hasLeadingZeroBits(h, 10)) {
+        const claim = { ...cand, sigHex: bytesToHex(ed25519.sign(h, priv)) };
+        if (certSigner) {
+          certSigner(claim, ed25519PkHex);
+        }
+        return {
+          priv,
+          ed25519PkHex,
+          mailboxTag,
+          mailboxTagHex: bytesToHex(mailboxTag),
+          claim,
+        };
+      }
+    }
+  };
+
+  try {
+    // 1. Model B Organization: reject employee trying to downgrade o:bob@escrowcorp to model-a
+    const escOrgPriv = ed25519.utils.randomPrivateKey();
+    const escOrgPkHex = bytesToHex(ed25519.getPublicKey(escOrgPriv));
+    const modelBTag = `model-b:3-of-5:${bytesToHex(crypto.randomBytes(32))}:${bytesToHex(crypto.randomBytes(1184))}`;
+    const escOrg = mineOrgWithPriv('escrow-corp', escOrgPriv, modelBTag);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/org-claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(escOrg.orgClaim),
+        })
+      ).status,
+      200,
+    );
+
+    const bobPriv = ed25519.utils.randomPrivateKey();
+    const badDowngrade = mineClaimWithCustom('o:bob@escrow-corp', bobPriv, {
+      policyTag: 'model-a',
+      certSigner: (c, edHex) => {
+        const d = blake3(utf8(computeOrgCertV2Canonical(c.address, edHex, escOrgPkHex, 'model-a', 1, 0)));
+        c.orgRootPkHex = escOrgPkHex;
+        c.orgCertSigHex = `cert2:1:0:${bytesToHex(ed25519.sign(d, escOrgPriv))}`;
+      },
+    });
+    const downRes = await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(badDowngrade.claim),
+    });
+    assert.equal(downRes.status, 403);
+
+    // Bounded cert2 with maxEpoch=1 succeeds at epoch 1, fails if employee tries epoch 2!
+    const goodBob = mineClaimWithCustom('o:bob@escrow-corp', bobPriv, {
+      epoch: 1,
+      policyTag: modelBTag,
+      certSigner: (c, edHex) => {
+        const d = blake3(utf8(computeOrgCertV2Canonical(c.address, edHex, escOrgPkHex, modelBTag, 1, 0)));
+        c.orgRootPkHex = escOrgPkHex;
+        c.orgCertSigHex = `cert2:1:0:${bytesToHex(ed25519.sign(d, escOrgPriv))}`;
+      },
+    });
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(goodBob.claim),
+        })
+      ).status,
+      200,
+    );
+
+    const exceedEpochBob = mineClaimWithCustom('o:bob@escrow-corp', bobPriv, {
+      epoch: 2,
+      policyTag: modelBTag,
+      certSigner: (c, edHex) => {
+        const d = blake3(utf8(computeOrgCertV2Canonical(c.address, edHex, escOrgPkHex, modelBTag, 1, 0)));
+        c.orgRootPkHex = escOrgPkHex;
+        c.orgCertSigHex = `cert2:1:0:${bytesToHex(ed25519.sign(d, escOrgPriv))}`;
+      },
+    });
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(exceedEpochBob.claim),
+        })
+      ).status,
+      403,
+    );
+
+    // Expired invite2 must be rejected even when attempting to rotate an ALREADY EXISTING o: mailbox
+    const invPriv = ed25519.utils.randomPrivateKey();
+    const invPkHex = bytesToHex(ed25519.getPublicKey(invPriv));
+    const expiredTs = Date.now() - 5_000;
+    const expiredRot = mineClaimWithCustom('o:bob@escrow-corp', ed25519.utils.randomPrivateKey(), {
+      epoch: 2,
+      policyTag: modelBTag,
+      certSigner: (c, edHex) => {
+        const gd = blake3(
+          utf8(computeOrgInviteV2Canonical(c.address, invPkHex, escOrgPkHex, modelBTag, 2, expiredTs)),
+        );
+        const gSig = bytesToHex(ed25519.sign(gd, escOrgPriv));
+        const bd = blake3(
+          utf8(computeInviteBindV2Canonical(c.address, edHex, invPkHex, 2, expiredTs)),
+        );
+        const bSig = bytesToHex(ed25519.sign(bd, invPriv));
+        c.orgRootPkHex = escOrgPkHex;
+        c.orgCertSigHex = `invite2:${invPkHex}:2:${expiredTs}:${gSig}:${bSig}`;
+      },
+    });
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(expiredRot.claim),
+        })
+      ).status,
+      403,
+    );
+
+    // 2. Org Revocation evicts fired employee claim, blocks heartbeat & old v1 re-claim, allows fresh cert2 epoch 3
+    const tsRev = Date.now();
+    const revCanon = `FSMP-ORG-REVOKE-v1|o:bob@escrow-corp|${escOrgPkHex}|3|${goodBob.ed25519PkHex}|${tsRev}`;
+    const revRes = await fetch(`${baseUrl}/api/v1/ledger/org-revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        address: 'o:bob@escrow-corp',
+        orgRootPkHex: escOrgPkHex,
+        minValidEpoch: 3,
+        revokedEd25519PkHex: goodBob.ed25519PkHex,
+        timestampMs: tsRev,
+        sigHex: bytesToHex(ed25519.sign(blake3(utf8(revCanon)), escOrgPriv)),
+      }),
+    });
+    assert.equal(revRes.status, 200);
+    assert.equal((await revRes.json()).evicted, true);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/v1/ledger/resolve/` + encodeURIComponent('o:bob@escrow-corp'))).status,
+      404,
+    );
+
+    // Fired employee cannot reclaim even at epoch 3 with old key OR with legacy v1 cert!
+    const oldKeyReclaim = mineClaimWithCustom('o:bob@escrow-corp', bobPriv, {
+      epoch: 3,
+      policyTag: modelBTag,
+      certSigner: (c, edHex) => {
+        const d = blake3(utf8(computeOrgCertV2Canonical(c.address, edHex, escOrgPkHex, modelBTag, 3, 0)));
+        c.orgRootPkHex = escOrgPkHex;
+        c.orgCertSigHex = `cert2:3:0:${bytesToHex(ed25519.sign(d, escOrgPriv))}`;
+      },
+    });
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(oldKeyReclaim.claim),
+        })
+      ).status,
+      403,
+    );
+
+    const newEmpPriv = ed25519.utils.randomPrivateKey();
+    const validReissue = mineClaimWithCustom('o:bob@escrow-corp', newEmpPriv, {
+      epoch: 3,
+      policyTag: modelBTag,
+      certSigner: (c, edHex) => {
+        const d = blake3(utf8(computeOrgCertV2Canonical(c.address, edHex, escOrgPkHex, modelBTag, 3, 0)));
+        c.orgRootPkHex = escOrgPkHex;
+        c.orgCertSigHex = `cert2:3:0:${bytesToHex(ed25519.sign(d, escOrgPriv))}`;
+      },
+    });
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(validReissue.claim),
+        })
+      ).status,
+      200,
+    );
+
+    // 3. Confusable address & org skeleton guards
+    const mario1 = mineClaimWithCustom('p:mario.rossi', ed25519.utils.randomPrivateKey());
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(mario1.claim),
+        })
+      ).status,
+      200,
+    );
+    const marioLookalike = mineClaimWithCustom('p:mario_rossi', ed25519.utils.randomPrivateKey());
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(marioLookalike.claim),
+        })
+      ).status,
+      409,
+    );
+    const confusableOrg = mineOrgWithPriv('escrow_corp', ed25519.utils.randomPrivateKey());
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/org-claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(confusableOrg.orgClaim),
+        })
+      ).status,
+      409,
+    );
+
+    // 4. Dual-tier DNS/.well-known org anchoring reclaims unverified domain squatter
+    const squatter = mineOrgWithPriv('acme.example', ed25519.utils.randomPrivateKey());
+    const sqRes = await fetch(`${baseUrl}/api/v1/ledger/org-claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(squatter.orgClaim),
+    });
+    assert.equal(sqRes.status, 200);
+    assert.equal((await sqRes.json()).anchorTier, 'sovereign-pow');
+
+    allowDnsAnchor = true;
+    const realDnsOrg = mineOrgWithPriv('acme.example', dnsOrgPriv);
+    const realRes = await fetch(`${baseUrl}/api/v1/ledger/org-claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(realDnsOrg.orgClaim),
+    });
+    assert.equal(realRes.status, 200);
+    assert.equal((await realRes.json()).anchorTier, 'dns-verified');
+
+    const verifyDnsRes = await fetch(`${baseUrl}/api/v1/ledger/org-verify-dns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ org: 'acme.example' }),
+    });
+    assert.equal(verifyDnsRes.status, 200);
+
+    // 5. Key Transparency STH, inclusion proof & RFC 6962 consistency proof verification
+    const sth1 = await (await fetch(`${baseUrl}/api/v1/kt/sth`)).json();
+    verifyKtSth(sth1);
+    assert.ok(sth1.treeSize >= 5);
+
+    const resolvedMario = await (
+      await fetch(`${baseUrl}/api/v1/ledger/resolve/` + encodeURIComponent('p:mario.rossi'))
+    ).json();
+    verifyKtSth(resolvedMario.sth);
+    verifyKtInclusionProof(resolvedMario.ktProof, resolvedMario.sth);
+
+    const luigi = mineClaimWithCustom('p:luigi', ed25519.utils.randomPrivateKey());
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(luigi.claim),
+        })
+      ).status,
+      200,
+    );
+    const sth2 = await (await fetch(`${baseUrl}/api/v1/kt/sth`)).json();
+    assert.ok(sth2.treeSize > sth1.treeSize);
+    const cons = await (
+      await fetch(`${baseUrl}/api/v1/kt/consistency?from=${sth1.treeSize}&to=${sth2.treeSize}`)
+    ).json();
+    verifyKtConsistencyProof(sth1.treeSize, sth2.treeSize, sth1.rootHex, sth2.rootHex, cons.proof);
+
+    // 6. PQXDH prekey publish + atomic one-time pop + signed fallback
+    const makePk = (id, kind, privKey, tagHex) => {
+      const xPkHex = bytesToHex(crypto.randomBytes(32));
+      const mlPkHex = bytesToHex(crypto.randomBytes(1184));
+      const createdAtMs = Date.now();
+      const expiresAtMs = createdAtMs + 86_400_000;
+      const sigHex = bytesToHex(
+        ed25519.sign(computePrekeyDigest(tagHex, id, kind, xPkHex, mlPkHex, expiresAtMs), privKey),
+      );
+      return { prekeyId: id, kind, x25519PkHex: xPkHex, mlkem768PkHex: mlPkHex, createdAtMs, expiresAtMs, sigHex };
+    };
+    const spk = makePk(1, 'signed', luigi.priv, luigi.mailboxTagHex);
+    const otk1 = makePk(2, 'one-time', luigi.priv, luigi.mailboxTagHex);
+    const scopePk = bytesToHex(blake3(utf8(`s:${spk.prekeyId}:${spk.x25519PkHex},${otk1.prekeyId}:${otk1.x25519PkHex}`)));
+    const pubRes = await fetch(`${baseUrl}/api/v1/prekeys/publish`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...relayAuthHeaders(luigi.priv, luigi.ed25519PkHex, 'prekeys_publish', luigi.mailboxTagHex, scopePk),
+      },
+      body: JSON.stringify({ mailboxTagHex: luigi.mailboxTagHex, signedPrekey: spk, oneTimePrekeys: [otk1] }),
+    });
+    assert.equal(pubRes.status, 200);
+    assert.equal((await pubRes.json()).remainingOneTimeCount, 1);
+
+    const f1 = await (await fetch(`${baseUrl}/api/v1/prekeys/fetch/${luigi.mailboxTagHex}`)).json();
+    assert.equal(f1.prekey.prekeyId, 2);
+    assert.equal(f1.remainingOneTimeCount, 0);
+
+    const f2 = await (await fetch(`${baseUrl}/api/v1/prekeys/fetch/${luigi.mailboxTagHex}`)).json();
+    assert.equal(f2.prekey.prekeyId, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

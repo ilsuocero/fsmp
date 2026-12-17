@@ -1,23 +1,27 @@
-# RFC-0005: Offline Shamir Recovery & Legacy SMTP Interoperability Bridge
+# RFC-0005: Unified `Argon2id` Backups, Shamir Recovery & Legacy SMTP Boundary
 
-- **Status:** Draft `v0.1`
+- **Status:** Draft `v0.7.0`
 - **License:** CC0 1.0 Universal (Public Domain)
 
-## 1. Verifiable `M`-of-`N` Shamir Secret Sharing (`GF(2^8)`)
+## 1. Hardened Certificate Backups (`fsmp-encrypted-cert-v2`)
 
-Both personal identity recovery (recommended `3-of-5`) and Model B corporate trustee recovery (`2-of-3` or `3-of-3`) use Shamir's Secret Sharing over `GF(2^8)` (AES irreducible polynomial `x^8 + x^4 + x^3 + x + 1` / `0x11b`):
+Both personal `.fsmpid` and organizational `.fsmp-org` archives enforce a minimum `16`-character passphrase (`MIN_CERT_PASSPHRASE_CHARS = 16`) and derive their 256-bit wrapping key via **`Argon2id`** (`m = 19456 KiB`, `t = 2`, `p = 1`) over a random 16-byte salt, sealing the JSON seed payload with `XChaCha20-Poly1305` authenticated with AAD `"FSMP-CERT-v2|<certKind>|<hint>"`. Legacy `fsmp-encrypted-cert-v1` backups (`BLAKE3-iter-65536`) remain readable for one-way migration.
 
-- A 32-byte `secret` is split into `N` shares (`1 <= M <= N <= 255`), each tagged with:
-  - `share_index` (`1..=N`)
-  - `threshold` (`M`)
+## 2. Unified `M`-of-`N` Shamir Secret Sharing (`fsmp-shamir-share-v2`)
+
+Both personal mailboxes (`p:`), organizational mailboxes (`o:`), and org root keys (`org-root`) share the unified `SovereignShamirShareFile` envelope (`GF(2^8)`, AES irreducible polynomial `0x11b`):
+- A 32-byte seed is split into `N` shares (`3-of-5` default), each carrying:
+  - `scope` (`"personal"` | `"org-mailbox"` | `"org-root"`) & `target` (`address` or `org`)
+  - `shareIndex` (`1..=N`), `threshold` (`M`), `total` (`N`)
   - `commitment` (`BLAKE3("FSMP-VSS-v1" || secret)`)
-  - `share_mac` (`BLAKE3("FSMP-SHARE-v1" || commitment || share_index || share_bytes)`)
-- During offline reconstruction from any `M` shares, Lagrange interpolation at `x = 0` recovers the `32`-byte secret, which MUST match `commitment` before being accepted. Tampered or mixed-batch shares fail deterministically.
-- From the recovered Master Seed, a personal client derives both `K_master` (identity & device revocation) and `K_vault_backup` (decryption of blind CRDT checkpoint snapshots).
+  - `shareMac` (`BLAKE3("FSMP-SHARE-v1" || commitment || share_index || share_bytes)`)
+- During reconstruction from any `M` matching shares, Lagrange interpolation recovers the 32-byte seed and verifies `commitment` deterministically. Legacy `fsmp-personal-usb-recovery-v1` and `fsmp-org-shamir-share-v1` files remain readable on import.
 
-## 2. Bidirectional Legacy `SMTP` Bridge
+## 3. Authenticated Local Bridge Boundary (`fsmpd`)
 
-For interoperability with legacy email (`@gmail.com`, `@company.it`):
-- **Outbound (`FSMP -> SMTP`):** The client routes a sealed message to an authorized `SMTP-Bridge` node, which strips all `FSMP` CRDT/HLC metadata, emits clean RFC 5322 MIME, signs with **DKIM**, aligns **SPF/DMARC**, and transmits over TLS with **DANE / MTA-STS**.
-- **Inbound (`SMTP -> FSMP`):** The bridge verifies `SPF + DKIM + DMARC`, converts HTML into sanitized Markdown/text (stripping remote tracking pixels and scripts), immediately encapsulates the payload in `X-Wing` (`X25519 + ML-KEM-768`) toward the recipient's Key-Transparency-verified public key, applies `PADMÉ` padding, and injects the `4096`-byte frame into the `ZK-Relay`.
-- **Mandatory Trust-Downgrade Indicator:** Clients MUST render a distinct **amber boundary warning** on any message that traversed legacy `SMTP`.
+In `v0.7.0`, local MUAs (Thunderbird Desktop & Android / K-9 Mail) interact over loopback `127.0.0.1:1143` (`IMAP`) and `127.0.0.1:1025` (`SMTP`) with mandatory per-account CSPRNG passwords and `MAIL FROM` ownership enforcement. Non-`.fsmp` recipients currently return an explicit SMTP boundary error on the local bridge until a dedicated federated SMTP gateway is enabled.
+
+## 4. Future Extensions: Bidirectional Legacy `SMTP` Gateway
+When deployed as an explicit federated gateway node:
+- **Outbound (`FSMP -> SMTP`):** Strip CRDT/HLC metadata, emit RFC 5322 MIME with **DKIM**, **SPF/DMARC**, and **DANE / MTA-STS**.
+- **Inbound (`SMTP -> FSMP`):** Verify `SPF + DKIM + DMARC`, sanitize HTML tracking pixels/scripts, encapsulate into `FSMP02` `X-Wing` frames, and render a mandatory **amber trust-downgrade indicator** on bridged messages.

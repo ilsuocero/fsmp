@@ -174,9 +174,14 @@ public class MainActivity extends Activity {
                 out.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
                 out.put("logs", new JSONArray(FsmpBridgeService.getLogsSnapshot()));
 
-                JSONObject daemonStatus = httpGetJson("http://127.0.0.1:7780/api/status");
+                String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
+                JSONObject daemonStatus = httpGetJson("http://127.0.0.1:7780/api/status", adminToken);
                 if (daemonStatus != null) {
                     out.put("daemon", daemonStatus);
+                }
+                JSONArray accountsList = httpGetJsonArray("http://127.0.0.1:7780/api/accounts", adminToken);
+                if (accountsList != null) {
+                    out.put("accounts", accountsList);
                 }
                 return out.toString();
             } catch (Exception e) {
@@ -232,11 +237,12 @@ public class MainActivity extends Activity {
                         .putString("localPass", localPass)
                         .apply();
 
+                String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
                 FsmpKeepaliveJobService.schedule(MainActivity.this);
                 forceStartOrRestartBridgeService();
                 for (int i = 0; i < 15; i++) {
                     Thread.sleep(200);
-                    if (httpGetJson("http://127.0.0.1:7780/api/status") != null) break;
+                    if (httpGetJson("http://127.0.0.1:7780/api/status", adminToken) != null) break;
                 }
                 return getStateJson();
             } catch (Exception e) {
@@ -256,12 +262,18 @@ public class MainActivity extends Activity {
         public String daemonRequest(String method, String path, String bodyJson) {
             HttpURLConnection conn = null;
             try {
+                SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
+                String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
                 URL u = new URL("http://127.0.0.1:7780" + path);
                 conn = (HttpURLConnection) u.openConnection();
                 conn.setRequestMethod(method);
                 conn.setConnectTimeout(3000);
                 conn.setReadTimeout(10000);
-                if (bodyJson != null && !bodyJson.isEmpty() && "POST".equalsIgnoreCase(method)) {
+                if (adminToken != null && !adminToken.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + adminToken);
+                }
+                boolean hasBodyMethod = "POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method);
+                if (bodyJson != null && !bodyJson.isEmpty() && hasBodyMethod) {
                     byte[] payload = bodyJson.getBytes(StandardCharsets.UTF_8);
                     conn.setRequestProperty("Content-Type", "application/json");
                     conn.setDoOutput(true);
@@ -294,54 +306,53 @@ public class MainActivity extends Activity {
         public String exportThunderbirdK9s() {
             try {
                 SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
-                String address = prefs.getString("address", "p:user");
-                String bridgeEmail = toBridgeEmail(address);
-                JSONObject st = httpGetJson("http://127.0.0.1:7780/api/status");
-                if (st != null && st.has("bridgeEmail")) {
-                    bridgeEmail = st.getString("bridgeEmail");
+                String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
+                JSONArray accounts = httpGetJsonArray("http://127.0.0.1:7780/api/accounts", adminToken);
+
+                StringBuilder accountsXml = new StringBuilder();
+                String primaryBridgeEmail = toBridgeEmail(prefs.getString("address", "p:user"));
+                String singleAddress = prefs.getString("address", "p:user");
+                int exportedCount = 0;
+
+                if (accounts != null && accounts.length() > 0) {
+                    for (int i = 0; i < accounts.length(); i++) {
+                        JSONObject acc = accounts.getJSONObject(i);
+                        String accAddr = acc.optString("address", "");
+                        String accBridge = acc.optString("bridgeEmail", toBridgeEmail(accAddr));
+                        String accPass = acc.optString("localPassword", prefs.getString("localPass", "fsmp"));
+                        if (accAddr.isEmpty()) continue;
+                        if (i == 0 || acc.optBoolean("isPrimary", false)) {
+                            primaryBridgeEmail = accBridge;
+                            singleAddress = accAddr;
+                        }
+                        accountsXml.append(buildK9sAccountXml(accAddr, accBridge, accPass));
+                        exportedCount++;
+                    }
                 }
 
-                String accountUuid = UUID.nameUUIDFromBytes(("fsmp:" + address).getBytes(StandardCharsets.UTF_8)).toString();
-                String safeName = address.replaceAll("[^a-zA-Z0-9._-]", "_");
-                String fileName = "fsmp-thunderbird-" + safeName + ".k9s";
+                if (exportedCount == 0) {
+                    String address = prefs.getString("address", "p:user");
+                    String bridgeEmail = toBridgeEmail(address);
+                    JSONObject st = httpGetJson("http://127.0.0.1:7780/api/status", adminToken);
+                    if (st != null && st.has("bridgeEmail")) {
+                        bridgeEmail = st.getString("bridgeEmail");
+                    }
+                    String localPass = prefs.getString("localPass", "fsmp");
+                    if (localPass.isEmpty()) localPass = "fsmp";
+                    primaryBridgeEmail = bridgeEmail;
+                    singleAddress = address;
+                    accountsXml.append(buildK9sAccountXml(address, bridgeEmail, localPass));
+                    exportedCount = 1;
+                }
 
-                String localPass = prefs.getString("localPass", "fsmp");
-                if (localPass.isEmpty()) localPass = "fsmp";
+                String fileName = exportedCount > 1
+                        ? "fsmp-thunderbird-all.k9s"
+                        : "fsmp-thunderbird-" + singleAddress.replaceAll("[^a-zA-Z0-9._-]", "_") + ".k9s";
 
                 String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                         + "<k9settings format=\"1\" version=\"101\">\n"
                         + "  <accounts>\n"
-                        + "    <account uuid=\"" + xmlEsc(accountUuid) + "\">\n"
-                        + "      <name>FSMP (" + xmlEsc(address) + ")</name>\n"
-                        + "      <incoming-server type=\"IMAP\">\n"
-                        + "        <host>127.0.0.1</host>\n"
-                        + "        <port>1143</port>\n"
-                        + "        <connection-security>NONE</connection-security>\n"
-                        + "        <authentication-type>PLAIN</authentication-type>\n"
-                        + "        <username>" + xmlEsc(bridgeEmail) + "</username>\n"
-                        + "        <password>" + xmlEsc(localPass) + "</password>\n"
-                        + "      </incoming-server>\n"
-                        + "      <outgoing-server type=\"SMTP\">\n"
-                        + "        <host>127.0.0.1</host>\n"
-                        + "        <port>1025</port>\n"
-                        + "        <connection-security>NONE</connection-security>\n"
-                        + "        <authentication-type>PLAIN</authentication-type>\n"
-                        + "        <username>" + xmlEsc(bridgeEmail) + "</username>\n"
-                        + "        <password>" + xmlEsc(localPass) + "</password>\n"
-                        + "      </outgoing-server>\n"
-                        + "      <settings>\n"
-                        + "        <value key=\"sentFolderName\">Sent</value>\n"
-                        + "        <value key=\"trashFolderName\">Trash</value>\n"
-                        + "        <value key=\"draftsFolderName\">Drafts</value>\n"
-                        + "        <value key=\"archiveFolderName\">Archive</value>\n"
-                        + "      </settings>\n"
-                        + "      <identities>\n"
-                        + "        <identity>\n"
-                        + "          <name>" + xmlEsc(address) + "</name>\n"
-                        + "          <email>" + xmlEsc(bridgeEmail) + "</email>\n"
-                        + "        </identity>\n"
-                        + "      </identities>\n"
-                        + "    </account>\n"
+                        + accountsXml.toString()
                         + "  </accounts>\n"
                         + "</k9settings>\n";
 
@@ -350,7 +361,51 @@ public class MainActivity extends Activity {
                 JSONObject out = new JSONObject();
                 out.put("ok", true);
                 out.put("fileName", fileName);
-                out.put("bridgeEmail", bridgeEmail);
+                out.put("bridgeEmail", primaryBridgeEmail);
+                out.put("count", exportedCount);
+                return out.toString();
+            } catch (Exception e) {
+                return "{\"error\":\"" + e.getMessage() + "\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public String exportThunderbirdK9sForAccount(String targetAddress) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
+                String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
+                String cleanTarget = targetAddress != null ? targetAddress.trim().toLowerCase(Locale.ROOT) : "";
+                JSONArray accounts = httpGetJsonArray("http://127.0.0.1:7780/api/accounts", adminToken);
+                String accAddr = "";
+                String accBridge = "";
+                String accPass = "";
+                if (accounts != null) {
+                    for (int i = 0; i < accounts.length(); i++) {
+                        JSONObject acc = accounts.getJSONObject(i);
+                        if (cleanTarget.equals(acc.optString("address", "").toLowerCase(Locale.ROOT))) {
+                            accAddr = acc.getString("address");
+                            accBridge = acc.optString("bridgeEmail", toBridgeEmail(accAddr));
+                            accPass = acc.optString("localPassword", "fsmp");
+                            break;
+                        }
+                    }
+                }
+                if (accAddr.isEmpty()) {
+                    return "{\"error\":\"Account not found on active bridge\"}";
+                }
+                String safeName = accAddr.replaceAll("[^a-zA-Z0-9._-]", "_");
+                String fileName = "fsmp-thunderbird-" + safeName + ".k9s";
+                String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        + "<k9settings format=\"1\" version=\"101\">\n"
+                        + "  <accounts>\n"
+                        + buildK9sAccountXml(accAddr, accBridge, accPass)
+                        + "  </accounts>\n"
+                        + "</k9settings>\n";
+                writeBytesToDownloads(fileName, xml.getBytes(StandardCharsets.UTF_8));
+                JSONObject out = new JSONObject();
+                out.put("ok", true);
+                out.put("fileName", fileName);
+                out.put("bridgeEmail", accBridge);
                 return out.toString();
             } catch (Exception e) {
                 return "{\"error\":\"" + e.getMessage() + "\"}";
@@ -436,12 +491,75 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static JSONObject httpGetJson(String urlStr) {
+    private static String buildK9sAccountXml(String address, String bridgeEmail, String localPass) {
+        String accountUuid = UUID.nameUUIDFromBytes(("fsmp:" + address).getBytes(StandardCharsets.UTF_8)).toString();
+        String pass = (localPass == null || localPass.isEmpty()) ? "fsmp" : localPass;
+        return "    <account uuid=\"" + xmlEsc(accountUuid) + "\">\n"
+                + "      <name>FSMP (" + xmlEsc(address) + ")</name>\n"
+                + "      <incoming-server type=\"IMAP\">\n"
+                + "        <host>127.0.0.1</host>\n"
+                + "        <port>1143</port>\n"
+                + "        <connection-security>NONE</connection-security>\n"
+                + "        <authentication-type>PLAIN</authentication-type>\n"
+                + "        <username>" + xmlEsc(bridgeEmail) + "</username>\n"
+                + "        <password>" + xmlEsc(pass) + "</password>\n"
+                + "      </incoming-server>\n"
+                + "      <outgoing-server type=\"SMTP\">\n"
+                + "        <host>127.0.0.1</host>\n"
+                + "        <port>1025</port>\n"
+                + "        <connection-security>NONE</connection-security>\n"
+                + "        <authentication-type>PLAIN</authentication-type>\n"
+                + "        <username>" + xmlEsc(bridgeEmail) + "</username>\n"
+                + "        <password>" + xmlEsc(pass) + "</password>\n"
+                + "      </outgoing-server>\n"
+                + "      <settings>\n"
+                + "        <value key=\"sentFolderName\">Sent</value>\n"
+                + "        <value key=\"trashFolderName\">Trash</value>\n"
+                + "        <value key=\"draftsFolderName\">Drafts</value>\n"
+                + "        <value key=\"archiveFolderName\">Archive</value>\n"
+                + "      </settings>\n"
+                + "      <identities>\n"
+                + "        <identity>\n"
+                + "          <name>" + xmlEsc(address) + "</name>\n"
+                + "          <email>" + xmlEsc(bridgeEmail) + "</email>\n"
+                + "        </identity>\n"
+                + "      </identities>\n"
+                + "    </account>\n";
+    }
+
+    private static JSONArray httpGetJsonArray(String urlStr, String adminToken) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
             conn.setConnectTimeout(600);
             conn.setReadTimeout(1200);
+            if (adminToken != null && !adminToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + adminToken);
+            }
+            if (conn.getResponseCode() != 200) return null;
+            try (InputStream is = conn.getInputStream()) {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                byte[] buf = new byte[2048];
+                int n;
+                while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+                return new JSONArray(new String(baos.toByteArray(), StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static JSONObject httpGetJson(String urlStr, String adminToken) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(600);
+            conn.setReadTimeout(1200);
+            if (adminToken != null && !adminToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + adminToken);
+            }
             if (conn.getResponseCode() != 200) return null;
             try (InputStream is = conn.getInputStream()) {
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();

@@ -1,5 +1,7 @@
 import { blake3 } from '@noble/hashes/blake3';
-import { ed25519 } from '@noble/curves/ed25519';
+import { argon2id } from '@noble/hashes/argon2';
+import { ed25519, x25519 } from '@noble/curves/ed25519';
+import { ml_kem768 } from '@noble/post-quantum/ml-kem';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha';
 import {
   bytesToHex,
@@ -18,23 +20,44 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 export const MIN_CERT_PASSPHRASE_CHARS = 16;
+export const ARGON2_M_COST_KIB = 19456;
+export const ARGON2_T_COST = 2;
+export const ARGON2_P_COST = 1;
 
-export function deriveCertKey(passphrase, saltBytes) {
+export function deriveCertKeyArgon2id(passphrase, saltBytes, m = ARGON2_M_COST_KIB, t = ARGON2_T_COST, p = ARGON2_P_COST) {
+  if (typeof passphrase !== 'string' || passphrase.length === 0) {
+    throw new Error('Certificate passphrase cannot be empty');
+  }
+  if (m < 1024 || m > 262144 || t < 1 || t > 10 || p < 1 || p > 4) {
+    throw new Error('Argon2id parameters out of safe bounds');
+  }
+  const salt = saltBytes instanceof Uint8Array ? saltBytes : hexToBytes(saltBytes);
+  if (salt.length !== 16) throw new Error('Salt must be 16 bytes');
+  return argon2id(utf8(passphrase), salt, { m, t, p, dkLen: 32 });
+}
+
+export function deriveCertKeyBlake3(passphrase, saltBytes) {
   if (typeof passphrase !== 'string' || passphrase.length === 0) {
     throw new Error('Certificate passphrase cannot be empty');
   }
   const salt = saltBytes instanceof Uint8Array ? saltBytes : hexToBytes(saltBytes);
   if (salt.length !== 16) throw new Error('Salt must be 16 bytes');
-  let state = blake3(concatBytes([utf8('FSMP-CERT-KDF-v1|'), salt, utf8('|'), utf8(passphrase)]));
+  let state = blake3(concatBytes([utf8('FSMP-CERT-KDF-v1'), salt, utf8(passphrase)]));
   const block = new Uint8Array(52);
   block.set(salt, 32);
   const view = new DataView(block.buffer);
   for (let i = 0; i < 65536; i++) {
     block.set(state, 0);
-    view.setUint32(48, i, true);
+    view.setUint32(48, i, false);
     state = blake3(block);
   }
   return state;
+}
+
+export const deriveCertKey = deriveCertKeyArgon2id;
+
+function certV2Aad(certKind, hint) {
+  return utf8(`FSMP-CERT-v2|${certKind}|${hint}`);
 }
 
 export function encryptSovereignCert(certKind, hint, passphrase, payload) {
@@ -43,14 +66,15 @@ export function encryptSovereignCert(certKind, hint, passphrase, payload) {
   }
   const salt = randomBytes(16);
   const nonce = randomBytes(24);
-  const key = deriveCertKey(passphrase, salt);
+  const key = deriveCertKeyArgon2id(passphrase, salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST);
   const plainBytes = encoder.encode(JSON.stringify(payload));
-  const ct = xchacha20poly1305(key, nonce).encrypt(plainBytes);
+  const aad = certV2Aad(certKind, hint);
+  const ct = xchacha20poly1305(key, nonce, aad).encrypt(plainBytes);
   return {
-    format: 'fsmp-encrypted-cert-v1',
+    format: 'fsmp-encrypted-cert-v2',
     certKind,
     hint,
-    kdf: 'blake3-iter-65536',
+    kdf: `argon2id-m${ARGON2_M_COST_KIB}-t${ARGON2_T_COST}-p${ARGON2_P_COST}`,
     cipher: 'xchacha20-poly1305',
     saltHex: bytesToHex(salt),
     nonceHex: bytesToHex(nonce),
@@ -58,15 +82,46 @@ export function encryptSovereignCert(certKind, hint, passphrase, payload) {
   };
 }
 
+function parseArgon2idLabel(kdf) {
+  const m = /^argon2id-m(\d+)-t(\d+)-p(\d+)$/.exec(kdf || '');
+  if (!m) throw new Error('Unsupported Argon2id KDF label');
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
 export function decryptSovereignCert(env, passphrase) {
-  if (!env || env.format !== 'fsmp-encrypted-cert-v1') {
+  if (!env) {
     throw new Error('Invalid FSMP certificate envelope');
   }
   const salt = hexToBytes(env.saltHex);
   const nonce = hexToBytes(env.nonceHex);
   const ct = hexToBytes(env.ciphertextHex);
-  const key = deriveCertKey(passphrase, salt);
-  const plainBytes = xchacha20poly1305(key, nonce).decrypt(ct);
+
+  let plainBytes;
+  if (env.format === 'fsmp-encrypted-cert-v2') {
+    const [m, t, p] = parseArgon2idLabel(env.kdf);
+    const key = deriveCertKeyArgon2id(passphrase, salt, m, t, p);
+    const aad = certV2Aad(env.certKind || '', env.hint || '');
+    plainBytes = xchacha20poly1305(key, nonce, aad).decrypt(ct);
+  } else if (env.format === 'fsmp-encrypted-cert-v1') {
+    let key = deriveCertKeyBlake3(passphrase, salt);
+    try {
+      plainBytes = xchacha20poly1305(key, nonce).decrypt(ct);
+    } catch {
+      // Compatibility with older pure-JS v1 salt layout before v2 migration
+      let state = blake3(concatBytes([utf8('FSMP-CERT-KDF-v1|'), salt, utf8('|'), utf8(passphrase)]));
+      const block = new Uint8Array(52);
+      block.set(salt, 32);
+      const view = new DataView(block.buffer);
+      for (let i = 0; i < 65536; i++) {
+        block.set(state, 0);
+        view.setUint32(48, i, true);
+        state = blake3(block);
+      }
+      plainBytes = xchacha20poly1305(state, nonce).decrypt(ct);
+    }
+  } else {
+    throw new Error('Invalid FSMP certificate envelope');
+  }
   return JSON.parse(decoder.decode(plainBytes));
 }
 
@@ -101,6 +156,23 @@ export function deriveOrgRootSkFromSeedHex(orgRootSeedHex) {
   return blake3(concatBytes([utf8('FSMP-ORG-ROOT-SK-v1'), hexToBytes(orgRootSeedHex)]));
 }
 
+export function deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, threshold = 3, total = 5) {
+  const escrowSeed = blake3(concatBytes([utf8('FSMP-ORG-ESCROW-SEED-v1'), hexToBytes(orgRootSeedHex)]));
+  const xSk = blake3(concatBytes([utf8('FSMP-ESCROW-X-v1'), escrowSeed]));
+  const xPk = x25519.getPublicKey(xSk);
+  const mlD = blake3(concatBytes([utf8('FSMP-ESCROW-MLD-v1'), escrowSeed]));
+  const mlZ = blake3(concatBytes([utf8('FSMP-ESCROW-MLZ-v1'), escrowSeed]));
+  const mlKem = ml_kem768.keygen(concatBytes([mlD, mlZ]));
+  const escrowX25519PkHex = bytesToHex(xPk);
+  const escrowMlkem768PkHex = bytesToHex(mlKem.publicKey);
+  return {
+    escrowSeedHex: bytesToHex(escrowSeed),
+    escrowX25519PkHex,
+    escrowMlkem768PkHex,
+    policyTag: `model-b:${threshold}-of-${total}:${escrowX25519PkHex}:${escrowMlkem768PkHex}`,
+  };
+}
+
 export function deriveSuggestedPersonalTag(seedHex) {
   const sk = deriveMasterSkFromSeedHex(seedHex);
   return deriveMnemonicTag(ed25519.getPublicKey(sk));
@@ -116,9 +188,13 @@ export function normalizeOrgLabel(rawOrg) {
 
 export function mineOrgRootClaim(orgName, orgRootSeedHex, powBits = 16, defaultPolicyTag = 'model-a') {
   const org = normalizeOrgLabel(orgName);
+  const resolvedPolicyTag =
+    defaultPolicyTag === 'model-b'
+      ? deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, 3, 5).policyTag
+      : defaultPolicyTag;
   const rootSk = deriveOrgRootSkFromSeedHex(orgRootSeedHex);
   const orgRootPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
-  const prefix = `FSMP-ORG-ROOT-v1|${org}|${orgRootPkHex}|${defaultPolicyTag}|1|`;
+  const prefix = `FSMP-ORG-ROOT-v1|${org}|${orgRootPkHex}|${resolvedPolicyTag}|1|`;
   for (let nonce = 0; ; nonce++) {
     const hash = blake3(utf8(`${prefix}${nonce}`));
     if (hasLeadingZeroBits(hash, powBits)) {
@@ -128,7 +204,7 @@ export function mineOrgRootClaim(orgName, orgRootSeedHex, powBits = 16, defaultP
         orgClaim: {
           org,
           orgRootPkHex,
-          defaultPolicyTag,
+          defaultPolicyTag: resolvedPolicyTag,
           epoch: 1,
           powNonce: nonce,
           sigHex,
@@ -140,22 +216,35 @@ export function mineOrgRootClaim(orgName, orgRootSeedHex, powBits = 16, defaultP
 
 export function buildOrgRootVaultPayload(orgName, relayUrl, orgRootSeedHex, orgClaim, defaultPolicyTag = 'model-a') {
   const org = normalizeOrgLabel(orgName);
+  const pol = orgClaim?.defaultPolicyTag || defaultPolicyTag;
+  const escrowInfo = pol.startsWith('model-b:') ? deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, 3, 5) : null;
   return {
-    version: 1,
+    version: 2,
     org,
     relayUrl: String(relayUrl || '').trim().replace(/\/+$/, ''),
-    defaultPolicyTag,
+    defaultPolicyTag: pol,
     orgRootSeedHex: orgRootSeedHex.toLowerCase(),
     orgRootPkHex: orgClaim.orgRootPkHex.toLowerCase(),
     shamirShares: splitShamir3of5(orgRootSeedHex),
+    ...(escrowInfo ? { escrowShamirShares: splitShamir3of5(escrowInfo.escrowSeedHex) } : {}),
     orgClaim,
   };
 }
 
-export function issueCollaboratorInvite(vaultPayload, handle, { policyTag, validHours = 72 } = {}) {
+export function issueCollaboratorInvite(
+  vaultPayload,
+  handle,
+  { policyTag, validHours = 72, maxEpoch = 1 } = {},
+) {
   const cleanHandle = normalizeOrgLabel(handle);
   const address = normalizeAddress(`o:${cleanHandle}@${vaultPayload.org}`);
-  const pol = policyTag || vaultPayload.defaultPolicyTag || 'model-a';
+  const pol =
+    policyTag === 'model-b'
+      ? vaultPayload.defaultPolicyTag?.startsWith('model-b:')
+        ? vaultPayload.defaultPolicyTag
+        : deriveOrgEscrowPolicyFromSeedHex(vaultPayload.orgRootSeedHex, 3, 5).policyTag
+      : policyTag || vaultPayload.defaultPolicyTag || 'model-a';
+  const boundedEpoch = Math.max(1, Number(maxEpoch) || 1);
   const expiresAtMs = Date.now() + Math.max(1, Number(validHours)) * 3600 * 1000;
 
   const rootSk = deriveOrgRootSkFromSeedHex(vaultPayload.orgRootSeedHex);
@@ -164,16 +253,19 @@ export function issueCollaboratorInvite(vaultPayload, handle, { policyTag, valid
   const invitePkHex = bytesToHex(ed25519.getPublicKey(inviteSk));
 
   const digest = blake3(
-    utf8(`FSMP-ORG-INVITE-v1|${address}|${invitePkHex}|${orgRootPkHex}|${pol}|${expiresAtMs}`),
+    utf8(
+      `FSMP-ORG-INVITE-v2|${address}|${invitePkHex}|${orgRootPkHex}|${pol}|${boundedEpoch}|${expiresAtMs}`,
+    ),
   );
   const grantSigHex = bytesToHex(ed25519.sign(digest, rootSk));
 
   return {
-    format: 'fsmp-org-invite-v1',
+    format: 'fsmp-org-invite-v2',
     org: vaultPayload.org,
     address,
     relayUrl: vaultPayload.relayUrl,
     policyTag: pol,
+    maxEpoch: boundedEpoch,
     expiresAtMs,
     orgRootPkHex,
     invitePkHex,
@@ -182,7 +274,11 @@ export function issueCollaboratorInvite(vaultPayload, handle, { policyTag, valid
   };
 }
 
-export function issuePreconfiguredMailbox(vaultPayload, handle, { claimEpoch = 1, policyMode = 'model-a', mailboxSeedHex = null } = {}) {
+export function issuePreconfiguredMailbox(
+  vaultPayload,
+  handle,
+  { claimEpoch = 1, maxEpoch = claimEpoch, validDays = 365, policyMode = 'model-a', mailboxSeedHex = null } = {},
+) {
   const cleanHandle = normalizeOrgLabel(handle);
   const address = normalizeAddress(`o:${cleanHandle}@${vaultPayload.org}`);
   const seedHex = (mailboxSeedHex || bytesToHex(randomBytes(32))).toLowerCase();
@@ -191,24 +287,40 @@ export function issuePreconfiguredMailbox(vaultPayload, handle, { claimEpoch = 1
 
   const rootSk = deriveOrgRootSkFromSeedHex(vaultPayload.orgRootSeedHex);
   const orgRootPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
-  const pol = policyMode === 'model-b' ? vaultPayload.defaultPolicyTag : 'model-a';
-  const digest = blake3(utf8(`FSMP-ORG-CERT-v1|${address}|${mailboxPkHex}|${orgRootPkHex}|${pol}`));
+  const pol =
+    policyMode === 'model-b'
+      ? vaultPayload.defaultPolicyTag?.startsWith('model-b:')
+        ? vaultPayload.defaultPolicyTag
+        : deriveOrgEscrowPolicyFromSeedHex(vaultPayload.orgRootSeedHex, 3, 5).policyTag
+      : 'model-a';
+  const boundedMaxEpoch = Math.max(Math.max(1, Number(claimEpoch) || 1), Number(maxEpoch) || 1);
+  const expiresAtMs =
+    Number(validDays) <= 0 ? 0 : Date.now() + Number(validDays) * 86_400_000;
+  const digest = blake3(
+    utf8(`FSMP-ORG-CERT-v2|${address}|${mailboxPkHex}|${orgRootPkHex}|${pol}|${boundedMaxEpoch}|${expiresAtMs}`),
+  );
   const certSigHex = bytesToHex(ed25519.sign(digest, rootSk));
+  const cert2 = `cert2:${boundedMaxEpoch}:${expiresAtMs}:${certSigHex}`;
 
   return {
-    version: 1,
+    version: 2,
     address,
     bridgeEmail: `${cleanHandle}@${vaultPayload.org}.o.fsmp`,
     seedHex,
     relayUrls: [vaultPayload.relayUrl],
-    policyMode,
+    policyMode: pol,
     claimEpoch: Math.max(1, Number(claimEpoch) || 1),
-    fsmpOrgCert: `${orgRootPkHex}:${certSigHex}`,
+    maxEpoch: boundedMaxEpoch,
+    expiresAtMs,
+    fsmpOrgCert: `${orgRootPkHex}:${cert2}`,
   };
 }
 
 export function redeemCollaboratorInvite(invite, mailboxSeedHex = null) {
-  if (!invite || invite.format !== 'fsmp-org-invite-v1') {
+  if (
+    !invite ||
+    (invite.format !== 'fsmp-org-invite-v2' && invite.format !== 'fsmp-org-invite-v1')
+  ) {
     throw new Error('Invalid .fsmp-invite file');
   }
   const address = normalizeAddress(invite.address);
@@ -218,16 +330,58 @@ export function redeemCollaboratorInvite(invite, mailboxSeedHex = null) {
   const inviteSk = hexToBytes(invite.inviteSkHex);
   const invitePkHex = bytesToHex(ed25519.getPublicKey(inviteSk));
 
-  const digest = blake3(utf8(`FSMP-INVITE-BIND-v1|${address}|${mailboxPkHex}|${invitePkHex}`));
-  const bindSigHex = bytesToHex(ed25519.sign(digest, inviteSk));
-  const chained = `invite1:${invitePkHex}:${invite.expiresAtMs}:${invite.grantSigHex.toLowerCase()}:${bindSigHex}`;
+  let chained;
+  if (invite.format === 'fsmp-org-invite-v2') {
+    const maxEpoch = Math.max(1, Number(invite.maxEpoch) || 1);
+    const digest = blake3(
+      utf8(
+        `FSMP-INVITE-BIND-v2|${address}|${mailboxPkHex}|${invitePkHex}|${maxEpoch}|${invite.expiresAtMs}`,
+      ),
+    );
+    const bindSigHex = bytesToHex(ed25519.sign(digest, inviteSk));
+    chained = `invite2:${invitePkHex}:${maxEpoch}:${invite.expiresAtMs}:${invite.grantSigHex.toLowerCase()}:${bindSigHex}`;
+  } else {
+    const digest = blake3(utf8(`FSMP-INVITE-BIND-v1|${address}|${mailboxPkHex}|${invitePkHex}`));
+    const bindSigHex = bytesToHex(ed25519.sign(digest, inviteSk));
+    chained = `invite1:${invitePkHex}:${invite.expiresAtMs}:${invite.grantSigHex.toLowerCase()}:${bindSigHex}`;
+  }
 
   return {
     address,
     seedHex,
     relayUrl: invite.relayUrl,
+    policyTag: invite.policyTag || 'model-a',
     policyMode: String(invite.policyTag || 'model-a').startsWith('model-b') ? 'model-b' : 'model-a',
     fsmpOrgCert: `${invite.orgRootPkHex.toLowerCase()}:${chained}`,
+  };
+}
+
+export function signOrgMailboxRevocation(
+  vaultPayload,
+  handle,
+  { minValidEpoch = 2, revokedEd25519PkHex = '*' } = {},
+) {
+  const cleanHandle = normalizeOrgLabel(handle);
+  const address = normalizeAddress(`o:${cleanHandle}@${vaultPayload.org}`);
+  const rootSk = deriveOrgRootSkFromSeedHex(vaultPayload.orgRootSeedHex);
+  const orgRootPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
+  const minEp = Math.max(2, Number(minValidEpoch) || 2);
+  const timestampMs = Date.now();
+  const revokedNorm =
+    revokedEd25519PkHex && revokedEd25519PkHex.trim() !== '*'
+      ? revokedEd25519PkHex.trim().toLowerCase()
+      : '*';
+  const digest = blake3(
+    utf8(`FSMP-ORG-REVOKE-v1|${address}|${orgRootPkHex}|${minEp}|${revokedNorm}|${timestampMs}`),
+  );
+  const sigHex = bytesToHex(ed25519.sign(digest, rootSk));
+  return {
+    address,
+    orgRootPkHex,
+    minValidEpoch: minEp,
+    ...(revokedNorm !== '*' ? { revokedEd25519PkHex: revokedNorm } : {}),
+    timestampMs,
+    sigHex,
   };
 }
 
@@ -415,6 +569,106 @@ export function buildOrgShamirShareFiles(orgName, relayUrl, shares) {
   });
 }
 
+export function buildSovereignShamirShareFiles({
+  scope = 'personal',
+  target,
+  relayUrls = [],
+  seedHex,
+  threshold = 3,
+  total = 5,
+}) {
+  const cleanScope = String(scope || 'personal').trim().toLowerCase();
+  if (!['personal', 'org-root', 'org-mailbox'].includes(cleanScope)) {
+    throw new Error(`Unsupported share scope: ${scope}`);
+  }
+  const cleanTarget = String(target || '').trim().toLowerCase();
+  if (!cleanTarget) throw new Error('Target address or org name is required');
+  const seed = hexToBytes(seedHex);
+  if (seed.length !== 32) throw new Error('Master seed must be 32 bytes (64 hex chars)');
+  const cleanRelays = (Array.isArray(relayUrls) ? relayUrls : [relayUrls])
+    .map((u) => String(u || '').trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const shares = splitSecret(seed, threshold, total);
+  const prefix =
+    cleanTarget
+      .replace(/^p:/, '')
+      .replace(/^o:/, '')
+      .replace(/[^a-z0-9._-]+/g, '_') || 'sovereign';
+
+  return shares.map((rawShare) => {
+    const share = normalizeShare(rawShare);
+    return {
+      fileName: `${prefix}-share-${share.index}-of-${total}.fsmp-share`,
+      content: {
+        format: 'fsmp-shamir-share-v2',
+        scope: cleanScope,
+        target: cleanTarget,
+        relayUrls: cleanRelays,
+        shareIndex: share.index,
+        threshold: share.threshold,
+        total: share.total,
+        share,
+      },
+    };
+  });
+}
+
+export function extractAnyShamirShare(obj) {
+  if (!obj || typeof obj !== 'object') {
+    throw new Error('Invalid .fsmp-share file');
+  }
+  if (obj.format === 'fsmp-shamir-share-v2' && obj.share) {
+    return {
+      format: 'fsmp-shamir-share-v2',
+      scope: String(obj.scope || 'personal').toLowerCase(),
+      target: String(obj.target || '').toLowerCase(),
+      relayUrls: Array.isArray(obj.relayUrls) ? obj.relayUrls : [],
+      share: normalizeShare(obj.share),
+    };
+  }
+  if (obj.format === 'fsmp-org-shamir-share-v1' && obj.share) {
+    const relay = String(obj.relayUrl || '').trim().replace(/\/+$/, '');
+    return {
+      format: 'fsmp-org-shamir-share-v1',
+      scope: 'org-root',
+      target: String(obj.org || '').toLowerCase(),
+      relayUrls: relay ? [relay] : [],
+      share: normalizeShare(obj.share),
+    };
+  }
+  if (typeof obj.index === 'number' && (obj.dataHex || obj.data)) {
+    return {
+      format: 'raw-share',
+      scope: 'unknown',
+      target: '',
+      relayUrls: [],
+      share: normalizeShare(obj),
+    };
+  }
+  throw new Error('Unrecognized Shamir share file');
+}
+
+export function recoverFromShamirShareFiles(objs) {
+  const parsed = (objs || []).map(extractAnyShamirShare);
+  if (parsed.length === 0) throw new Error('At least one .fsmp-share file is required');
+  const target = parsed[0].target;
+  const scope = parsed[0].scope;
+  const relays = [];
+  for (const item of parsed) {
+    if (target && item.target && item.target !== target) {
+      throw new Error(`Mismatched share target: ${item.target} vs ${target}`);
+    }
+    if (scope && item.scope && item.scope !== scope) {
+      throw new Error(`Mismatched share scope: ${item.scope} vs ${scope}`);
+    }
+    for (const r of item.relayUrls || []) {
+      if (r && !relays.includes(r)) relays.push(r);
+    }
+  }
+  const seedHex = bytesToHex(recoverSecret(parsed.map((p) => p.share)));
+  return { scope, target, relayUrls: relays, seedHex };
+}
+
 export function extractOrgShamirShare(obj) {
   if (!obj || typeof obj !== 'object') {
     throw new Error('Invalid .fsmp-share file');
@@ -423,6 +677,13 @@ export function extractOrgShamirShare(obj) {
     return {
       org: obj.org || null,
       relayUrl: obj.relayUrl || null,
+      share: normalizeShare(obj.share),
+    };
+  }
+  if (obj.format === 'fsmp-shamir-share-v2' && obj.share) {
+    return {
+      org: obj.target || null,
+      relayUrl: (obj.relayUrls && obj.relayUrls[0]) || null,
       share: normalizeShare(obj.share),
     };
   }

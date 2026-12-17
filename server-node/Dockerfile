@@ -13,4 +13,4 @@ ENV HOST=0.0.0.0
 ENV FSMP_DATA_DIR=/data
 EXPOSE 7700
 
-CMD ["node", "src/index.js"]
+CMD ["node", "--no-warnings", "src/index.js"]

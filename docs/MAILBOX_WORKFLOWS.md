@@ -1,85 +1,87 @@
-# FSMP Mailbox Creation, Identity Certificates & Recovery Workflows
+# FSMP Mailbox Creation, Identity Certificates & Recovery Workflows (`v0.7.0`)
 
-> **Unified lifecycle for both today's Transition Bridge (`FSMP Bridge` / `fsmpd` + Thunderbird / Gmail) and future native FSMP mail clients.**
+> **Unified lifecycle for both today's Multi-Account Transition Bridge (`FSMP Bridge` / `fsmpd` + Thunderbird / Gmail) and native FSMP mail clients.**
 
 ---
 
 ## 1. Personal Mailboxes (`p:`) — Single-Actor Workflow
 
-A personal mailbox (`p:<alias>` or `p:<alias>#<tag>`) involves **one single actor**: the individual owner. All cryptographic steps run inside the core FSMP libraries (`fsmp-identity`, `fsmp-wire`, `fsmp-crdt`, `fsmp-recovery`) on the user's own device, whether invoked through the local bridge today or a native client tomorrow.
+A personal mailbox (`p:<alias>` or `p:<alias>#<tag>`) involves **one single actor**: the individual owner. All cryptographic steps run inside the core FSMP libraries (`fsmp-identity`, `fsmp-wire`, `fsmp-crdt`, `fsmp-recovery`) on the user's own device.
 
 ```mermaid
 flowchart TD
     A["1. Enter desired address (e.g. p:mario.rossi)"] --> B["Check Relay Ledger (409?)"]
-    B -- "Free" --> C["Mine PoW NameClaim & lock on Merkle Tree"]
-    B -- "Taken (409)" --> D["Suggest memorable tag (p:mario.rossi#vela42)"] --> C
-    C --> E["2. Export Encrypted .fsmpid Certificate (16+ chars + Double-Check + Eye)"]
-    E --> F["3a. Pair 2nd Device (Desktop <-> Phone CRDT Sync)"]
-    E --> G["3b. House-Fire Survival: Blind Cloud .fsmpid Backup"]
-    E --> H["3c. Forgot Passphrase: 1 Offline USB (.fsmp-usb-recovery, 5 Questions / 3-of-5)"]
+    B -- "Free" --> C["Mine PoW NameClaim & pin KT STH"]
+    B -- "Taken / Confusable (409)" --> D["Suggest memorable tag (p:mario.rossi#stel42)"] --> C
+    C --> E["2. Export Argon2id .fsmpid Certificate (16+ chars + Double-Check + Eye)"]
+    E --> F["3a. Pair 2nd Device (CRDT + DeviceGrant + PQXDH Prekey Sync)"]
+    E --> G["3b. Disaster Backup: Blind Cloud .fsmpid"]
+    E --> H["3c. Passphrase Recovery: 3-of-5 Shamir .fsmp-share Kit"]
 ```
 
 ### Step-by-Step Lifecycle
 
-1. **Registration & Collision Handling (`409` → `#tag`):**
-   - The library generates a local CSPRNG `256`-bit Master Seed (`64` hex chars), derives `Ed25519` (`FSMP-MASTER-SK-v1`), `X-Wing` (`X25519 + ML-KEM-768`), and `CRDT` sync keys, plus a random loopback password (`FSMP_LOCAL_PASSWORD`).
-   - It checks the PoW Merkle Ledger: if `p:mario.rossi` is already claimed (`409`), the UI offers the deterministic memorable suffix derived from the user's public key (e.g. `p:mario.rossi#vela42` → bridge email `mario.rossi.vela42@p.fsmp`).
-2. **Mandatory Encrypted Identity Certificate (`.fsmpid`):**
-   - Immediately after registration, the user supplies a protection passphrase (minimum **16 characters** — `MIN_CERT_PASSPHRASE_CHARS = 16`, e.g., a 4-word passphrase — entered with a Show/Hide Eye toggle and mandatory double confirmation to prevent typos) to resist AI-assisted cracking and Post-Quantum Grover search on offline cloud backups.
-   - The library writes `<alias>.fsmpid` (`fsmp-encrypted-cert-v1`), encrypting the JSON seed bundle with **`blake3-iter-65536`** (`FSMP-CERT-KDF-v1`) + **`XChaCha20-Poly1305`**.
-3. **Second Device Pairing & Live Sync:**
-   - On Desktop (or another device), choose **Import `.fsmpid` Certificate**, enter the passphrase, and the second device generates its own device key and converges via encrypted `CRDT` operations (`FrameKind::CrdtSync`).
-4. **Total-Loss / House-Fire & Forgotten-Passphrase Recovery (`p:` Standard):**
-   - **Lifeline A — Blind Cloud Backup:** Upload `<alias>.fsmpid` to Google Drive, iCloud, Dropbox, or a USB drive. Without your passphrase, the `XChaCha20-Poly1305` ciphertext is computationally indistinguishable from random noise.
-   - **Lifeline B — Single-USB 5-Question Emergency Key (`.fsmp-usb-recovery`, `3-of-5`):** Exclusive personal recovery standard (`fsmp-personal-usb-recovery-v1`). The owner writes **5 free-form personal questions** and answers; the 256-bit Master Seed is Shamir-split `3-of-5`, and each share is XOR-masked with **`blake3-iter-131072`** (`FSMP-USB-QA-KDF-v1`) over the normalized answer (case/accents/spaces/hyphens stripped) **with zero per-question MAC oracle**. Store `<alias>.fsmp-usb-recovery` on one offline USB drive (never in cloud). Even if up to 2 answers are forgotten later, any **3 of 5** matching answers unlock full account recovery without needing any passphrase.
+1. **Registration, Confusable Guard & Collision Handling (`409` → `#tag`):**
+   - The client generates a CSPRNG `256`-bit Master Seed (`64` hex chars), derives `Ed25519` (`FSMP-MASTER-SK-v1`), `X-Wing` (`X25519 + ML-KEM-768`), PQXDH prekeys, and `CRDT` sync keys, plus a per-account CSPRNG loopback password (`localPassword`).
+   - Relays check both exact availability and Unicode confusable skeleton collisions (`409`). If `p:mario.rossi` is already claimed, the UI offers the deterministic memorable suffix derived from `Ed25519` (`p:mario.rossi#stel42` → bridge email `mario.rossi.stel42@p.fsmp`).
+   - Clients verify both the binary `NameClaim` Merkle inclusion proof and the RFC 6962 Key Transparency consistency proof, pinning the relay's Signed Tree Head (`STH`).
+2. **Mandatory Encrypted Identity Certificate (`.fsmpid` — `v2 Argon2id`):**
+   - Immediately after registration, the user sets a protection passphrase (minimum **16 characters** — `MIN_CERT_PASSPHRASE_CHARS = 16` — entered with Show/Hide Eye toggle and mandatory double confirmation).
+   - The client exports `<alias>.fsmpid` (`fsmp-encrypted-cert-v2`), encrypting the JSON seed bundle with **`Argon2id` (`m=19456 KiB, t=2, p=1`)** + **`XChaCha20-Poly1305`** (authenticated with AAD `FSMP-CERT-v2|<certKind>|<hint>`). Legacy `fsmp-encrypted-cert-v1` backups remain readable on import for smooth migration.
+3. **Second Device Pairing, PQXDH Sync & Device Governance:**
+   - Importing `.fsmpid` on a second device registers a new device key signed by `MasterSeed` (`DeviceGrant`) and synchronizes mailbox folders, trusted contacts, shredded tombstones, and device-namespaced PQXDH one-time prekey seeds over encrypted `FrameKind::CrdtDelta` frames.
+   - Compromised devices can be revoked at any time via `POST /api/devices/revoke` (`DeviceRevocation` signed by `MasterSeed`).
+4. **Unified Disaster & Passphrase-Loss Recovery (`3-of-5` `.fsmp-share`):**
+   - **Lifeline A — Blind Cloud Backup:** Store `<alias>.fsmpid` anywhere (cloud drive or offline media). Without the 16+ char passphrase, `Argon2id` + `XChaCha20-Poly1305` reveals no metadata or key material.
+   - **Lifeline B — Unified `3-of-5` Shamir Kit (`fsmp-shamir-share-v2`):** Both `p:` and `o:` accounts share the unified `SovereignShamirShareFile` standard (`POST /api/recovery/shamir-kit`), exporting 5 individual `.fsmp-share` files distributed across trusted USB sticks, safes, or custodians. Any **3 of 5** shares reconstruct the 256-bit Master Seed via `GF(2^8)` Lagrange interpolation with `BLAKE3` commitment verification. (Previously generated `.fsmp-usb-recovery` vaults remain supported for restore.)
 
 ---
 
 ## 2. Organizational Mailboxes (`o:`) — Two-Actor Workflow
 
-An organizational mailbox (`o:<handle>@<org>`) separates **authority** (`Actor 1: Organization Admin`) from **usage** (`Actor 2: Collaborator / Department`). Any relay (such as `https://fsmp.narrasite.com/org`) serves the **Admin Web Portal**, but **100% of key generation, Shamir splitting, PoW mining, and signing runs locally in the Admin's browser**: `K_org_root` never touches the server!
+An organizational mailbox (`o:<handle>@<org>`) separates **authority** (`Actor 1: Organization Admin`) from **usage** (`Actor 2: Collaborator / Department`). Any public or self-hosted relay (such as `https://fsmp.narrasite.com/org`) serves the Admin Web Portal, while **100% of `K_org_root` generation, Shamir splitting, PoW mining, certificate issuance, and revocation signing runs locally in the Admin's browser or `fsmp-org` CLI**.
 
 ```mermaid
 sequenceDiagram
-    participant Admin as Actor 1: Org Admin (Browser /org)
+    participant Admin as Actor 1: Org Admin (Browser /org or fsmp-org)
     participant Relay as Blind ZK-Relay (https://fsmp.narrasite.com)
     participant Staff as Actor 2: Collaborator Device (Bridge / Native)
 
-    Note over Admin,Relay: Phase 0: Found #org (Browser-side K_org_root)
+    Note over Admin,Relay: Phase 0: Found #org & Optional DNS Tier
     Admin->>Relay: POST /api/v1/ledger/org-claim (FSMP-ORG-ROOT-v1)
-    Admin-->>Admin: Download encrypted .fsmp-org + 5 individual .fsmp-share USB files (3-of-5)
+    Admin-->>Admin: Save Argon2id .fsmp-org + 5 .fsmp-share files (3-of-5)
+    Admin-->>Relay: Optional POST /api/v1/ledger/org-verify-dns (dns-verified)
 
-    Note over Admin,Staff: Mode A: Zero-Knowledge Collaborator Invite (.fsmp-invite)
-    Admin-->>Admin: Unlock .fsmp-org in browser & sign 1-time invite voucher
-    Admin->>Staff: Send .fsmp-invite (file / QR)
+    Note over Admin,Staff: Mode A: Zero-Knowledge Collaborator Invite (invite2:)
+    Admin-->>Admin: Sign bounded invite2 voucher (maxEpoch + expiresAtMs)
+    Admin->>Staff: Deliver .fsmp-invite
     Staff-->>Staff: Generate private 256-bit seed locally + bind invite
-    Staff->>Relay: POST /api/v1/ledger/claim (orgCertSigHex = invite1:...)
+    Staff->>Relay: POST /api/v1/ledger/claim (orgCertSigHex = invite2:...)
 
-    Note over Admin,Staff: Mode B: Pre-Configured Role Mailbox (.fsmpid)
-    Admin-->>Admin: Generate shared mailbox seed + direct FSMP-ORG-CERT-v1
-    Admin->>Staff: Deliver encrypted .fsmpid + passphrase
+    Note over Admin,Staff: Mode B: Pre-Configured Role Mailbox (.fsmpid with cert2:)
+    Admin-->>Admin: Generate shared mailbox seed + cert2 delegation
+    Admin->>Staff: Deliver Argon2id .fsmpid + passphrase
     Staff->>Relay: Import .fsmpid & POST /api/v1/ledger/claim
 ```
 
 ### Step-by-Step Lifecycle
 
-1. **Phase 0 — Founding the Organization (`#<org>`):**
-   - Admin opens `https://<relay>/org`, enters `<org>` and a Master Passphrase (minimum **16 characters**, e.g., 4 words, with Show/Hide Eye toggle and mandatory double-entry confirmation).
-   - Browser generates `K_org_root`, mines `OrgRootClaim` (`FSMP_POW_BITS + 2`), registers it on `POST /api/v1/ledger/org-claim`, exports `<org>.fsmp-org`, and provides **5 individual `.fsmp-share` USB files** (`3-of-5` Multi-USB Shamir Kit). Organizations never rely on single-person security questions: storing the 5 shares on separate USB drives / trustees allows resetting a forgotten `.fsmp-org` passphrase from any 3 shares sequentially on `/org`.
-2. **Actor 1 — Creating Mailboxes from `/org`:**
-   - Admin unlocks `<org>.fsmp-org` (or reconstructs it via 3 Shamir shares) in browser memory and chooses a handle + policy (`model-a` Zero-Knowledge or `model-b` 2-of-3 legal escrow):
-   - **Mode A (Personal Staff — `.fsmp-invite`):** Browser creates a single-use, time-bounded `.fsmp-invite` (`FSMP-ORG-INVITE-v1` signed by `K_org_root`) containing an ephemeral invitation keypair (`invitePkHex`/`inviteSkHex`). The Admin never learns the collaborator's private mailbox keys!
-   - **Mode B (Shared Department Role, e.g. `o:info@<org>`, `o:support@<org>` — `.fsmpid`):** Browser creates a ready-to-run encrypted `.fsmpid` pre-signed with direct `FSMP-ORG-CERT-v1` (`<orgRootPkHex>:<orgCertSigHex>`).
-3. **Actor 2 — Collaborator Activation:**
-   - **For `.fsmp-invite`:** Collaborator opens FSMP Bridge (Android or Docker `FSMP_INVITE_FILE`), loads the `.fsmp-invite`, and the device generates a fresh `256`-bit Master Seed locally, signs the binding (`FSMP-INVITE-BIND-v1`), chains `invite1:<invitePkHex>:<expiresAtMs>:<grantSigHex>:<bindSigHex>`, claims `o:<handle>@<org>`, and prompts them to export their personal `.fsmpid` backup.
-   - **For `.fsmpid`:** Collaborator/operator imports the `.fsmpid` + passphrase (`FSMP_CERT_FILE` + `FSMP_CERT_PASSPHRASE` or Android Bridge import) and connects Thunderbird / Gmail to `<handle>@<org>.o.fsmp`.
-4. **Revocation / Key Rotation (`epoch + 1`):**
-   - When offboarding a staff member or rotating a shared role, Admin opens `/org` and issues a fresh `.fsmp-invite` or `.fsmpid` with an incremented `claimEpoch` (`epoch > previous`), cutting off the old device on the Merkle Ledger.
+1. **Phase 0 — Founding `#<org>` & Multi-Relay Redundancy:**
+   - Admin opens `https://<relay>/org` (or runs `fsmp-org init`), chooses `<org>` and a 16+ char Master Passphrase, mines `OrgRootClaim`, exports `<org>.fsmp-org` (`Argon2id` encrypted), and stores the **5 `.fsmp-share` USB files** (`fsmp-shamir-share-v2`, `3-of-5`).
+   - Because `K_org_root` is entirely portable and independent of any single server, the admin can deploy redundant relays (`fsmp2.example.com`) or resurrect their entire organization ledger on a new relay at any time.
+   - Optionally anchor `<org>` to a real domain via **Dual-Tier DNS / `.well-known` verification** (`POST /api/v1/ledger/org-verify-dns`).
+2. **Actor 1 — Creating Bounded Mailboxes (`cert2:` & `invite2:`):**
+   - **Mode A (Personal Staff — `.fsmp-invite`):** Creates a time-bounded, `maxEpoch`-capped voucher (`invite2:<invitePkHex>:<maxEpoch>:<expiresAtMs>:<grantSigHex>:<bindSigHex>`). The Admin never learns the collaborator's private decryption key.
+   - **Mode B (Departmental Role — `.fsmpid` with `cert2:`):** Creates an encrypted `.fsmpid` carrying `cert2:<maxEpoch>:<expiresAtMs>:<sigHex>`.
+3. **Actor 2 — Multi-Account Loopback Activation:**
+   - Collaborators can run their personal `p:` mailbox **and** one or more `o:` organizational mailboxes simultaneously on a single `fsmpd` daemon (via `/api/accounts` or Android Bridge multi-account UI), each exposing its own bridge email (`alice@p.fsmp`, `bob@acme.o.fsmp`) and per-account password on `127.0.0.1:1143` / `:1025`.
+4. **Revocation & Rotation (`org-revoke` & `epoch + 1`):**
+   - To revoke an employee or role key, Admin submits a signed **`OrgMailboxRevocation`** (`POST /api/v1/ledger/org-revoke` via `fsmp-org revoke` or `/org`). Relays evict stale claims, append the revocation to `kt_log`, and block any prior `cert2:`/`invite2:` token below `minValidEpoch`.
 
 ---
 
-## 3. Mandatory Security Invariants (`p:` & `o:`)
+## 3. Mandatory Security Invariants (`v0.7.0`)
 
-1. **Mutual Sender Anti-Spoofing (`poll_mail_queue` ↔ Merkle Ledger):** Every incoming decrypted envelope is only admitted to `Inbox` after resolving `sender_address` via `resolve_k_anon` and verifying that `sender_ed25519_pk` matches the Ledger's verified public key (including valid `K_org_root` delegation for `o:` addresses). Forged or mismatched envelopes are dropped immediately.
-2. **Sender Registration Lock (`403` / `409` Guard):** If a relay rejects the local daemon's `NameClaim` with `403` (missing/invalid org cert) or `409` (already owned by another key), `fsmpd` sets `identity_error`, alerts the user, and refuses outbound `SMTP` / `/api/send` with permanent **`550 5.7.1`** rather than emitting unverifiable frames.
-3. **Loopback Authentication (`FSMP_LOCAL_PASSWORD`):** When configured (`FSMP_LOCAL_PASSWORD` or generated on Android/Desktop onboarding), `127.0.0.1` IMAP (`1143`) and SMTP (`1025`) reject unauthenticated local processes (`NO` / `530 5.7.0`), matching the credential written into `.k9s`.
+1. **Sender Claim & `2-DH` Verification:** Every incoming envelope is checked against the Key-Transparency-pinned ledger claim (`ed25519_pk`, `x25519_pk`, and valid non-expired, non-revoked `o:` delegation). Spoofed frames are dropped before `Inbox` / `Requests` admission.
+2. **Cold-Contact `Requests` Triage:** Unknown senders passing anti-spam PoW land in `Folder::Requests` by default until explicitly promoted (`CrdtMutation::TrustContact`).
+3. **Authenticated Relay & Loopback Boundaries:** Relay pull/live/ACK/passes/prekeys require fresh `Ed25519` `FSMP-RELAY-AUTH-v2` signatures; loopback `:7780` requires `FSMP_ADMIN_TOKEN` + `Host`/`Origin` checks; loopback `:1143`/`:1025` require each account's CSPRNG `localPassword` and enforce `MAIL FROM` ownership.

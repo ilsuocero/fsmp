@@ -1,20 +1,21 @@
 import {
   base64ToBytes,
+  buildRelayAuthHeaders,
   bytesToBase64,
   bytesToHex,
   deriveIdentityFromSeed,
   hexToBytes,
   mineAndSignClaim,
   normalizeAddress,
-  openEnvelope,
-  packFixedFrame,
+  openAsymmetricFrame,
   prefixBucketHex,
   randomBytes,
   recoverSecret,
-  sealEnvelope,
+  sealEnvelopeFrame,
   splitSecret,
-  unpackFixedFrame,
+  utf8,
   verifyClaimAndProof,
+  verifySenderClaimBinding,
 } from './fsmp-core.js';
 
 const STORAGE_KEY = 'fsmp_mobile_state_v1';
@@ -123,16 +124,39 @@ async function registerIdentity() {
 async function pollInbox() {
   try {
     const url = `${state.relayUrl}/api/v1/relay/pull/${identity.mailboxTagHex}?after=${state.cursor}`;
-    const res = await nativeFetch('GET', url, {}, null, state.lanIpOverride);
+    const authHdrs = buildRelayAuthHeaders(
+      identity,
+      'relay_pull',
+      identity.mailboxTagHex,
+      String(state.cursor),
+    );
+    const res = await nativeFetch('GET', url, authHdrs, null, state.lanIpOverride);
     if (!res.ok) return;
     const pull = res.json();
     let changed = false;
+    const ackSeqs = [];
     for (const f of pull.frames || []) {
+      if (Number.isInteger(f.seq) && f.seq > 0) ackSeqs.push(f.seq);
       const raw = base64ToBytes(f.dataBase64);
-      const { kind, payload } = unpackFixedFrame(raw);
-      if (kind !== 0x01 && kind !== 0x02) continue;
       try {
-        const opened = openEnvelope(payload, identity);
+        const opened = openAsymmetricFrame(raw, identity);
+        if (opened.kind !== 0x01 && opened.kind !== 0x02) continue;
+        const senderAddr = normalizeAddress(opened.content.senderAddress);
+        const senderPrefix = prefixBucketHex(senderAddr);
+        const bRes = await nativeFetch(
+          'GET',
+          `${state.relayUrl}/api/v1/ledger/bucket/${senderPrefix}`,
+          {},
+          null,
+          state.lanIpOverride,
+        );
+        if (!bRes.ok) continue;
+        const bData = bRes.json();
+        const sEntry = (bData.entries || []).find((e) => e.claim.address === senderAddr);
+        if (!sEntry) continue;
+        verifyClaimAndProof(sEntry.claim, sEntry.claimHashHex, sEntry.proof, state.claimPowBits);
+        verifySenderClaimBinding(opened.content, sEntry.claim);
+
         const msgId = opened.content.msgId;
         if (
           state.shreddedIds.includes(msgId) ||
@@ -155,8 +179,23 @@ async function pollInbox() {
         });
         changed = true;
       } catch {
-        // Ignore frames not decryptable by this key
+        // Ignore frames not decryptable by this key or failing sender anti-spoofing checks
       }
+    }
+    if (ackSeqs.length > 0) {
+      const sortedSeqs = [...new Set(ackSeqs)].sort((a, b) => a - b);
+      const scope = `${sortedSeqs.join(',')}|`;
+      const ackHdrs = {
+        'Content-Type': 'application/json',
+        ...buildRelayAuthHeaders(identity, 'relay_ack', identity.mailboxTagHex, scope),
+      };
+      await nativeFetch(
+        'POST',
+        `${state.relayUrl}/api/v1/relay/ack`,
+        ackHdrs,
+        utf8(JSON.stringify({ mailboxTagHex: identity.mailboxTagHex, seqs: sortedSeqs, liveTokens: [] })),
+        state.lanIpOverride,
+      ).catch(() => {});
     }
     if ((pull.nextCursor || 0) > state.cursor) {
       state.cursor = pull.nextCursor;
@@ -197,18 +236,12 @@ async function sendMobileMessage() {
 
     setStatusBanner('Sealing X-Wing PQ envelope & mining 4096B stamp...');
     await new Promise((r) => setTimeout(r, 20));
-    const { compact, content } = sealEnvelope({
+    const { frame, content } = sealEnvelopeFrame({
       senderIdentity: identity,
       recipientClaim: entry.claim,
       subject,
       bodyMarkdown,
       authMode,
-    });
-    const destTag = hexToBytes(entry.claim.mailboxTagHex);
-    const frame = packFixedFrame({
-      kind: 0x01,
-      mailboxTag: destTag,
-      payload: compact,
       stampPowBits: state.stampPowBits,
     });
 

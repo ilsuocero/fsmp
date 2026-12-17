@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+argon2.workspace = true
 blake3.workspace = true
 chacha20poly1305.workspace = true
-ciborium.workspace = true
 ed25519-dalek.workspace = true
 fips203.workspace = true
 fsmp-identity = { path = "../fsmp-identity" }
@@ -15,5 +15,6 @@ hex.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha3.workspace = true
 thiserror.workspace = true
 x25519-dalek.workspace = true

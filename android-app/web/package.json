@@ -1,10 +1,10 @@
 {
   "name": "fsmp-android-web",
-  "version": "0.2.0",
+  "version": "0.7.0",
   "description": "FSMP Post-Quantum Hybrid Core & Mobile Web UI for Android",
   "type": "module",
   "scripts": {
-    "build": "esbuild src/app.js --bundle --format=iife --outfile=../app/src/main/assets/www/bundle.js --minify",
+    "build": "esbuild src/app.js --bundle --format=iife --outfile=../app/src/main/assets/www/bundle.js --minify && esbuild src/cert-crypto.js --bundle --format=iife --global-name=FsmpCert --outfile=../app/src/main/assets/www/fsmp-cert.js --minify && esbuild src/cert-crypto.js --bundle --format=iife --global-name=FsmpCert --outfile=../../server-node/src/org-portal-bundle.js --minify",
     "test": "node --test test/*.test.js"
   },
   "license": "MIT OR Apache-2.0",

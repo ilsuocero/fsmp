@@ -1,20 +1,29 @@
+use crate::registry::{
+    constant_time_eq, AccountRegistry, AccountSummary, AddAccountRequest,
+};
 use crate::state::AppState;
 use axum::{
-    extract::{Path, State},
-    http::{header, StatusCode},
-    response::{Html, IntoResponse},
-    routing::{get, post},
+    extract::{Path, Query, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, post},
     Json, Router,
 };
-use fsmp_crdt::{CrdtMutation, Folder, StoredMessage};
+use fsmp_crdt::{CrdtMutation, DeviceRevocation, Folder, StoredMessage};
 use fsmp_identity::EnterprisePolicy;
 use fsmp_recovery::{
-    create_personal_usb_recovery, recover_personal_usb_recovery, recover_secret, split_secret,
-    PersonalUsbRecoveryFile, UsbAnswerInput, UsbQuestionInput, VerifiableShare,
+    export_shamir_share_kit, parse_any_shamir_share_json, recover_from_shamir_share_files,
+    SovereignShamirShareFile,
 };
 use fsmp_wire::{encrypt_sovereign_cert, AuthMode, MailboxCertPayload};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+#[derive(Deserialize, Default)]
+struct AccountQuery {
+    account: Option<String>,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,7 +42,8 @@ struct StatusResponse {
     smtp_addr: String,
     relays: Vec<String>,
     cached_contacts_count: usize,
-    model_b_trustee_shares: Vec<VerifiableShare>,
+    kt_pinned_relays_count: usize,
+    local_one_time_prekeys_count: usize,
     identity_error: Option<String>,
     local_auth_enabled: bool,
 }
@@ -46,15 +56,15 @@ struct CertExportRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct UsbExportRequest {
-    questions: Vec<UsbQuestionInput>,
+struct ShamirKitRequest {
+    threshold: Option<u8>,
+    total: Option<u8>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct UsbVerifyRequest {
-    recovery_vault: PersonalUsbRecoveryFile,
-    answers: Vec<UsbAnswerInput>,
+struct ShamirVerifyRequest {
+    shares: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +74,7 @@ struct SendRequest {
     subject: String,
     body: String,
     auth_mode: Option<String>,
+    request_delivery_receipt: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -76,20 +87,155 @@ struct FlagRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ShamirSplitRequest {
-    threshold: u8,
-    total: u8,
+struct TrustContactRequest {
+    address: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ShamirRecoverRequest {
-    shares: Vec<VerifiableShare>,
+struct PolicyUpdateRequest {
+    policy: String,
 }
 
-pub fn build_router(state: Arc<AppState>) -> Router {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceRevokeRequest {
+    device_pk_hex: String,
+    reason: Option<String>,
+    #[serde(default)]
+    allow_self: bool,
+}
+
+fn extract_host_only(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(after_open) = s.strip_prefix('[') {
+        if let Some(close) = after_open.find(']') {
+            return after_open[..close].to_string();
+        }
+    }
+    match s.split_once(':') {
+        Some((h, _)) => h.to_string(),
+        None => s,
+    }
+}
+
+fn is_allowed_local_host(host: &str, bind_addr: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if matches!(
+        host,
+        "127.0.0.1"
+            | "localhost"
+            | "::1"
+            | "alice-pc"
+            | "alice-phone"
+            | "bob-acme"
+            | "fsmp-alice-pc"
+            | "fsmp-alice-phone"
+            | "fsmp-bob-acme"
+    ) {
+        return true;
+    }
+    let bind_host = extract_host_only(bind_addr);
+    !bind_host.is_empty()
+        && !matches!(bind_host.as_str(), "0.0.0.0" | "::" | "*")
+        && host == bind_host
+}
+
+fn extract_origin_host(origin: &str) -> Option<String> {
+    let trimmed = origin.trim().to_ascii_lowercase();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = extract_host_only(host_port);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn extract_bearer_or_header_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let trimmed = val.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            return Some(trimmed[7..].trim().to_string());
+        }
+    }
+    if let Some(val) = headers
+        .get("x-fsmp-admin-token")
+        .and_then(|v| v.to_str().ok())
+    {
+        return Some(val.trim().to_string());
+    }
+    None
+}
+
+async fn security_middleware(
+    State(registry): State<Arc<AccountRegistry>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    let host_ok = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(extract_host_only)
+        .is_some_and(|h| is_allowed_local_host(&h, &registry.http_addr));
+    if !host_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Forbidden Host header (DNS-rebinding guard)" })),
+        )
+            .into_response();
+    }
+
+    let path = req.uri().path();
+    if path.starts_with("/api/") {
+        if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if sfs.trim().eq_ignore_ascii_case("cross-site") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Cross-site request blocked" })),
+                )
+                    .into_response();
+            }
+        }
+        if let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            let origin_ok = extract_origin_host(origin_raw)
+                .is_some_and(|h| is_allowed_local_host(&h, &registry.http_addr));
+            if !origin_ok {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Forbidden Origin header (CSRF guard)" })),
+                )
+                    .into_response();
+            }
+        }
+
+        let supplied = extract_bearer_or_header_token(headers).unwrap_or_default();
+        if supplied.is_empty()
+            || !constant_time_eq(supplied.as_bytes(), registry.admin_token.as_bytes())
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "Unauthorized: valid Bearer admin token required" })),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+pub fn build_router(registry: Arc<AccountRegistry>) -> Router {
     Router::new()
         .route("/", get(index_html))
+        .route("/healthz", get(healthz))
+        .route("/api/accounts", get(get_accounts).post(post_add_account))
+        .route("/api/accounts/:address", delete(delete_account))
         .route("/api/status", get(get_status))
         .route("/api/messages", get(get_messages))
         .route("/api/messages/:msg_id/attachments/:idx", get(get_attachment))
@@ -97,23 +243,85 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/messages/:msg_id/flag", post(post_flag))
         .route("/api/messages/:msg_id/shred", post(post_shred))
         .route("/api/crdt/ops", get(get_crdt_ops))
-        .route("/api/shamir/split", post(post_shamir_split))
-        .route("/api/shamir/recover", post(post_shamir_recover))
         .route("/api/cert/export", post(post_cert_export))
-        .route("/api/recovery/usb-export", post(post_usb_export))
-        .route("/api/recovery/usb-verify", post(post_usb_verify))
-        .with_state(state)
+        .route("/api/recovery/shamir-kit", post(post_shamir_kit))
+        .route("/api/recovery/shamir-verify", post(post_shamir_verify))
+        .route("/api/contacts", get(get_contacts))
+        .route("/api/contacts/trust", post(post_trust_contact))
+        .route("/api/contacts/policy", post(post_inbound_policy))
+        .route("/api/devices", get(get_devices))
+        .route("/api/devices/revoke", post(post_revoke_device))
+        .layer(middleware::from_fn_with_state(
+            registry.clone(),
+            security_middleware,
+        ))
+        .with_state(registry)
+}
+
+async fn resolve_target_state(
+    registry: &AccountRegistry,
+    query: &AccountQuery,
+    headers: &HeaderMap,
+) -> Result<Arc<AppState>, (StatusCode, Json<serde_json::Value>)> {
+    let requested = query.account.as_deref().or_else(|| {
+        headers
+            .get("x-fsmp-account")
+            .and_then(|v| v.to_str().ok())
+    });
+    registry.resolve_account(requested).await.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Requested FSMP account not found" })),
+        )
+    })
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": true }))
 }
 
 async fn index_html() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
 }
 
-async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
+async fn get_accounts(State(registry): State<Arc<AccountRegistry>>) -> Json<Vec<AccountSummary>> {
+    Json(registry.list_summaries().await)
+}
+
+async fn post_add_account(
+    State(registry): State<Arc<AccountRegistry>>,
+    Json(req): Json<AddAccountRequest>,
+) -> Result<Json<AccountSummary>, (StatusCode, Json<serde_json::Value>)> {
+    registry
+        .add_account(req)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
+}
+
+async fn delete_account(
+    State(registry): State<Arc<AccountRegistry>>,
+    Path(address): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    registry
+        .remove_account(&address)
+        .await
+        .map(|_| Json(serde_json::json!({ "removed": true })))
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
+}
+
+async fn get_status(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+) -> Result<Json<StatusResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
     let crdt = state.crdt.read().await;
     let merkle_root = state.merkle_root.read().await.clone();
     let relays = state.active_relays().await;
     let cached_contacts_count = state.verified_claims.read().await.len();
+    let kt_pinned_relays_count = state.pinned_relay_sths.read().await.len();
+    let local_one_time_prekeys_count = state.active_one_time_prekeys_count().await;
     let identity_error = state.identity_error.read().await.clone();
     let policy_str = match &state.policy {
         EnterprisePolicy::ModelAPureZk => "Model A (Pure Zero-Knowledge)".to_string(),
@@ -121,8 +329,8 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
             format!("Model B (Transparent {threshold}-of-{total} Legal Escrow)")
         }
     };
-    Json(StatusResponse {
-        protocol: "FSMP v0.4",
+    Ok(Json(StatusResponse {
+        protocol: "FSMP v0.7",
         address: state.config.address.canonical(),
         bridge_email: state.config.address.to_bridge_email(),
         mnemonic_tag: format!("#{}", state.mnemonic_tag),
@@ -136,39 +344,58 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
         smtp_addr: state.config.smtp_addr.clone(),
         relays,
         cached_contacts_count,
-        model_b_trustee_shares: state.model_b_trustee_shares.clone(),
+        kt_pinned_relays_count,
+        local_one_time_prekeys_count,
         identity_error,
         local_auth_enabled: state.config.local_password.is_some(),
-    })
+    }))
 }
 
-async fn get_messages(State(state): State<Arc<AppState>>) -> Json<Vec<StoredMessage>> {
+async fn get_messages(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<StoredMessage>>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
     let crdt = state.crdt.read().await;
     let mut list: Vec<StoredMessage> = crdt.messages.values().cloned().collect();
     list.sort_by(|a, b| b.sent_at_utc.cmp(&a.sent_at_utc));
-    Json(list)
+    Ok(Json(list))
 }
 
 async fn post_send(
-    State(state): State<Arc<AppState>>,
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
     Json(req): Json<SendRequest>,
 ) -> Result<Json<StoredMessage>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
     let mode = match req.auth_mode.as_deref() {
         Some("deniable") | Some("DeniableConfidential") => AuthMode::DeniableConfidential,
-        _ => AuthMode::SignedPecGrade,
+        _ => AuthMode::SignedNonRepudiable,
     };
     state
-        .send_message(&req.to, &req.subject, &req.body, mode)
+        .send_message_with_options(
+            &req.to,
+            &req.subject,
+            &req.body,
+            Vec::new(),
+            mode,
+            req.request_delivery_receipt.unwrap_or(false),
+        )
         .await
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
 }
 
 async fn post_flag(
-    State(state): State<Arc<AppState>>,
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
     Path(msg_id): Path<String>,
     Json(req): Json<FlagRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
     if let Some(read) = req.read {
         state
             .apply_and_broadcast_mutation(CrdtMutation::SetReadFlag {
@@ -189,6 +416,7 @@ async fn post_flag(
     }
     if let Some(folder_str) = req.folder {
         let folder = match folder_str.to_ascii_lowercase().as_str() {
+            "requests" => Folder::Requests,
             "archive" => Folder::Archive,
             "trash" => Folder::Trash,
             "sent" => Folder::Sent,
@@ -202,10 +430,178 @@ async fn post_flag(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+async fn get_contacts(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
+    let inbound_policy = state.inbound_policy.read().await.clone();
+    let trusted_contacts: Vec<String> = {
+        let crdt = state.crdt.read().await;
+        crdt.trusted_contacts.iter().cloned().collect()
+    };
+    Ok(Json(serde_json::json!({
+        "inboundPolicy": inbound_policy,
+        "trustedContacts": trusted_contacts,
+    })))
+}
+
+async fn post_trust_contact(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+    Json(req): Json<TrustContactRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
+    let addr = fsmp_identity::FsmpAddress::parse(&req.address)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    state
+        .apply_and_broadcast_mutation(CrdtMutation::TrustContact {
+            address: addr.canonical(),
+        })
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+    let trusted_contacts: Vec<String> = {
+        let crdt = state.crdt.read().await;
+        crdt.trusted_contacts.iter().cloned().collect()
+    };
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "trustedContacts": trusted_contacts,
+    })))
+}
+
+async fn post_inbound_policy(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+    Json(req): Json<PolicyUpdateRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
+    let clean = req.policy.trim().to_ascii_lowercase();
+    if !matches!(clean.as_str(), "requests-triage" | "open-pow" | "strict-allowlist") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "policy must be requests-triage, open-pow, or strict-allowlist"
+            })),
+        ));
+    }
+    *state.inbound_policy.write().await = clean.clone();
+    state.persist_state().await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "inboundPolicy": clean,
+    })))
+}
+
+async fn get_devices(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
+    let crdt = state.crdt.read().await;
+    let current_pk_hex = hex::encode(state.device_sk.verifying_key().to_bytes());
+    let authorized: Vec<serde_json::Value> = crdt
+        .authorized_devices
+        .values()
+        .map(|g| {
+            let dev_pk_hex = hex::encode(g.device_pk);
+            serde_json::json!({
+                "deviceIdHex": hex::encode(g.device_id),
+                "devicePkHex": dev_pk_hex,
+                "label": g.label,
+                "issuedAtMs": g.issued_at_ms,
+                "expiresAtMs": g.expires_at_ms,
+                "isCurrent": dev_pk_hex == current_pk_hex,
+            })
+        })
+        .collect();
+    let revoked: Vec<serde_json::Value> = crdt
+        .revoked_devices
+        .values()
+        .map(|r| {
+            serde_json::json!({
+                "devicePkHex": hex::encode(r.device_pk),
+                "deviceIdHex": r.device_id.map(hex::encode),
+                "reason": r.reason,
+                "revokedAtMs": r.revoked_at_ms,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "currentDeviceIdHex": hex::encode(state.device_id),
+        "currentDevicePkHex": current_pk_hex,
+        "masterPkHex": hex::encode(state.master_sk.verifying_key().to_bytes()),
+        "authorizedDevices": authorized,
+        "revokedDevices": revoked,
+    })))
+}
+
+async fn post_revoke_device(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+    Json(req): Json<DeviceRevokeRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
+    let pk_bytes = hex::decode(req.device_pk_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("invalid devicePkHex: {e}") }))))?;
+    let device_pk: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "devicePkHex must be 32 bytes (64 hex chars)" })),
+        )
+    })?;
+    let current_pk = state.device_sk.verifying_key().to_bytes();
+    if device_pk == current_pk && !req.allow_self {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Refusing to revoke active device without allowSelf=true" })),
+        ));
+    }
+    let existing_id = {
+        state
+            .crdt
+            .read()
+            .await
+            .authorized_devices
+            .get(&device_pk)
+            .map(|g| g.device_id)
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let reason = req
+        .reason
+        .unwrap_or_else(|| "revoked-by-master".to_string());
+    let revocation = DeviceRevocation::sign(
+        &state.master_sk,
+        device_pk,
+        existing_id,
+        reason,
+        now_ms,
+    );
+    state
+        .apply_and_broadcast_mutation(CrdtMutation::RevokeDevice { revocation })
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+    Ok(Json(serde_json::json!({
+        "revoked": true,
+        "devicePkHex": hex::encode(device_pk),
+    })))
+}
+
 async fn get_attachment(
-    State(state): State<Arc<AppState>>,
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
     Path((msg_id, idx)): Path<(String, usize)>,
 ) -> impl IntoResponse {
+    let state = match resolve_target_state(&registry, &q, &headers).await {
+        Ok(s) => s,
+        Err((code, err)) => return (code, err).into_response(),
+    };
     let meta = {
         let crdt = state.crdt.read().await;
         crdt.messages
@@ -237,9 +633,12 @@ async fn get_attachment(
 }
 
 async fn post_shred(
-    State(state): State<Arc<AppState>>,
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
     Path(msg_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
     state
         .shred_message_and_attachments(msg_id)
         .await
@@ -247,7 +646,12 @@ async fn post_shred(
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
 }
 
-async fn get_crdt_ops(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+async fn get_crdt_ops(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
     let crdt = state.crdt.read().await;
     let ops: Vec<serde_json::Value> = crdt
         .ops_log
@@ -262,34 +666,16 @@ async fn get_crdt_ops(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
             })
         })
         .collect();
-    Json(serde_json::json!({ "ops": ops }))
-}
-
-async fn post_shamir_split(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ShamirSplitRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let shares = split_secret(&state.config.self_sync_seed, req.threshold, req.total)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
-    Ok(Json(serde_json::json!({ "shares": shares })))
-}
-
-async fn post_shamir_recover(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ShamirRecoverRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let recovered = recover_secret(&req.shares)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
-    Ok(Json(serde_json::json!({
-        "recoveredHex": hex::encode(&recovered),
-        "matchesLocalMasterSeed": recovered.as_slice() == state.config.self_sync_seed,
-    })))
+    Ok(Json(serde_json::json!({ "ops": ops })))
 }
 
 async fn post_cert_export(
-    State(state): State<Arc<AppState>>,
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
     Json(req): Json<CertExportRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
     let fsmp_org_cert = state
         .config
         .org_cert
@@ -325,45 +711,75 @@ async fn post_cert_export(
     })))
 }
 
-async fn post_usb_export(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<UsbExportRequest>,
+async fn post_shamir_kit(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+    Json(req): Json<ShamirKitRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let vault = create_personal_usb_recovery(
-        &state.config.address.canonical(),
+    let state = resolve_target_state(&registry, &q, &headers).await?;
+    let threshold = req.threshold.unwrap_or(3);
+    let total = req.total.unwrap_or(5);
+    let addr = state.config.address.canonical();
+    let scope = if addr.starts_with("p:") {
+        "personal"
+    } else {
+        "org-mailbox"
+    };
+    let kit = export_shamir_share_kit(
+        scope,
+        &addr,
         &state.config.self_sync_seed,
         state.active_relays().await,
-        &req.questions,
+        threshold,
+        total,
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
-    let file_name = format!(
-        "{}.fsmp-usb-recovery",
-        state
-            .config
-            .address
-            .canonical()
-            .replace("p:", "")
-            .replace(['@', '#'], "_")
-    );
+
+    let files: Vec<serde_json::Value> = kit
+        .into_iter()
+        .map(|(file_name, share_file)| {
+            serde_json::json!({
+                "fileName": file_name,
+                "shareFile": share_file,
+            })
+        })
+        .collect();
     Ok(Json(serde_json::json!({
-        "fileName": file_name,
-        "recoveryVault": vault,
+        "scope": scope,
+        "target": addr,
+        "threshold": threshold,
+        "total": total,
+        "files": files,
     })))
 }
 
-async fn post_usb_verify(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<UsbVerifyRequest>,
+async fn post_shamir_verify(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+    Json(req): Json<ShamirVerifyRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let recovered = recover_personal_usb_recovery(&req.recovery_vault, &req.answers)
+    let state = resolve_target_state(&registry, &q, &headers).await?;
+    let mut parsed: Vec<SovereignShamirShareFile> = Vec::with_capacity(req.shares.len());
+    for val in req.shares {
+        let raw = serde_json::to_string(&val)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        let share_file = parse_any_shamir_share_json(&raw)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        parsed.push(share_file);
+    }
+    let (target, _, recovered_seed) = recover_from_shamir_share_files(&parsed)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    let matches = constant_time_eq(&recovered_seed, &state.config.self_sync_seed);
     Ok(Json(serde_json::json!({
         "ok": true,
-        "matchesLocalMasterSeed": recovered == state.config.self_sync_seed,
+        "target": target,
+        "matchesAccountSeed": matches,
     })))
 }
 
-const DASHBOARD_HTML: &str = r#"<!doctype html>
+const DASHBOARD_HTML: &str = r####"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -376,6 +792,8 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   .brand { font-weight:700; font-size:18px; color:var(--accent); }
   .pill { font-size:12px; padding:4px 10px; border-radius:999px; border:1px solid var(--border); background:#0f172a; }
   .pill.ok { border-color:var(--ok); color:var(--ok); }
+  .auth-bar { padding:12px 24px; background:#0f172a; border-bottom:1px solid var(--border); display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .auth-bar input { max-width:340px; }
   main { max-width:1100px; margin:20px auto; padding:0 16px; display:grid; grid-template-columns:1fr 1.5fr; gap:16px; }
   @media (max-width:850px){ main { grid-template-columns:1fr; } }
   .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; }
@@ -389,32 +807,60 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   .pw-wrap input { padding-right:38px; }
   .pw-eye { position:absolute; right:4px; top:50%; transform:translateY(-50%); margin:0; padding:4px; width:28px; height:28px; display:flex; align-items:center; justify-content:center; background:transparent; border:0; color:var(--muted); cursor:pointer; }
   .pw-eye:hover { color:var(--accent); }
-  .qa-box { border:1px solid var(--border); border-radius:8px; padding:8px; margin-top:8px; background:#0b1224; }
   .msg { border:1px solid var(--border); border-radius:10px; padding:12px; margin-bottom:10px; background:#0d1428; }
   .msg.unread { border-left:4px solid var(--accent); }
   .meta { font-size:12px; color:var(--muted); display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }
   .badge { font-size:11px; padding:2px 7px; border-radius:6px; background:#1e293b; }
-  .badge.pec { color:var(--ok); }
+  .badge.signed { color:var(--ok); }
   .badge.deniable { color:#c084fc; }
   .badge.warn { color:var(--warn); }
   pre { background:#060a14; padding:10px; border-radius:8px; overflow:auto; font-size:11px; color:#93c5fd; }
+  code { background:#060a14; padding:2px 6px; border-radius:4px; color:#93c5fd; font-size:12px; }
 </style>
 </head>
 <body>
 <header>
   <div>
     <div class="brand">FSMP — Free Sovereign Mail Protocol</div>
-    <div id="identityLine" style="font-size:13px;color:var(--muted)">Loading identity...</div>
+    <div id="identityLine" style="font-size:13px;color:var(--muted)">Locked — enter local admin token</div>
   </div>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <select id="accountSelect" style="width:auto;min-width:180px;display:none" onchange="onAccountChange()"></select>
     <span class="pill ok">X-Wing PQ-Hybrid</span>
     <span class="pill ok">4096B FSMP01 Frames</span>
     <span id="policyPill" class="pill">Policy</span>
   </div>
 </header>
 
-<main>
+<div id="authBar" class="auth-bar">
+  <span style="font-size:12px;color:var(--warn)">Local Admin Bearer Token:</span>
+  <input id="adminTokenInput" type="password" placeholder="Paste token from $FSMP_DATA_DIR/admin_token" />
+  <button style="margin:0" onclick="unlockWithToken()">Unlock Dashboard</button>
+  <span id="authStatus" style="font-size:12px;color:var(--muted)"></span>
+</div>
+
+<main id="mainGrid" style="display:none">
   <section>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <h2 style="margin:0">Active Account &amp; MUA Loopback</h2>
+        <button class="secondary" style="margin:0;padding:4px 10px;font-size:12px" onclick="toggleAddAccount()">+ Add Account</button>
+      </div>
+      <div id="muaInfo" style="font-size:12px;color:var(--muted);margin-top:8px;line-height:1.6"></div>
+      <div id="addAccountPanel" style="display:none;margin-top:12px;border-top:1px solid var(--border);padding-top:10px">
+        <label>Sovereign Address (e.g. p:alice.work or o:bob@acme)</label>
+        <input id="addAddrInput" placeholder="p:alice.work" />
+        <label>64-Hex Master Seed (leave empty to generate CSPRNG seed)</label>
+        <input id="addSeedInput" placeholder="Optional 64 hex characters" />
+        <label>Org Delegation Cert (only for o: addresses)</label>
+        <input id="addOrgCertInput" placeholder="orgRootPkHex:orgCertSigHex" />
+        <label>Local IMAP/SMTP Password (min 12 chars, or leave empty to auto-generate 128-bit)</label>
+        <input id="addLocalPwInput" type="password" placeholder="Auto-generated if empty" />
+        <button onclick="submitAddAccount()">Create &amp; Activate Account</button>
+        <div id="addAccountStatus" style="font-size:12px;margin-top:6px;color:var(--muted)"></div>
+      </div>
+    </div>
+
     <div class="card">
       <h2>Compose Sovereign Mail</h2>
       <label>Recipient (native p:/o: or Thunderbird @p.fsmp / .o.fsmp)</label>
@@ -425,16 +871,19 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       <textarea id="bodyInput" rows="4" placeholder="Write sovereign message..."></textarea>
       <label>Authentication Mode</label>
       <select id="modeInput">
-        <option value="pec">SignedPecGrade (Non-Repudiable Default)</option>
+        <option value="signed">SignedNonRepudiable (Cryptographically Signed — Verifiable Origin)</option>
         <option value="deniable">DeniableConfidential (Off-the-Record MAC)</option>
       </select>
-      <button onclick="sendMsg()">Seal 4096B Frame & Send</button>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:8px;text-transform:none;font-size:12px;color:var(--text)">
+        <input id="receiptInput" type="checkbox" style="width:auto;margin:0" /> Request signed proof-of-delivery receipt (optional, recipient bridge signed)
+      </label>
+      <button onclick="sendMsg()">Seal 4096B Frame &amp; Send</button>
       <div id="sendStatus" style="font-size:12px;margin-top:8px;color:var(--muted)"></div>
     </div>
 
     <div class="card">
       <h2>Export Encrypted .fsmpid Certificate</h2>
-      <p style="font-size:12px;color:var(--muted);margin-top:0">Back up this identity (<code>p:</code> or <code>o:</code>) encrypted with XChaCha20-Poly1305 for multi-device pairing or fire recovery.</p>
+      <p style="font-size:12px;color:var(--muted);margin-top:0">Back up this identity (<code>p:</code> or <code>o:</code>) encrypted with XChaCha20-Poly1305 for multi-device pairing or offline recovery.</p>
       <label>Passphrase (min 16 chars)</label>
       <div class="pw-wrap">
         <input id="certPassInput" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars, e.g. 4 words)" oninput="checkCertPw()" />
@@ -450,27 +899,28 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       <div id="certStatus" style="font-size:12px;margin-top:6px;color:var(--muted)"></div>
     </div>
 
-    <div class="card" id="usbQaCard" style="display:none">
-      <h2>Personal Emergency USB Key (3-of-5 Questions)</h2>
-      <p style="font-size:12px;color:var(--muted);margin-top:0">Write 5 free-form personal questions for a single offline USB stick. Any <strong>3 of 5</strong> answers unlock recovery without needing your passphrase (spacing, hyphens &amp; accents are normalized).</p>
-      <div id="usbQaRows"></div>
-      <button class="secondary" onclick="exportUsbQaVault()">Download .fsmp-usb-recovery (Single USB Key)</button>
-      <div id="usbQaStatus" style="font-size:12px;margin-top:6px;color:var(--muted)"></div>
-    </div>
-
-    <div class="card" id="orgShamirCard" style="display:none">
-      <h2>Organization 3-of-5 Shamir Self-Test</h2>
-      <p style="font-size:12px;color:var(--muted);margin-top:0">Organizational authority keys use the 3-of-5 Multi-USB <code>.fsmp-share</code> Kit on the Admin Portal.</p>
-      <div style="display:flex;gap:8px">
-        <button class="secondary" onclick="splitShamir()">Split 3-of-5 Shares</button>
-        <button class="secondary" onclick="recoverShamir()">Test Recover (3 shares)</button>
+    <div class="card">
+      <h2>Unified 3-of-5 Shamir Recovery Kit (.fsmp-share)</h2>
+      <p style="font-size:12px;color:var(--muted);margin-top:0">High-entropy 3-of-5 Shamir Secret Sharing over GF(2^8) for both <code>p:</code> and <code>o:</code> mailboxes. Store the 5 <code>.fsmp-share</code> files across separate offline drives or trusted custodians.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="secondary" onclick="exportShamirKit()">Download 5 .fsmp-share Kit</button>
+        <button class="secondary" onclick="verifyShamirKitSelfTest()">Verify 3-of-5 Roundtrip</button>
       </div>
       <pre id="shamirOut" style="display:none;margin-top:10px"></pre>
     </div>
 
     <div class="card">
-      <h2>CRDT Multi-Device Merkle-DAG</h2>
+      <h2>CRDT Multi-Device Merkle-DAG &amp; Anti-Spam Triage</h2>
       <div id="crdtStats" style="font-size:12px;color:var(--muted)">Loading...</div>
+      <label>Inbound Screening Policy</label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <select id="policyModeSelect" style="flex:1;margin:0">
+          <option value="requests-triage">Requests Triage (Unknown senders -> Requests folder)</option>
+          <option value="open-pow">Open PoW (All PoW frames -> Inbox)</option>
+          <option value="strict-allowlist">Strict Allowlist (Trusted contacts &amp; passes only)</option>
+        </select>
+        <button class="secondary" style="margin:0;white-space:nowrap" onclick="saveInboundPolicy()">Save Policy</button>
+      </div>
     </div>
   </section>
 
@@ -486,9 +936,12 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 </main>
 
 <script>
-let lastShares = [];
+let adminToken = sessionStorage.getItem('fsmp_admin_token') || '';
+let activeAccount = sessionStorage.getItem('fsmp_active_account') || '';
+let lastKitFiles = [];
 const EYE_OPEN_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
 const EYE_OFF_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+document.querySelectorAll('.pw-eye').forEach((b) => { b.innerHTML = EYE_OPEN_SVG; });
 
 function togglePw(id, btn) {
   const inp = document.getElementById(id);
@@ -509,74 +962,169 @@ function checkCertPw() {
   return true;
 }
 
-function initUsbQaRows() {
-  const root = document.getElementById('usbQaRows');
-  if (!root || root.childElementCount > 0) return;
-  let html = '';
-  for (let i = 1; i <= 5; i++) {
-    html += `<div class="qa-box">
-      <label style="margin:0 0 4px">Question #${i} (free-form personal question)</label>
-      <input id="usbQ${i}" placeholder="Write question #${i}..." />
-      <label style="margin:6px 0 4px">Answer #${i}</label>
-      <div class="pw-wrap">
-        <input id="usbA${i}" type="password" placeholder="Answer #${i} (spaces/accents ignored)" />
-        <button class="pw-eye" type="button" onclick="togglePw('usbA${i}', this)"></button>
-      </div>
-    </div>`;
+function toggleAddAccount() {
+  const el = document.getElementById('addAccountPanel');
+  el.style.display = el.style.display === 'none' ? 'block' : 'none';
+}
+
+function apiUrl(path) {
+  if (!activeAccount) return path;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${path}${sep}account=${encodeURIComponent(activeAccount)}`;
+}
+
+async function apiFetch(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {}, {
+    Authorization: `Bearer ${adminToken}`,
+  });
+  const res = await fetch(apiUrl(path), { ...opts, headers });
+  if (res.status === 401) {
+    document.getElementById('mainGrid').style.display = 'none';
+    document.getElementById('authBar').style.display = 'flex';
+    document.getElementById('authStatus').textContent = 'Invalid or missing Bearer token.';
+    throw new Error('Unauthorized');
   }
-  root.innerHTML = html;
-  document.querySelectorAll('.pw-eye').forEach((b) => { b.innerHTML = EYE_OPEN_SVG; });
+  return res;
+}
+
+async function unlockWithToken() {
+  const tok = document.getElementById('adminTokenInput').value.trim();
+  if (!tok) return;
+  adminToken = tok;
+  sessionStorage.setItem('fsmp_admin_token', tok);
+  await refresh();
+}
+
+function onAccountChange() {
+  activeAccount = document.getElementById('accountSelect').value;
+  sessionStorage.setItem('fsmp_active_account', activeAccount);
+  refresh();
 }
 
 async function refresh() {
-  initUsbQaRows();
-  const st = await (await fetch('/api/status')).json();
-  document.getElementById('identityLine').textContent =
-    `${st.address} (${st.mnemonicTag}) | Thunderbird: ${st.bridgeEmail} | Device: ${st.deviceIdHex.slice(0,8)}`;
-  document.getElementById('policyPill').textContent = st.policy;
-  const isPersonal = String(st.address || '').startsWith('p:');
-  document.getElementById('usbQaCard').style.display = isPersonal ? 'block' : 'none';
-  document.getElementById('orgShamirCard').style.display = isPersonal ? 'none' : 'block';
-  document.getElementById('crdtStats').textContent =
-    `Ops in DAG: ${st.crdtOpsCount} | Active messages: ${st.messageCount} | Shredded: ${st.shreddedCount} | Relays: ${(st.relays || []).length} | Pinned keys: ${st.cachedContactsCount || 0}`;
+  if (!adminToken) return;
+  try {
+    const accRes = await fetch('/api/accounts', { headers: { Authorization: `Bearer ${adminToken}` } });
+    if (accRes.status === 401) {
+      document.getElementById('mainGrid').style.display = 'none';
+      document.getElementById('authBar').style.display = 'flex';
+      document.getElementById('authStatus').textContent = 'Invalid admin token.';
+      return;
+    }
+    const accounts = await accRes.json();
+    document.getElementById('authBar').style.display = 'none';
+    document.getElementById('mainGrid').style.display = 'grid';
 
-  const msgs = await (await fetch('/api/messages')).json();
-  const root = document.getElementById('messagesList');
-  if (!msgs.length) {
-    root.innerHTML = '<div style="color:var(--muted);font-size:13px">No messages yet.</div>';
+    const sel = document.getElementById('accountSelect');
+    if (accounts.length > 0) {
+      if (!activeAccount || !accounts.some((a) => a.address === activeAccount)) {
+        const prim = accounts.find((a) => a.isPrimary) || accounts[0];
+        activeAccount = prim.address;
+      }
+      sel.style.display = 'inline-block';
+      sel.innerHTML = accounts
+        .map((a) => `<option value="${escapeHtml(a.address)}" ${a.address === activeAccount ? 'selected' : ''}>${escapeHtml(a.address)} (${escapeHtml(a.mnemonicTag)})</option>`)
+        .join('');
+    }
+    const curAcc = accounts.find((a) => a.address === activeAccount) || accounts[0];
+    if (curAcc) {
+      document.getElementById('muaInfo').innerHTML =
+        `Bridge Email: <code>${escapeHtml(curAcc.bridgeEmail)}</code><br/>` +
+        `IMAP: <code>${escapeHtml(curAcc.imapAddr)}</code> | SMTP: <code>${escapeHtml(curAcc.smtpAddr)}</code><br/>` +
+        `Local Password: <code>${escapeHtml(curAcc.localPassword)}</code>`;
+    }
+
+    const st = await (await apiFetch('/api/status')).json();
+    const contactsInfo = await (await apiFetch('/api/contacts')).json();
+    const pSel = document.getElementById('policyModeSelect');
+    if (pSel && contactsInfo.inboundPolicy) pSel.value = contactsInfo.inboundPolicy;
+    document.getElementById('identityLine').textContent =
+      `${st.address} (${st.mnemonicTag}) | Thunderbird: ${st.bridgeEmail} | Device: ${st.deviceIdHex.slice(0,8)}`;
+    document.getElementById('policyPill').textContent = st.policy;
+    document.getElementById('crdtStats').textContent =
+      `Ops in DAG: ${st.crdtOpsCount} | Active messages: ${st.messageCount} | Shredded: ${st.shreddedCount} | Relays: ${(st.relays || []).length} | Pinned keys: ${st.cachedContactsCount || 0}`;
+
+    const msgs = await (await apiFetch('/api/messages')).json();
+    const root = document.getElementById('messagesList');
+    if (!msgs.length) {
+      root.innerHTML = '<div style="color:var(--muted);font-size:13px">No messages yet.</div>';
+      return;
+    }
+    root.innerHTML = msgs.map(m => `
+      <div class="msg ${m.read ? '' : 'unread'}">
+        <div class="meta">
+          <span><strong>${escapeHtml(m.folder)}</strong> | From: <code>${escapeHtml(m.from)}</code> &rarr; <code>${escapeHtml(m.to)}</code></span>
+          <span>${escapeHtml(m.sent_at_utc)}</span>
+        </div>
+        <div style="margin:6px 0;font-weight:600">${escapeHtml(m.subject)}</div>
+        <div style="font-size:13px;white-space:pre-wrap">${escapeHtml(m.body_markdown)}</div>
+        ${(m.attachments && m.attachments.length) ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">${m.attachments.map((a, idx) => `<a class="badge" style="color:var(--accent);text-decoration:none" href="#" onclick="downloadAttachment('${escapeHtml(m.msg_id)}', ${idx}, '${escapeHtml(a.filename)}');return false;">&#128206; ${escapeHtml(a.filename)} (${Math.max(1, Math.round(a.real_size / 1024))} KB)</a>`).join('')}</div>` : ''}
+        <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <span class="badge ${m.auth_mode === 'DeniableConfidential' ? 'deniable' : 'signed'}">${escapeHtml(m.auth_mode)}</span>
+          ${m.folder === 'Requests' ? `<span class="badge warn">Untrusted Request</span>` : ''}
+          ${m.delivery_transport ? `<span class="badge">${escapeHtml(m.delivery_transport)}</span>` : ''}
+          ${m.delivery_receipt ? `<span class="badge ok">Delivery Receipt Signed (${escapeHtml(m.delivery_receipt.recipient_address)})</span>` : ''}
+          ${m.compliance_audited ? `<span class="badge warn">${escapeHtml(m.compliance_notice || 'Model B Escrow')}</span>` : ''}
+          ${m.legacy_downgraded ? `<span class="badge warn">Legacy SMTP Downgrade</span>` : ''}
+          ${m.folder === 'Requests' ? `<button class="secondary" style="margin:0;padding:4px 8px;font-size:12px" onclick="trustSender('${escapeHtml(m.from)}')">Trust Sender &amp; Move to Inbox</button>` : ''}
+          <button class="secondary" style="margin:0;padding:4px 8px;font-size:12px" onclick="toggleRead('${escapeHtml(m.msg_id)}', ${!m.read})">${m.read ? 'Mark Unread' : 'Mark Read'}</button>
+          <button class="danger" style="margin:0;padding:4px 8px;font-size:12px" onclick="shredMsg('${escapeHtml(m.msg_id)}')">Right-to-Shred</button>
+        </div>
+      </div>
+    `).join('');
+  } catch (e) {
+    // Wait for valid token
+  }
+}
+
+function escapeHtml(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function downloadAttachment(msgId, idx, filename) {
+  const res = await apiFetch(`/api/messages/${encodeURIComponent(msgId)}/attachments/${idx}`);
+  if (!res.ok) return;
+  const blob = await res.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+}
+
+async function submitAddAccount() {
+  const st = document.getElementById('addAccountStatus');
+  const payload = {
+    address: document.getElementById('addAddrInput').value.trim(),
+    seedHex: document.getElementById('addSeedInput').value.trim() || null,
+    orgCert: document.getElementById('addOrgCertInput').value.trim() || null,
+    localPassword: document.getElementById('addLocalPwInput').value.trim() || null,
+  };
+  const res = await apiFetch('/api/accounts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    st.textContent = 'Error: ' + data.error;
     return;
   }
-  root.innerHTML = msgs.map(m => `
-    <div class="msg ${m.read ? '' : 'unread'}">
-      <div class="meta">
-        <span><strong>${m.folder}</strong> | From: <code>${m.from}</code> &rarr; <code>${m.to}</code></span>
-        <span>${m.sent_at_utc}</span>
-      </div>
-      <div style="margin:6px 0;font-weight:600">${escapeHtml(m.subject)}</div>
-      <div style="font-size:13px;white-space:pre-wrap">${escapeHtml(m.body_markdown)}</div>
-      ${(m.attachments && m.attachments.length) ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">${m.attachments.map((a, idx) => `<a class="badge" style="color:var(--accent);text-decoration:none" href="/api/messages/${encodeURIComponent(m.msg_id)}/attachments/${idx}">&#128206; ${escapeHtml(a.filename)} (${Math.max(1, Math.round(a.real_size / 1024))} KB)</a>`).join('')}</div>` : ''}
-      <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-        <span class="badge ${m.auth_mode === 'SignedPecGrade' ? 'pec' : 'deniable'}">${m.auth_mode}</span>
-        ${m.compliance_audited ? `<span class="badge warn">${escapeHtml(m.compliance_notice || 'Model B Escrow')}</span>` : ''}
-        ${m.legacy_downgraded ? `<span class="badge warn">Legacy SMTP Downgrade</span>` : ''}
-        <button class="secondary" style="margin:0;padding:4px 8px;font-size:12px" onclick="toggleRead('${m.msg_id}', ${!m.read})">${m.read ? 'Mark Unread' : 'Mark Read'}</button>
-        <button class="danger" style="margin:0;padding:4px 8px;font-size:12px" onclick="shredMsg('${m.msg_id}')">Right-to-Shred</button>
-      </div>
-    </div>
-  `).join('');
+  activeAccount = data.address;
+  sessionStorage.setItem('fsmp_active_account', activeAccount);
+  st.textContent = `Activated ${data.address} (password: ${data.localPassword})`;
+  refresh();
 }
-function escapeHtml(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
 async function sendMsg() {
   const status = document.getElementById('sendStatus');
   status.textContent = 'Sealing X-Wing PQ envelope & mining anti-spam stamp...';
-  const res = await fetch('/api/send', {
+  const res = await apiFetch('/api/send', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
     body: JSON.stringify({
       to: document.getElementById('toInput').value,
       subject: document.getElementById('subjectInput').value,
       body: document.getElementById('bodyInput').value,
-      authMode: document.getElementById('modeInput').value
+      authMode: document.getElementById('modeInput').value,
+      requestDeliveryReceipt: document.getElementById('receiptInput').checked
     })
   });
   const data = await res.json();
@@ -584,7 +1132,7 @@ async function sendMsg() {
   refresh();
 }
 async function toggleRead(id, read) {
-  await fetch(`/api/messages/${encodeURIComponent(id)}/flag`, {
+  await apiFetch(`/api/messages/${encodeURIComponent(id)}/flag`, {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ read })
@@ -592,26 +1140,65 @@ async function toggleRead(id, read) {
   refresh();
 }
 async function shredMsg(id) {
-  await fetch(`/api/messages/${encodeURIComponent(id)}/shred`, { method: 'POST' });
+  await apiFetch(`/api/messages/${encodeURIComponent(id)}/shred`, { method: 'POST' });
   refresh();
 }
-async function splitShamir() {
-  const data = await (await fetch('/api/shamir/split', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ threshold: 3, total: 5 })
-  })).json();
-  lastShares = data.shares || [];
+async function trustSender(address) {
+  await apiFetch('/api/contacts/trust', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ address })
+  });
+  refresh();
+}
+async function saveInboundPolicy() {
+  const policy = document.getElementById('policyModeSelect').value;
+  await apiFetch('/api/contacts/policy', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ policy })
+  });
+  refresh();
+}
+async function exportShamirKit() {
+  const res = await apiFetch('/api/recovery/shamir-kit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ threshold: 3, total: 5 }),
+  });
+  const data = await res.json();
+  if (!res.ok) return;
+  lastKitFiles = data.files || [];
   const el = document.getElementById('shamirOut');
   el.style.display = 'block';
-  el.textContent = JSON.stringify(lastShares.map(s => ({ index: s.index, threshold: s.threshold, dataHexLen: s.data.length })), null, 2);
+  el.textContent = `Exported ${lastKitFiles.length} high-entropy .fsmp-share files for ${data.target}.`;
+  lastKitFiles.forEach((item, idx) => {
+    setTimeout(() => {
+      const blob = new Blob([JSON.stringify(item.shareFile, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = item.fileName;
+      a.click();
+    }, idx * 180);
+  });
 }
-async function recoverShamir() {
-  if (lastShares.length < 3) await splitShamir();
-  const subset = [lastShares[0], lastShares[2], lastShares[4]];
-  const data = await (await fetch('/api/shamir/recover', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ shares: subset })
-  })).json();
+async function verifyShamirKitSelfTest() {
+  if (lastKitFiles.length < 3) {
+    const res = await apiFetch('/api/recovery/shamir-kit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ threshold: 3, total: 5 }),
+    });
+    const data = await res.json();
+    lastKitFiles = data.files || [];
+  }
+  const subset = [lastKitFiles[0].shareFile, lastKitFiles[2].shareFile, lastKitFiles[4].shareFile];
+  const res = await apiFetch('/api/recovery/shamir-verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ shares: subset }),
+  });
+  const data = await res.json();
   const el = document.getElementById('shamirOut');
   el.style.display = 'block';
   el.textContent = JSON.stringify(data, null, 2);
@@ -622,7 +1209,7 @@ async function exportFsmpId() {
   const st = document.getElementById('certStatus');
   if ([...pass].length < 16) { st.textContent = 'Enter a strong passphrase (>= 16 chars, e.g. 4 words).'; return; }
   if (pass !== pass2) { st.textContent = 'Passphrases do not match — please verify both fields.'; return; }
-  const res = await fetch('/api/cert/export', {
+  const res = await apiFetch('/api/cert/export', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ passphrase: pass })
   });
@@ -635,34 +1222,34 @@ async function exportFsmpId() {
   a.click();
   st.textContent = 'Downloaded ' + data.fileName;
 }
-async function exportUsbQaVault() {
-  const st = document.getElementById('usbQaStatus');
-  const questions = [];
-  for (let i = 1; i <= 5; i++) {
-    const q = document.getElementById('usbQ' + i).value.trim();
-    const a = document.getElementById('usbA' + i).value;
-    if (!q || a.trim().length < 2) {
-      st.textContent = `Please fill both Question #${i} and Answer #${i}.`;
-      return;
-    }
-    questions.push({ question: q, answer: a });
-  }
-  const res = await fetch('/api/recovery/usb-export', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ questions })
-  });
-  const data = await res.json();
-  if (!res.ok) { st.textContent = 'Error: ' + data.error; return; }
-  const blob = new Blob([JSON.stringify(data.recoveryVault, null, 2)], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = data.fileName;
-  a.click();
-  st.textContent = 'Downloaded ' + data.fileName + ' — store on a single offline USB stick!';
+if (adminToken) {
+  refresh();
 }
-refresh();
-setInterval(refresh, 3000);
+setInterval(() => { if (adminToken) refresh(); }, 3000);
 </script>
 </body>
 </html>
-"#;
+"####;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_and_origin_guards_reject_rebinding_and_external_sites() {
+        assert!(is_allowed_local_host("127.0.0.1", "127.0.0.1:7780"));
+        assert!(is_allowed_local_host("localhost", "127.0.0.1:7780"));
+        assert!(!is_allowed_local_host("evil.rebind.invalid", "127.0.0.1:7780"));
+        assert_eq!(extract_host_only("127.0.0.1:7780"), "127.0.0.1");
+        assert_eq!(extract_host_only("[::1]:7780"), "::1");
+        assert_eq!(
+            extract_origin_host("http://127.0.0.1:7780").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert!(extract_origin_host("null").is_none());
+        assert_eq!(
+            extract_origin_host("https://attacker.invalid").as_deref(),
+            Some("attacker.invalid")
+        );
+    }
+}

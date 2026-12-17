@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import dns from 'node:dns';
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
 import {
@@ -9,19 +11,25 @@ import {
   bytesToHex,
   computeBlobStampHash,
   computeFrameStampHash,
+  confusableAddressSkeleton,
+  confusableOrgSkeleton,
+  countLeadingZeroBits,
   hasLeadingZeroBits,
   hexToBytes,
+  isPrivateOrLoopbackIp,
   normalizeAddress,
   normalizeOrgName,
   parseFrameHeader,
   verifyClaimSignatureAndPow,
   verifyHeartbeatSignature,
+  verifyOrgMailboxRevocation,
   verifyOrgRootClaim,
+  verifyPrekeyRecord,
+  verifyRelayAuthSignature,
 } from './crypto.js';
 import { ORG_PORTAL_BUNDLE_JS, ORG_PORTAL_HTML } from './org-portal.js';
 import { RelayStorage } from './storage.js';
 
-const COVER_FRAME_KIND = 0xff;
 const MS_PER_DAY = 86_400_000;
 const MAX_KNOWN_PEERS = 64;
 
@@ -47,6 +55,20 @@ export function createFsmpRelayServer(options = {}) {
     options.rateLimitPer10s ?? process.env.FSMP_RATE_LIMIT_10S ?? 240,
   );
   const trustProxy = Boolean(options.trustProxy ?? process.env.FSMP_TRUST_PROXY === '1');
+  const allowPrivatePeers = Boolean(
+    options.allowPrivatePeers ?? process.env.FSMP_ALLOW_PRIVATE_PEERS === '1',
+  );
+  const dnsTxtResolver =
+    options.dnsTxtResolver ??
+    (async (domain) => dns.promises.resolveTxt(`_fsmp.${domain}`));
+  const wellKnownFetcher =
+    options.wellKnownFetcher ??
+    (async (domain) => {
+      const targetUrl = await assertSafeEndpointUrl(`https://${domain}/.well-known/fsmp-org.json`);
+      const res = await fetch(targetUrl, { signal: AbortSignal.timeout(4000) });
+      if (!res.ok) return null;
+      return res.json();
+    });
 
   const storage = new RelayStorage(dataDir, options);
   storage.pruneExpired();
@@ -64,9 +86,86 @@ export function createFsmpRelayServer(options = {}) {
   const ipWindowMap = new Map();
   // WebSocket subscribers: mailboxTagHex -> Set<WebSocket>
   const subscribers = new Map();
+  // Replay cache for signed relay control operations
+  const seenAuthSigs = new Map();
+  // Ephemeral RAM presence hints: mailboxTagHex -> { directEndpoint, updatedAtMs, expiresAtMs }
+  const presenceMap = new Map();
+  // Long-poll live relay cut-through waiters: mailboxTagHex -> Set<waiter>
+  const liveWaiters = new Map();
+  // Pending live cut-through ACKs: liveToken -> { tag, resolve, timer }
+  const pendingLiveAcks = new Map();
+  let liveCutThroughCount = 0;
 
   function refreshMerkle() {
     merkleState = buildMerkleTree(storage.getClaims());
+  }
+
+  async function assertSafeEndpointUrl(rawUrl) {
+    let parsed;
+    try {
+      parsed = new URL(String(rawUrl));
+    } catch {
+      throw Object.assign(new Error('Invalid endpoint URL'), { statusCode: 400 });
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw Object.assign(new Error('Endpoint URL must use http or https'), { statusCode: 400 });
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!allowPrivatePeers) {
+      if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+        throw Object.assign(new Error('Blocked private/local host endpoint'), { statusCode: 403 });
+      }
+      if (/^[\da-f:.]+$/i.test(host) && isPrivateOrLoopbackIp(host)) {
+        throw Object.assign(new Error('Blocked private/loopback IP endpoint'), { statusCode: 403 });
+      }
+      let resolved;
+      try {
+        resolved = await dns.promises.lookup(host, { all: true });
+      } catch {
+        throw Object.assign(new Error('Failed resolving peer hostname'), { statusCode: 403 });
+      }
+      if (!resolved.length || resolved.some((r) => isPrivateOrLoopbackIp(r.address))) {
+        throw Object.assign(new Error('Blocked peer resolving to private/loopback IP'), {
+          statusCode: 403,
+        });
+      }
+    }
+    const cleanPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  }
+
+  function extractAuthFromReq(req, body = null) {
+    const pkHex = req.headers['x-fsmp-auth-pk'] ?? body?.authPkHex;
+    const tsMs = req.headers['x-fsmp-auth-ts'] ?? body?.authTsMs;
+    const sigHex = req.headers['x-fsmp-auth-sig'] ?? body?.authSigHex;
+    return { pkHex, tsMs, sigHex };
+  }
+
+  function requireTagAuth(auth, action, mailboxTagHex, scope = '', preventReplay = false) {
+    const claims = storage.getClaimsByMailboxTag(mailboxTagHex);
+    const ok = verifyRelayAuthSignature({
+      pkHex: auth?.pkHex,
+      tsMs: auth?.tsMs,
+      sigHex: auth?.sigHex,
+      action,
+      mailboxTagHex,
+      scope,
+      claimRecordsForTag: claims,
+    });
+    if (!ok) {
+      throw Object.assign(new Error('Unauthorized: invalid or expired relay auth signature'), {
+        statusCode: 401,
+      });
+    }
+    if (preventReplay) {
+      const sigNorm = String(auth.sigHex).toLowerCase();
+      if (seenAuthSigs.has(sigNorm)) {
+        throw Object.assign(new Error('Unauthorized: auth signature replay detected'), {
+          statusCode: 401,
+        });
+      }
+      seenAuthSigs.set(sigNorm, Date.now() + 10 * 60_000);
+    }
   }
 
   function getClientIp(req) {
@@ -93,35 +192,135 @@ export function createFsmpRelayServer(options = {}) {
     return bucket.count > rateLimitPer10s;
   }
 
-  function importExternalOrgClaim(rawOrgClaim) {
+  function winsHashTieBreak(newHashHex, existingHashHex) {
+    const newBits = countLeadingZeroBits(hexToBytes(newHashHex));
+    const oldBits = countLeadingZeroBits(hexToBytes(existingHashHex));
+    if (newBits !== oldBits) return newBits > oldBits;
+    return newHashHex.toLowerCase() < existingHashHex.toLowerCase();
+  }
+
+  async function resolveDomainOrgAnchor(org) {
+    if (!org || !org.includes('.')) return null;
+    try {
+      const records = await dnsTxtResolver(org);
+      if (Array.isArray(records)) {
+        for (const chunks of records) {
+          const txt = Array.isArray(chunks) ? chunks.join('') : String(chunks || '');
+          const m = /fsmp-org-root=([0-9a-f]{64})/i.exec(txt);
+          if (m) {
+            return { orgRootPkHex: m[1].toLowerCase(), method: 'dns-txt' };
+          }
+        }
+      }
+    } catch {
+      // No TXT record or resolver unavailable
+    }
+    try {
+      const wk = await wellKnownFetcher(org);
+      if (
+        wk &&
+        typeof wk.orgRootPkHex === 'string' &&
+        /^[0-9a-f]{64}$/i.test(wk.orgRootPkHex) &&
+        (!wk.org || normalizeOrgName(wk.org) === org)
+      ) {
+        return { orgRootPkHex: wk.orgRootPkHex.toLowerCase(), method: 'well-known' };
+      }
+    } catch {
+      // No .well-known anchor published
+    }
+    return null;
+  }
+
+  function importExternalOrgClaim(rawOrgClaim, { fromGossip = false, verifiedDnsAnchor = null } = {}) {
     const { normalizedOrgClaim, claimHashHex } = verifyOrgRootClaim(rawOrgClaim, orgPowBits);
     const now = Date.now();
+    const skel = confusableOrgSkeleton(normalizedOrgClaim.org);
+    const confusable = storage.findConflictingOrgBySkeleton(skel, normalizedOrgClaim.org, now);
+    if (
+      confusable.some(
+        (c) => c.orgClaim.orgRootPkHex.toLowerCase() !== normalizedOrgClaim.orgRootPkHex,
+      )
+    ) {
+      throw Object.assign(new Error('Confusable organization name already claimed'), {
+        statusCode: 409,
+      });
+    }
+
+    if (
+      verifiedDnsAnchor &&
+      verifiedDnsAnchor.orgRootPkHex.toLowerCase() !== normalizedOrgClaim.orgRootPkHex
+    ) {
+      throw Object.assign(
+        new Error('Domain DNS/.well-known anchor specifies a different orgRootPkHex'),
+        { statusCode: 403 },
+      );
+    }
+
     const existing = storage.getOrg(normalizedOrgClaim.org);
     if (existing) {
       if (existing.claimHashHex === claimHashHex) {
+        if (verifiedDnsAnchor && existing.anchorTier !== 'dns-verified') {
+          storage.putOrg({ ...existing, anchorTier: 'dns-verified', anchorMethod: verifiedDnsAnchor.method });
+        }
         return { changed: false, normalizedOrgClaim, claimHashHex };
       }
       const isExpired = now > existing.expiresAtMs;
       const sameOwner = existing.orgClaim.orgRootPkHex === normalizedOrgClaim.orgRootPkHex;
-      if (!isExpired && !sameOwner) {
+      const dnsReclaim =
+        normalizedOrgClaim.org.includes('.') &&
+        verifiedDnsAnchor?.orgRootPkHex === normalizedOrgClaim.orgRootPkHex &&
+        existing.anchorTier !== 'dns-verified';
+      const gossipTieBreak =
+        fromGossip &&
+        existing.anchorTier !== 'dns-verified' &&
+        normalizedOrgClaim.epoch === existing.orgClaim.epoch &&
+        now - (existing.firstSeenAtMs ?? existing.updatedAtMs) <= 10 * 60_000 &&
+        winsHashTieBreak(claimHashHex, existing.claimHashHex);
+
+      if (!isExpired && !sameOwner && !dnsReclaim && !gossipTieBreak) {
         const err = new Error('Organization already claimed by another root key');
         err.statusCode = 409;
         throw err;
       }
-      if (sameOwner && normalizedOrgClaim.epoch < existing.orgClaim.epoch) {
+      if (sameOwner && normalizedOrgClaim.epoch < existing.orgClaim.epoch && !isExpired) {
         const err = new Error('Organization epoch rollback rejected');
         err.statusCode = 409;
         throw err;
       }
+      if (dnsReclaim) {
+        const evictedCount = storage.deleteOrgClaimsByOrg(
+          normalizedOrgClaim.org,
+          existing.orgClaim.orgRootPkHex,
+        );
+        if (evictedCount > 0) refreshMerkle();
+      }
     }
+
+    const anchorTier = verifiedDnsAnchor
+      ? 'dns-verified'
+      : existing?.anchorTier === 'dns-verified' &&
+          existing.orgClaim.orgRootPkHex === normalizedOrgClaim.orgRootPkHex
+        ? 'dns-verified'
+        : 'sovereign-pow';
 
     storage.putOrg({
       orgClaim: normalizedOrgClaim,
       claimHashHex,
+      anchorTier,
+      anchorMethod: verifiedDnsAnchor?.method ?? existing?.anchorMethod ?? null,
+      firstSeenAtMs: existing?.firstSeenAtMs ?? now,
       updatedAtMs: now,
       expiresAtMs: now + CLAIM_EXPIRY_DAYS * MS_PER_DAY,
     });
-    return { changed: true, normalizedOrgClaim, claimHashHex };
+    storage.appendKtEntry({
+      entryType: 'org_claim',
+      subject: `org:${normalizedOrgClaim.org}`,
+      pkHex: normalizedOrgClaim.orgRootPkHex,
+      claimHashHex,
+      epoch: normalizedOrgClaim.epoch,
+      timestampMs: now,
+    });
+    return { changed: true, normalizedOrgClaim, claimHashHex, anchorTier };
   }
 
   function gossipOrgClaimToPeers(orgClaim) {
@@ -135,9 +334,80 @@ export function createFsmpRelayServer(options = {}) {
     }
   }
 
-  function importExternalClaim(rawClaim) {
-    const { normalizedClaim, claimHashHex, addressHashHex, certExpiresAtMs } =
-      verifyClaimSignatureAndPow(rawClaim, claimPowBits);
+  function importExternalOrgRevocation(rawRev) {
+    const rev = verifyOrgMailboxRevocation(rawRev);
+    const orgRecord = storage.getOrg(rev.org);
+    if (!orgRecord) {
+      throw Object.assign(new Error(`Organization '${rev.org}' not registered`), {
+        statusCode: 404,
+      });
+    }
+    if (orgRecord.orgClaim.orgRootPkHex.toLowerCase() !== rev.orgRootPkHex.toLowerCase()) {
+      throw Object.assign(new Error('Revocation orgRootPkHex does not match registered org'), {
+        statusCode: 403,
+      });
+    }
+    const existingRev = storage.getOrgRevocation(rev.address);
+    if (existingRev) {
+      if (existingRev.sigHex === rev.sigHex) {
+        return { changed: false, rev };
+      }
+      if (rev.minValidEpoch < existingRev.minValidEpoch) {
+        throw Object.assign(new Error('Revocation minValidEpoch rollback rejected'), {
+          statusCode: 409,
+        });
+      }
+    }
+    const evicted = storage.putOrgRevocation(rev);
+    if (evicted) {
+      refreshMerkle();
+    }
+    const revDigestHex = bytesToHex(
+      blake3(
+        Buffer.from(
+          `${rev.address}|${rev.minValidEpoch}|${rev.revokedEd25519PkHex || '*'}|${rev.timestampMs}`,
+          'utf8',
+        ),
+      ),
+    );
+    storage.appendKtEntry({
+      entryType: 'org_revoke',
+      subject: rev.address,
+      pkHex: rev.revokedEd25519PkHex || rev.orgRootPkHex,
+      claimHashHex: revDigestHex,
+      epoch: rev.minValidEpoch,
+      timestampMs: Date.now(),
+    });
+    return { changed: true, rev, evicted };
+  }
+
+  function gossipOrgRevocationToPeers(rev) {
+    for (const peer of knownPeers) {
+      fetch(`${peer}/api/v1/ledger/org-revoke?gossip=1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(rev),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
+  }
+
+  function importExternalClaim(rawClaim, { fromGossip = false } = {}) {
+    const {
+      normalizedClaim,
+      claimHashHex,
+      addressHashHex,
+      certVersion,
+      certMaxEpoch,
+      certExpiresAtMs,
+    } = verifyClaimSignatureAndPow(rawClaim, claimPowBits);
+
+    const now = Date.now();
+    if (certExpiresAtMs !== null && certExpiresAtMs > 0 && now > certExpiresAtMs) {
+      const err = new Error('Organization certificate or invite voucher has expired');
+      err.statusCode = 403;
+      throw err;
+    }
 
     if (normalizedClaim.address.startsWith('o:')) {
       const atIdx = normalizedClaim.address.indexOf('@');
@@ -161,15 +431,44 @@ export function createFsmpRelayServer(options = {}) {
         err.statusCode = 403;
         throw err;
       }
+      if (
+        orgRecord.orgClaim.defaultPolicyTag.startsWith('model-b:') &&
+        normalizedClaim.policyTag !== orgRecord.orgClaim.defaultPolicyTag
+      ) {
+        const err = new Error(
+          `Organizational mailbox ${normalizedClaim.address} must enforce organization Model B escrow policy`,
+        );
+        err.statusCode = 403;
+        throw err;
+      }
+      const rev = storage.getOrgRevocation(normalizedClaim.address);
+      if (rev) {
+        if (normalizedClaim.epoch < rev.minValidEpoch) {
+          const err = new Error(
+            `Mailbox revoked below epoch ${rev.minValidEpoch}`,
+          );
+          err.statusCode = 403;
+          throw err;
+        }
+        if (
+          rev.revokedEd25519PkHex &&
+          normalizedClaim.ed25519PkHex === rev.revokedEd25519PkHex.toLowerCase()
+        ) {
+          const err = new Error('Revoked mailbox Ed25519 key rejected');
+          err.statusCode = 403;
+          throw err;
+        }
+        if (certMaxEpoch === null || certVersion < 2) {
+          const err = new Error(
+            'Legacy unbounded certificate rejected after mailbox revocation (requires bounded cert2/invite2)',
+          );
+          err.statusCode = 403;
+          throw err;
+        }
+      }
     }
 
-    const now = Date.now();
     const existing = storage.getClaim(normalizedClaim.address);
-    if (!existing && certExpiresAtMs !== null && now > certExpiresAtMs) {
-      const err = new Error('Organization invite voucher has expired');
-      err.statusCode = 403;
-      throw err;
-    }
     if (existing) {
       if (
         existing.claimHashHex === claimHashHex &&
@@ -177,12 +476,32 @@ export function createFsmpRelayServer(options = {}) {
       ) {
         return { changed: false, normalizedClaim, claimHashHex };
       }
+    }
+
+    const skel = confusableAddressSkeleton(normalizedClaim.address);
+    const confusable = storage.findConflictingClaimBySkeleton(
+      skel,
+      normalizedClaim.address,
+      now,
+    );
+    if (confusable.length > 0) {
+      throw Object.assign(new Error('Confusable address already claimed'), { statusCode: 409 });
+    }
+
+    if (existing) {
       const isExpired = now > existing.expiresAtMs;
       const sameOwner = existing.claim.ed25519PkHex === normalizedClaim.ed25519PkHex;
       const orgAuthorizedRotation =
         normalizedClaim.address.startsWith('o:') &&
         normalizedClaim.epoch > existing.claim.epoch;
-      if (!isExpired && !sameOwner && !orgAuthorizedRotation) {
+      const gossipTieBreak =
+        fromGossip &&
+        !normalizedClaim.address.startsWith('o:') &&
+        normalizedClaim.epoch === existing.claim.epoch &&
+        now - (existing.firstSeenAtMs ?? existing.updatedAtMs) <= 10 * 60_000 &&
+        winsHashTieBreak(claimHashHex, existing.claimHashHex);
+
+      if (!isExpired && !sameOwner && !orgAuthorizedRotation && !gossipTieBreak) {
         const err = new Error('Address already claimed by another key');
         err.statusCode = 409;
         throw err;
@@ -198,10 +517,19 @@ export function createFsmpRelayServer(options = {}) {
       claim: normalizedClaim,
       claimHashHex,
       addressHashHex,
+      firstSeenAtMs: existing?.firstSeenAtMs ?? now,
       updatedAtMs: now,
       expiresAtMs: now + CLAIM_EXPIRY_DAYS * MS_PER_DAY,
     });
     refreshMerkle();
+    storage.appendKtEntry({
+      entryType: 'claim',
+      subject: normalizedClaim.address,
+      pkHex: normalizedClaim.ed25519PkHex,
+      claimHashHex,
+      epoch: normalizedClaim.epoch,
+      timestampMs: now,
+    });
     return { changed: true, normalizedClaim, claimHashHex };
   }
 
@@ -232,16 +560,25 @@ export function createFsmpRelayServer(options = {}) {
           if (Array.isArray(exJson.orgs)) {
             for (const o of exJson.orgs) {
               try {
-                importExternalOrgClaim(o);
+                importExternalOrgClaim(o, { fromGossip: true });
               } catch {
                 // Ignore invalid or conflicting external org claims
+              }
+            }
+          }
+          if (Array.isArray(exJson.orgRevocations)) {
+            for (const r of exJson.orgRevocations) {
+              try {
+                importExternalOrgRevocation(r);
+              } catch {
+                // Ignore invalid revocations
               }
             }
           }
           if (Array.isArray(exJson.claims)) {
             for (const c of exJson.claims) {
               try {
-                importExternalClaim(c);
+                importExternalClaim(c, { fromGossip: true });
               } catch {
                 // Ignore invalid or conflicting external claims
               }
@@ -298,40 +635,97 @@ export function createFsmpRelayServer(options = {}) {
     }
   }
 
-  function admitAndStoreFrame(frameBytes) {
+  async function admitAndDeliverFrame(frameBytes) {
     const header = parseFrameHeader(frameBytes);
+    const currentUtcDay = Math.floor(Date.now() / MS_PER_DAY);
+    if (header.coarseTtlDay < currentUtcDay) {
+      throw Object.assign(new Error('Frame TTL already expired'), { statusCode: 400 });
+    }
+    const effectiveTtlDay = Math.min(header.coarseTtlDay, currentUtcDay + 30);
     const stampHash = computeFrameStampHash(frameBytes);
 
-    let admitted = hasLeadingZeroBits(stampHash, stampPowBits);
-    if (!admitted && !header.isZeroPass) {
+    let lane = null;
+    if (!header.isZeroPass) {
       const passCommitment = bytesToHex(blake3(header.blindPass));
-      admitted = storage.consumePass(header.mailboxTagHex, passCommitment);
+      if (storage.consumePass(header.mailboxTagHex, passCommitment)) {
+        lane = 'priority';
+      }
     }
 
-    if (!admitted) {
-      const err = new Error(
-        `Anti-spam check failed: invalid micro-PoW (<${stampPowBits} bits) and no valid blind pass`,
+    if (!lane) {
+      const powCount = storage.countMailboxLane(header.mailboxTagHex, 'pow');
+      const extraBits = powCount >= Math.max(8, Math.floor(storage.maxPowFramesPerMailbox / 2)) ? 4 : 0;
+      if (hasLeadingZeroBits(stampHash, stampPowBits + extraBits)) {
+        lane = 'pow';
+      }
+    }
+
+    if (!lane) {
+      throw Object.assign(
+        new Error(`Anti-spam check failed: invalid micro-PoW (<${stampPowBits} bits) and no valid blind pass`),
+        { statusCode: 402 },
       );
-      err.statusCode = 402;
-      throw err;
     }
 
-    // Cover traffic passes identical verification and is silently dropped without queuing
-    if (header.kind === COVER_FRAME_KIND) {
-      return { accepted: true, coverTraffic: true, seq: null };
+    // Attempt Zero-Disk Live Cut-Through if recipient has an active authenticated /relay/live long-poll
+    const waiters = liveWaiters.get(header.mailboxTagHex);
+    if (waiters && waiters.size > 0) {
+      for (const w of waiters) {
+        waiters.delete(w);
+        if (waiters.size === 0) liveWaiters.delete(header.mailboxTagHex);
+        clearTimeout(w.timer);
+        if (w.res.writableEnded || w.res.destroyed) continue;
+
+        const liveToken = bytesToHex(crypto.randomBytes(16));
+        const ackPromise = new Promise((resolve) => {
+          const ackTimer = setTimeout(() => {
+            pendingLiveAcks.delete(liveToken);
+            resolve(false);
+          }, 2500);
+          ackTimer.unref?.();
+          pendingLiveAcks.set(liveToken, { tag: header.mailboxTagHex, resolve, timer: ackTimer });
+        });
+
+        sendJson(w.res, 200, {
+          mailboxTagHex: header.mailboxTagHex,
+          mode: 'live',
+          frames: [
+            {
+              seq: null,
+              liveToken,
+              lane,
+              coarseTtlDay: effectiveTtlDay,
+              dataBase64: Buffer.from(frameBytes).toString('base64'),
+            },
+          ],
+        });
+
+        const acked = await ackPromise;
+        if (acked) {
+          liveCutThroughCount++;
+          return {
+            statusCode: 200,
+            body: {
+              accepted: true,
+              delivery: 'live-cut-through',
+              parked: false,
+              seq: null,
+              lane,
+            },
+          };
+        }
+        break;
+      }
     }
 
-    const stored = storage.appendFrame(
-      header.mailboxTagHex,
-      frameBytes,
-      header.kind,
-      header.coarseTtlDay,
-    );
+    // Fallback: Store offline in multi-lane SQLite queue until recipient pulls & ACKs
+    const stored = storage.appendFrame(header.mailboxTagHex, frameBytes, lane, effectiveTtlDay);
 
     const payload = JSON.stringify({
       type: 'frame',
       mailboxTagHex: header.mailboxTagHex,
       seq: stored.seq,
+      lane: stored.lane,
       frameKind: stored.frameKind,
       coarseTtlDay: stored.coarseTtlDay,
       dataBase64: Buffer.from(frameBytes).toString('base64'),
@@ -346,7 +740,16 @@ export function createFsmpRelayServer(options = {}) {
       }
     }
 
-    return { accepted: true, coverTraffic: false, seq: stored.seq };
+    return {
+      statusCode: 202,
+      body: {
+        accepted: true,
+        delivery: 'parked-offline',
+        parked: true,
+        seq: stored.seq,
+        lane: stored.lane,
+      },
+    };
   }
 
   const server = http.createServer(async (req, res) => {
@@ -373,7 +776,7 @@ export function createFsmpRelayServer(options = {}) {
       if (req.method === 'GET' && pathname === '/health') {
         return sendJson(res, 200, {
           protocol: 'FSMP',
-          version: '0.4',
+          version: '0.7.0',
           role: 'seed-ledger-zk-relay',
           zeroKnowledge: true,
           claimPowBits,
@@ -382,6 +785,8 @@ export function createFsmpRelayServer(options = {}) {
           blobChunkBytes: BLOB_CHUNK_SIZE,
           merkleRoot: merkleState.rootHex,
           peerCount: knownPeers.size,
+          liveCutThroughCount,
+          onlinePresenceCount: presenceMap.size,
           ...storage.stats(),
         });
       }
@@ -400,6 +805,7 @@ export function createFsmpRelayServer(options = {}) {
         if (!cleanUrl || cleanUrl === selfUrl) {
           return sendJson(res, 400, { error: 'Invalid or self peer URL' });
         }
+        await assertSafeEndpointUrl(cleanUrl);
         if (knownPeers.size >= MAX_KNOWN_PEERS && !knownPeers.has(cleanUrl)) {
           return sendJson(res, 429, { error: 'Peer capacity reached' });
         }
@@ -421,15 +827,27 @@ export function createFsmpRelayServer(options = {}) {
       if (req.method === 'GET' && pathname === '/api/v1/ledger/export') {
         return sendJson(res, 200, {
           merkleRoot: merkleState.rootHex,
+          sth: storage.getKtSth(),
           orgs: storage.getOrgs().map((r) => r.orgClaim),
+          orgRevocations: storage.getOrgRevocations(),
           claims: storage.getClaims().map((r) => r.claim),
         });
       }
 
       if (req.method === 'POST' && pathname === '/api/v1/ledger/org-claim') {
         const body = await readJson(req, 16 * 1024);
-        const { changed, normalizedOrgClaim, claimHashHex } = importExternalOrgClaim(body);
-        if (changed && url.searchParams.get('gossip') !== '1') {
+        const fromGossip = url.searchParams.get('gossip') === '1';
+        let verifiedDnsAnchor = null;
+        if (typeof body.org === 'string' && body.org.includes('.')) {
+          try {
+            verifiedDnsAnchor = await resolveDomainOrgAnchor(normalizeOrgName(body.org));
+          } catch {}
+        }
+        const { changed, normalizedOrgClaim, claimHashHex, anchorTier } = importExternalOrgClaim(
+          body,
+          { fromGossip, verifiedDnsAnchor },
+        );
+        if (changed && !fromGossip) {
           gossipOrgClaimToPeers(normalizedOrgClaim);
         }
         return sendJson(res, 200, {
@@ -437,6 +855,70 @@ export function createFsmpRelayServer(options = {}) {
           org: normalizedOrgClaim.org,
           orgRootPkHex: normalizedOrgClaim.orgRootPkHex,
           claimHashHex,
+          anchorTier: anchorTier || 'sovereign-pow',
+          sth: storage.getKtSth(),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/ledger/org-verify-dns') {
+        const body = await readJson(req, 8 * 1024);
+        const org = normalizeOrgName(body.org);
+        if (!org.includes('.')) {
+          return sendJson(res, 400, {
+            error: 'DNS/.well-known verification requires a domain-formatted org (e.g. acme.example)',
+          });
+        }
+        const orgRecord = storage.getOrg(org);
+        if (!orgRecord) {
+          return sendJson(res, 404, { error: 'Organization not found' });
+        }
+        const anchor = await resolveDomainOrgAnchor(org);
+        if (!anchor) {
+          return sendJson(res, 404, {
+            error: `No _fsmp.${org} TXT record or https://${org}/.well-known/fsmp-org.json anchor found`,
+          });
+        }
+        if (anchor.orgRootPkHex !== orgRecord.orgClaim.orgRootPkHex.toLowerCase()) {
+          return sendJson(res, 403, {
+            error: 'DNS/.well-known anchor orgRootPkHex does not match registered org root key',
+          });
+        }
+        storage.putOrg({
+          ...orgRecord,
+          anchorTier: 'dns-verified',
+          anchorMethod: anchor.method,
+          updatedAtMs: Date.now(),
+        });
+        storage.appendKtEntry({
+          entryType: 'org_dns_verified',
+          subject: `org:${org}`,
+          pkHex: anchor.orgRootPkHex,
+          claimHashHex: orgRecord.claimHashHex,
+          epoch: orgRecord.orgClaim.epoch,
+          timestampMs: Date.now(),
+        });
+        return sendJson(res, 200, {
+          org,
+          anchorTier: 'dns-verified',
+          method: anchor.method,
+          sth: storage.getKtSth(),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/ledger/org-revoke') {
+        const body = await readJson(req, 16 * 1024);
+        const fromGossip = url.searchParams.get('gossip') === '1';
+        const { changed, rev, evicted } = importExternalOrgRevocation(body);
+        if (changed && !fromGossip) {
+          gossipOrgRevocationToPeers(rev);
+        }
+        return sendJson(res, 200, {
+          status: 'revoked',
+          address: rev.address,
+          minValidEpoch: rev.minValidEpoch,
+          evicted,
+          merkleRoot: merkleState.rootHex,
+          sth: storage.getKtSth(),
         });
       }
 
@@ -448,13 +930,20 @@ export function createFsmpRelayServer(options = {}) {
         return sendJson(res, 200, {
           orgClaim: record.orgClaim,
           claimHashHex: record.claimHashHex,
+          anchorTier: record.anchorTier || 'sovereign-pow',
+          anchorMethod: record.anchorMethod || null,
+          sth: storage.getKtSth(),
+          ktProof: storage.getKtInclusionProofForSubject(`org:${org}`),
         });
       }
 
       if (req.method === 'POST' && pathname === '/api/v1/ledger/claim') {
         const body = await readJson(req, 64 * 1024);
-        const { changed, normalizedClaim, claimHashHex } = importExternalClaim(body);
-        if (changed && url.searchParams.get('gossip') !== '1') {
+        const fromGossip = url.searchParams.get('gossip') === '1';
+        const { changed, normalizedClaim, claimHashHex } = importExternalClaim(body, {
+          fromGossip,
+        });
+        if (changed && !fromGossip) {
           gossipClaimToPeers(normalizedClaim);
         }
 
@@ -464,12 +953,27 @@ export function createFsmpRelayServer(options = {}) {
           claimHashHex,
           merkleRoot: merkleState.rootHex,
           proof: merkleState.proofs.get(normalizedClaim.address),
+          sth: storage.getKtSth(),
+          ktProof: storage.getKtInclusionProofForSubject(normalizedClaim.address),
         });
       }
 
       if (req.method === 'POST' && pathname === '/api/v1/ledger/heartbeat') {
         const body = await readJson(req, 16 * 1024);
         const addr = normalizeAddress(body.address);
+        if (addr.startsWith('o:')) {
+          const rev = storage.getOrgRevocation(addr);
+          const existingCheck = storage.getClaim(addr);
+          if (
+            rev &&
+            (!existingCheck ||
+              existingCheck.claim.epoch < rev.minValidEpoch ||
+              (rev.revokedEd25519PkHex &&
+                existingCheck.claim.ed25519PkHex === rev.revokedEd25519PkHex.toLowerCase()))
+          ) {
+            return sendJson(res, 403, { error: 'Mailbox has been revoked by organization authority' });
+          }
+        }
         const existing = storage.getClaim(addr);
         if (!existing) {
           return sendJson(res, 404, { error: 'Address not registered' });
@@ -508,6 +1012,8 @@ export function createFsmpRelayServer(options = {}) {
           claimHashHex: record.claimHashHex,
           merkleRoot: merkleState.rootHex,
           proof: merkleState.proofs.get(addr),
+          sth: storage.getKtSth(),
+          ktProof: storage.getKtInclusionProofForSubject(addr),
         });
       }
 
@@ -516,6 +1022,7 @@ export function createFsmpRelayServer(options = {}) {
         if (!/^[0-9a-f]{1,4}$/.test(prefix)) {
           return sendJson(res, 400, { error: 'Prefix must be 1..4 hex chars (up to 16-bit bucket)' });
         }
+        const sth = storage.getKtSth();
         const entries = storage
           .getClaims()
           .filter((r) => r.addressHashHex.startsWith(prefix))
@@ -523,11 +1030,89 @@ export function createFsmpRelayServer(options = {}) {
             claim: r.claim,
             claimHashHex: r.claimHashHex,
             proof: merkleState.proofs.get(r.claim.address),
+            ktProof: storage.getKtInclusionProofForSubject(r.claim.address),
           }));
         return sendJson(res, 200, {
           prefix,
           merkleRoot: merkleState.rootHex,
+          sth,
           entries,
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/v1/kt/sth') {
+        return sendJson(res, 200, storage.getKtSth());
+      }
+
+      if (req.method === 'GET' && pathname === '/api/v1/kt/consistency') {
+        const fromSize = Number(url.searchParams.get('from') ?? '0');
+        const toParam = url.searchParams.get('to');
+        const toSize = toParam !== null ? Number(toParam) : storage.ktLeaves.length;
+        const cons = storage.getKtConsistencyProof(fromSize, toSize);
+        return sendJson(res, 200, {
+          ...cons,
+          sth: storage.getKtSth(),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/v1/kt/entries') {
+        const start = Number(url.searchParams.get('start') ?? '0');
+        const limit = Number(url.searchParams.get('limit') ?? '100');
+        return sendJson(res, 200, {
+          treeSize: storage.ktLeaves.length,
+          entries: storage.getKtEntries(start, limit),
+          sth: storage.getKtSth(),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/prekeys/publish') {
+        const body = await readJson(req, 256 * 1024);
+        if (!/^[0-9a-fA-F]{64}$/.test(body.mailboxTagHex ?? '')) {
+          return sendJson(res, 400, { error: 'Invalid mailboxTagHex' });
+        }
+        const tag = body.mailboxTagHex.toLowerCase();
+        const oneTimeRaw = Array.isArray(body.oneTimePrekeys) ? body.oneTimePrekeys : [];
+        if (oneTimeRaw.length > 64) {
+          return sendJson(res, 400, { error: 'Too many one-time prekeys in single upload' });
+        }
+        const scopeParts = [
+          body.signedPrekey ? `s:${body.signedPrekey.prekeyId}:${body.signedPrekey.x25519PkHex}` : 'none',
+          ...oneTimeRaw.map((k) => `${k?.prekeyId}:${k?.x25519PkHex}`),
+        ];
+        const scope = bytesToHex(blake3(Buffer.from(scopeParts.join(','), 'utf8')));
+        requireTagAuth(extractAuthFromReq(req, body), 'prekeys_publish', tag, scope, true);
+
+        const claims = storage.getClaimsByMailboxTag(tag);
+        const now = Date.now();
+        const verifiedSigned = body.signedPrekey
+          ? verifyPrekeyRecord(
+              { ...body.signedPrekey, kind: 'signed' },
+              tag,
+              claims,
+              now,
+            )
+          : null;
+        const verifiedOtk = oneTimeRaw.map((k) =>
+          verifyPrekeyRecord({ ...k, kind: 'one-time' }, tag, claims, now),
+        );
+        const remainingOneTimeCount = storage.publishPrekeys(
+          tag,
+          verifiedSigned,
+          verifiedOtk,
+          now,
+        );
+        return sendJson(res, 200, { ok: true, remainingOneTimeCount });
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/v1/prekeys/fetch/')) {
+        const tag = pathname.slice('/api/v1/prekeys/fetch/'.length).toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(tag)) {
+          return sendJson(res, 400, { error: 'mailboxTagHex must be 64 hex characters' });
+        }
+        const bundle = storage.fetchPrekeyBundle(tag, Date.now());
+        return sendJson(res, 200, {
+          mailboxTagHex: tag,
+          ...bundle,
         });
       }
 
@@ -545,19 +1130,58 @@ export function createFsmpRelayServer(options = {}) {
           }
           return c.toLowerCase();
         });
-        storage.registerPasses(body.mailboxTagHex.toLowerCase(), valid);
+        const tag = body.mailboxTagHex.toLowerCase();
+        const scope = bytesToHex(blake3(Buffer.from(valid.join(','), 'utf8')));
+        requireTagAuth(extractAuthFromReq(req, body), 'passes_register', tag, scope, true);
+        storage.registerPasses(tag, valid);
         return sendJson(res, 200, { registered: valid.length });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/presence/heartbeat') {
+        const body = await readJson(req, 16 * 1024);
+        if (!/^[0-9a-fA-F]{64}$/.test(body.mailboxTagHex ?? '')) {
+          return sendJson(res, 400, { error: 'Invalid mailboxTagHex' });
+        }
+        const tag = body.mailboxTagHex.toLowerCase();
+        const rawEp =
+          typeof body.directEndpoint === 'string' && body.directEndpoint.trim()
+            ? body.directEndpoint.trim()
+            : null;
+        requireTagAuth(extractAuthFromReq(req, body), 'presence_heartbeat', tag, rawEp ?? '', true);
+        const cleanEp = rawEp ? await assertSafeEndpointUrl(rawEp) : null;
+        const now = Date.now();
+        const expiresAtMs = now + 90_000;
+        presenceMap.set(tag, { directEndpoint: cleanEp, updatedAtMs: now, expiresAtMs });
+        return sendJson(res, 200, { ok: true, directEndpoint: cleanEp, expiresAtMs });
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/v1/presence/')) {
+        const tag = pathname.slice('/api/v1/presence/'.length).toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(tag)) {
+          return sendJson(res, 400, { error: 'mailboxTagHex must be 64 hex characters' });
+        }
+        const now = Date.now();
+        const pres = presenceMap.get(tag);
+        const presActive = pres && pres.expiresAtMs > now;
+        if (pres && !presActive) presenceMap.delete(tag);
+        const hasLive = (liveWaiters.get(tag)?.size ?? 0) > 0;
+        return sendJson(res, 200, {
+          mailboxTagHex: tag,
+          online: Boolean(presActive || hasLive),
+          directEndpoint: presActive ? pres.directEndpoint : null,
+          liveRelayReady: hasLive,
+        });
       }
 
       if (req.method === 'POST' && pathname === '/api/v1/relay/frame') {
         const buf = await readBinary(req, FRAME_SIZE + 1);
         if (buf.length !== FRAME_SIZE) {
           return sendJson(res, 400, {
-            error: `FSMP01 requires strictly ${FRAME_SIZE} bytes; received ${buf.length}`,
+            error: `FSMP02 requires strictly ${FRAME_SIZE} bytes; received ${buf.length}`,
           });
         }
-        const result = admitAndStoreFrame(new Uint8Array(buf));
-        return sendJson(res, 202, result);
+        const result = await admitAndDeliverFrame(new Uint8Array(buf));
+        return sendJson(res, result.statusCode, result.body);
       }
 
       if (req.method === 'GET' && pathname.startsWith('/api/v1/relay/pull/')) {
@@ -565,10 +1189,81 @@ export function createFsmpRelayServer(options = {}) {
         if (!/^[0-9a-f]{64}$/.test(tag)) {
           return sendJson(res, 400, { error: 'mailboxTagHex must be 64 hex characters' });
         }
-        const after = Number(url.searchParams.get('after') ?? '0');
-        const frames = storage.pullFrames(tag, Number.isFinite(after) ? after : 0);
-        const nextCursor = frames.length > 0 ? frames[frames.length - 1].seq : after;
+        const rawAfter = Number(url.searchParams.get('after') ?? '0');
+        const safeAfter = Number.isFinite(rawAfter) ? rawAfter : 0;
+        requireTagAuth(extractAuthFromReq(req), 'relay_pull', tag, String(safeAfter), false);
+        const frames = storage.pullFrames(tag, safeAfter);
+        const nextCursor = frames.length > 0 ? frames[frames.length - 1].seq : safeAfter;
         return sendJson(res, 200, { mailboxTagHex: tag, nextCursor, frames });
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/v1/relay/live/')) {
+        const tag = pathname.slice('/api/v1/relay/live/'.length).toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(tag)) {
+          return sendJson(res, 400, { error: 'mailboxTagHex must be 64 hex characters' });
+        }
+        requireTagAuth(extractAuthFromReq(req), 'relay_live', tag, 'live', false);
+
+        const parked = storage.pullFrames(tag, 0, 32);
+        if (parked.length > 0) {
+          return sendJson(res, 200, { mailboxTagHex: tag, mode: 'parked', frames: parked });
+        }
+
+        const reqTimeout = Number(url.searchParams.get('timeoutMs') ?? '15000');
+        const timeoutMs = Number.isFinite(reqTimeout)
+          ? Math.max(1000, Math.min(25_000, reqTimeout))
+          : 15_000;
+
+        if (!liveWaiters.has(tag)) liveWaiters.set(tag, new Set());
+        const waiters = liveWaiters.get(tag);
+        const waiter = { res, timer: null };
+        waiter.timer = setTimeout(() => {
+          waiters.delete(waiter);
+          if (waiters.size === 0) liveWaiters.delete(tag);
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(res, 200, { mailboxTagHex: tag, mode: 'idle', frames: [] });
+          }
+        }, timeoutMs);
+        waiter.timer.unref?.();
+        waiters.add(waiter);
+
+        req.on('close', () => {
+          clearTimeout(waiter.timer);
+          waiters.delete(waiter);
+          if (waiters.size === 0) liveWaiters.delete(tag);
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/relay/ack') {
+        const body = await readJson(req, 64 * 1024);
+        if (!/^[0-9a-fA-F]{64}$/.test(body.mailboxTagHex ?? '')) {
+          return sendJson(res, 400, { error: 'Invalid mailboxTagHex' });
+        }
+        const tag = body.mailboxTagHex.toLowerCase();
+        const sortedSeqs = Array.isArray(body.seqs)
+          ? [...new Set(body.seqs.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort(
+              (a, b) => a - b,
+            )
+          : [];
+        const cleanTokens = Array.isArray(body.liveTokens)
+          ? body.liveTokens.filter((t) => typeof t === 'string' && /^[0-9a-fA-F]{32}$/.test(t))
+          : [];
+        const scope = `${sortedSeqs.join(',')}|${cleanTokens.join(',')}`;
+        requireTagAuth(extractAuthFromReq(req, body), 'relay_ack', tag, scope, true);
+
+        let ackedLive = 0;
+        for (const tok of cleanTokens) {
+          const entry = pendingLiveAcks.get(tok.toLowerCase());
+          if (entry && entry.tag === tag) {
+            clearTimeout(entry.timer);
+            pendingLiveAcks.delete(tok.toLowerCase());
+            entry.resolve(true);
+            ackedLive++;
+          }
+        }
+        const deletedParked = storage.ackFrames(tag, sortedSeqs);
+        return sendJson(res, 200, { ok: true, ackedLive, deletedParked });
       }
 
       if (req.method === 'POST' && pathname === '/api/v1/blobs') {
@@ -590,7 +1285,11 @@ export function createFsmpRelayServer(options = {}) {
           return sendJson(res, 402, { error: 'Blob PoW stamp insufficient' });
         }
         const locatorHex = bytesToHex(locator);
-        storage.putBlob(locatorHex, chunk);
+        const uploaderHash = bytesToHex(blake3(Buffer.from(`ip:${getClientIp(req)}`, 'utf8'))).slice(
+          0,
+          16,
+        );
+        storage.putBlob(locatorHex, chunk, uploaderHash);
         return sendJson(res, 201, { locatorId: locatorHex, size: BLOB_CHUNK_SIZE });
       }
 
@@ -615,41 +1314,102 @@ export function createFsmpRelayServer(options = {}) {
 
   const wss = new WebSocketServer({ server, path: '/ws' });
   wss.on('connection', (ws) => {
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       try {
         const msg = JSON.parse(raw.toString('utf8'));
-        if (msg.action === 'subscribe' && Array.isArray(msg.mailboxTags)) {
-          subscribeSocket(ws, msg.mailboxTags);
-          ws.send(JSON.stringify({ type: 'subscribed', count: msg.mailboxTags.length }));
+        if (msg.action === 'subscribe') {
+          const items = Array.isArray(msg.subscriptions)
+            ? msg.subscriptions
+            : msg.mailboxTagHex
+              ? [msg]
+              : [];
+          if (items.length === 0) {
+            ws.send(
+              JSON.stringify({
+                type: 'error',
+                code: 401,
+                error: 'Unauthorized subscribe: signed ownership proof required',
+              }),
+            );
+            return;
+          }
+          const authedTags = [];
+          for (const sub of items) {
+            const tag = String(sub.mailboxTagHex ?? '').toLowerCase();
+            if (!/^[0-9a-f]{64}$/.test(tag)) {
+              throw Object.assign(new Error('Invalid mailboxTagHex'), { statusCode: 400 });
+            }
+            requireTagAuth(
+              { pkHex: sub.authPkHex, tsMs: sub.authTsMs, sigHex: sub.authSigHex },
+              'ws_subscribe',
+              tag,
+              tag,
+              true,
+            );
+            authedTags.push(tag);
+          }
+          subscribeSocket(ws, authedTags);
+          ws.send(JSON.stringify({ type: 'subscribed', count: authedTags.length }));
         } else if (msg.action === 'frame' && typeof msg.dataBase64 === 'string') {
           const frameBytes = new Uint8Array(Buffer.from(msg.dataBase64, 'base64'));
-          const result = admitAndStoreFrame(frameBytes);
-          ws.send(JSON.stringify({ type: 'ack', ...result }));
+          const result = await admitAndDeliverFrame(frameBytes);
+          ws.send(JSON.stringify({ type: 'ack', ...result.body }));
         }
       } catch (err) {
-        ws.send(JSON.stringify({ type: 'error', error: err.message }));
+        ws.send(JSON.stringify({ type: 'error', code: err.statusCode ?? 400, error: err.message }));
       }
     });
     ws.on('close', () => unsubscribeSocket(ws));
   });
 
-  setInterval(() => {
+  const pruneInterval = setInterval(() => {
     const res = storage.pruneExpired();
     if (res.expiredClaims > 0) refreshMerkle();
-    const cutoff = Date.now() - 20_000;
+    const now = Date.now();
+    const cutoff = now - 20_000;
     for (const [ip, b] of ipWindowMap.entries()) {
       if (b.windowStart < cutoff) ipWindowMap.delete(ip);
     }
-  }, 10 * 60_000).unref();
+    for (const [sig, exp] of seenAuthSigs.entries()) {
+      if (exp <= now) seenAuthSigs.delete(sig);
+    }
+    for (const [tag, pres] of presenceMap.entries()) {
+      if (pres.expiresAtMs <= now) presenceMap.delete(tag);
+    }
+  }, 10 * 60_000);
+  pruneInterval.unref();
 
   if (knownPeers.size > 0) {
     syncWithPeersOnce().catch(() => {});
   }
-  setInterval(() => {
+  const syncInterval = setInterval(() => {
     if (knownPeers.size > 0) {
       syncWithPeersOnce().catch(() => {});
     }
-  }, 20_000).unref();
+  }, 20_000);
+  syncInterval.unref();
+
+  server.on('close', () => {
+    clearInterval(pruneInterval);
+    clearInterval(syncInterval);
+    for (const set of liveWaiters.values()) {
+      for (const w of set) {
+        clearTimeout(w.timer);
+        if (!w.res.writableEnded && !w.res.destroyed) {
+          try {
+            w.res.end();
+          } catch {}
+        }
+      }
+    }
+    liveWaiters.clear();
+    for (const entry of pendingLiveAcks.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve(false);
+    }
+    pendingLiveAcks.clear();
+    storage.close();
+  });
 
   return { server, wss, storage, syncWithPeersOnce, knownPeers };
 }

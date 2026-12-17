@@ -1,3 +1,4 @@
+use crate::registry::AccountRegistry;
 use crate::smtp::parse_rfc5322_full_bytes;
 use crate::state::AppState;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -16,21 +17,21 @@ use uuid::Uuid;
 const CAPABILITY_STR: &str =
     "IMAP4rev1 LITERAL+ AUTH=PLAIN NAMESPACE UIDPLUS SPECIAL-USE MOVE IDLE";
 
-pub async fn run_imap_server(state: Arc<AppState>) {
-    let listener = match TcpListener::bind(&state.config.imap_addr).await {
+pub async fn run_imap_server(registry: Arc<AccountRegistry>) {
+    let listener = match TcpListener::bind(&registry.imap_addr).await {
         Ok(l) => l,
         Err(e) => {
-            warn!("IMAP loopback bind failed on {}: {e}", state.config.imap_addr);
+            warn!("IMAP loopback bind failed on {}: {e}", registry.imap_addr);
             return;
         }
     };
-    info!("IMAP loopback bridge listening on {}", state.config.imap_addr);
+    info!("IMAP multi-account loopback bridge listening on {}", registry.imap_addr);
 
     loop {
         if let Ok((stream, _)) = listener.accept().await {
-            let st = state.clone();
+            let reg = registry.clone();
             tokio::spawn(async move {
-                handle_imap_conn(stream, st).await;
+                handle_imap_conn(stream, reg).await;
             });
         }
     }
@@ -40,6 +41,8 @@ fn parse_folder(name: &str) -> Folder {
     let clean = name.trim().trim_matches('"').to_ascii_lowercase();
     if clean == "sent" || clean == "posta inviata" || clean.ends_with("/sent") {
         Folder::Sent
+    } else if clean == "requests" || clean == "richieste" || clean.ends_with("/requests") {
+        Folder::Requests
     } else if clean == "archive" || clean == "archivio" || clean.ends_with("/archive") {
         Folder::Archive
     } else if clean == "trash" || clean == "cestino" || clean.ends_with("/trash") {
@@ -118,13 +121,22 @@ fn build_prepared_mime_with_resolver(
         .map(|a| a.to_bridge_email())
         .unwrap_or_else(|_| msg.to.clone());
     let auth_hdr = match msg.auth_mode {
-        AuthMode::SignedPecGrade => "SignedPecGrade",
+        AuthMode::SignedNonRepudiable => "SignedNonRepudiable",
         AuthMode::DeniableConfidential => "DeniableConfidential",
     };
 
     let mut hdr = String::new();
     if let Some(notice) = &msg.compliance_notice {
         hdr.push_str(&format!("X-FSMP-Compliance: {notice}\r\n"));
+    }
+    if let Some(digest_hex) = &msg.content_digest_hex {
+        hdr.push_str(&format!("X-FSMP-Content-Digest: {digest_hex}\r\n"));
+    }
+    if let Some(receipt) = &msg.delivery_receipt {
+        hdr.push_str(&format!(
+            "X-FSMP-Delivery-Receipt: recipient={}; delivered_at={}; sig={}\r\n",
+            receipt.recipient_address, receipt.delivered_at_utc, receipt.sig_hex
+        ));
     }
     hdr.push_str(&format!(
         "From: {from_bridge}\r\n\
@@ -354,40 +366,64 @@ fn find_body_requests(what_upper: &str) -> Vec<String> {
     specs
 }
 
-fn verify_local_pass(expected: Option<&str>, supplied: &str) -> bool {
-    match expected {
-        None => true,
-        Some(exp) => supplied == exp,
+fn parse_imap_string_arg(input: &str) -> Option<(String, &str)> {
+    let s = input.trim_start();
+    if s.is_empty() {
+        return None;
     }
-}
-
-fn extract_login_password(rest: &str) -> String {
-    let trimmed = rest.trim();
-    if let Some(after_user) = trimmed.strip_prefix('"') {
-        if let Some(end_q) = after_user.find('"') {
-            return after_user[end_q + 1..]
-                .trim()
-                .trim_matches('"')
-                .to_string();
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        for (idx, ch) in rest.char_indices() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return Some((out, rest[idx + 1..].trim_start()));
+            } else {
+                out.push(ch);
+            }
         }
+        return None;
     }
-    trimmed
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("")
-        .trim_matches('"')
-        .to_string()
+    match s.split_once(char::is_whitespace) {
+        Some((tok, rem)) => Some((tok.to_string(), rem.trim_start())),
+        None => Some((s.to_string(), "")),
+    }
 }
 
-fn extract_plain_password(b64_token: &str) -> String {
-    let Ok(bytes) = B64.decode(b64_token.trim()) else {
-        return String::new();
-    };
-    let last = bytes.split(|&b| b == 0).last().unwrap_or(&[]);
-    String::from_utf8_lossy(last).to_string()
+fn extract_login_credentials(rest: &str) -> Option<(String, String)> {
+    let (user, rem) = parse_imap_string_arg(rest)?;
+    let (pass, _) = parse_imap_string_arg(rem)?;
+    Some((user, pass))
 }
 
-async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
+fn extract_plain_credentials(b64_token: &str) -> Option<(String, String)> {
+    let bytes = B64.decode(b64_token.trim()).ok()?;
+    let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    if parts.len() >= 3 {
+        let authzid = String::from_utf8_lossy(parts[0]).to_string();
+        let authcid = String::from_utf8_lossy(parts[1]).to_string();
+        let pass = String::from_utf8_lossy(parts[2]).to_string();
+        let user = if !authcid.trim().is_empty() {
+            authcid
+        } else {
+            authzid
+        };
+        Some((user, pass))
+    } else if parts.len() == 2 {
+        Some((
+            String::from_utf8_lossy(parts[0]).to_string(),
+            String::from_utf8_lossy(parts[1]).to_string(),
+        ))
+    } else {
+        None
+    }
+}
+
+async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
     let (reader_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader_half);
 
@@ -399,7 +435,8 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
-    let mut authed = state.config.local_password.is_none();
+    let mut authed_state: Option<Arc<AppState>> = None;
+    let mut failed_attempts: u8 = 0;
     let mut selected_folder = Folder::Inbox;
     let mut line = String::new();
 
@@ -430,7 +467,7 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
             (false, cmd, rest)
         };
 
-        if !authed
+        if authed_state.is_none()
             && !matches!(
                 effective_cmd.as_str(),
                 "CAPABILITY" | "LOGIN" | "AUTHENTICATE" | "NOOP" | "LOGOUT"
@@ -448,15 +485,25 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 let _ = writer.write_all(resp.as_bytes()).await;
             }
             "LOGIN" => {
-                let supplied = extract_login_password(&effective_rest);
-                if verify_local_pass(state.config.local_password.as_deref(), &supplied) {
-                    authed = true;
+                let creds = extract_login_credentials(&effective_rest);
+                let matched = match creds {
+                    Some((u, p)) => registry.authenticate_mua(&u, &p).await,
+                    None => None,
+                };
+                if let Some(st) = matched {
+                    authed_state = Some(st);
+                    failed_attempts = 0;
                     let resp = format!("{tag} OK authenticated\r\n");
                     let _ = writer.write_all(resp.as_bytes()).await;
                 } else {
+                    failed_attempts = failed_attempts.saturating_add(1);
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                     let resp =
-                        format!("{tag} NO [AUTHENTICATIONFAILED] Invalid local password\r\n");
+                        format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n");
                     let _ = writer.write_all(resp.as_bytes()).await;
+                    if failed_attempts >= 3 {
+                        break;
+                    }
                 }
             }
             "AUTHENTICATE" => {
@@ -471,15 +518,25 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                     }
                     auth_line.trim().to_string()
                 };
-                let supplied = extract_plain_password(&b64_payload);
-                if verify_local_pass(state.config.local_password.as_deref(), &supplied) {
-                    authed = true;
+                let creds = extract_plain_credentials(&b64_payload);
+                let matched = match creds {
+                    Some((u, p)) => registry.authenticate_mua(&u, &p).await,
+                    None => None,
+                };
+                if let Some(st) = matched {
+                    authed_state = Some(st);
+                    failed_attempts = 0;
                     let resp = format!("{tag} OK authenticated\r\n");
                     let _ = writer.write_all(resp.as_bytes()).await;
                 } else {
+                    failed_attempts = failed_attempts.saturating_add(1);
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                     let resp =
-                        format!("{tag} NO [AUTHENTICATIONFAILED] Invalid local password\r\n");
+                        format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n");
                     let _ = writer.write_all(resp.as_bytes()).await;
+                    if failed_attempts >= 3 {
+                        break;
+                    }
                 }
             }
             "NAMESPACE" => {
@@ -496,6 +553,7 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 } else {
                     let folders = [
                         ("INBOX", "\\HasNoChildren"),
+                        ("Requests", "\\HasNoChildren"),
                         ("Sent", "\\HasNoChildren \\Sent"),
                         ("Archive", "\\HasNoChildren \\Archive"),
                         ("Trash", "\\HasNoChildren \\Trash"),
@@ -521,9 +579,10 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 let _ = writer.write_all(resp.as_bytes()).await;
             }
             "STATUS" => {
+                let state = authed_state.as_ref().expect("checked authed");
                 let (mb_token, _) = split_first_imap_token(&effective_rest);
                 let folder = parse_folder(&mb_token);
-                let msgs = folder_messages(&state, folder).await;
+                let msgs = folder_messages(state, folder).await;
                 let unseen = msgs.iter().filter(|(_, m)| !m.read).count();
                 let resp = format!(
                     "* STATUS \"{}\" (MESSAGES {} RECENT 0 UNSEEN {unseen} UIDNEXT {} UIDVALIDITY 1)\r\n{tag} OK STATUS completed\r\n",
@@ -534,9 +593,10 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 let _ = writer.write_all(resp.as_bytes()).await;
             }
             "SELECT" | "EXAMINE" => {
+                let state = authed_state.as_ref().expect("checked authed");
                 let (mb_token, _) = split_first_imap_token(&effective_rest);
                 selected_folder = parse_folder(&mb_token);
-                let msgs = folder_messages(&state, selected_folder).await;
+                let msgs = folder_messages(state, selected_folder).await;
                 let resp = format!(
                     "* {} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1]\r\n* OK [UIDNEXT {}]\r\n* FLAGS (\\Seen \\Flagged \\Deleted \\Draft \\Answered)\r\n{tag} OK [READ-WRITE] {effective_cmd} completed\r\n",
                     msgs.len(),
@@ -545,7 +605,8 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 let _ = writer.write_all(resp.as_bytes()).await;
             }
             "SEARCH" => {
-                let msgs = folder_messages(&state, selected_folder).await;
+                let state = authed_state.as_ref().expect("checked authed");
+                let msgs = folder_messages(state, selected_folder).await;
                 let upper_r = effective_rest.to_ascii_uppercase();
                 let ids: Vec<String> = msgs
                     .iter()
@@ -566,18 +627,19 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 let _ = writer.write_all(resp.as_bytes()).await;
             }
             "FETCH" => {
+                let state = authed_state.as_ref().expect("checked authed");
                 let mut sp = effective_rest.splitn(2, ' ');
                 let seq_set = sp.next().unwrap_or("1:*");
                 let what_raw = sp.next().unwrap_or("FLAGS");
                 let what = what_raw.to_ascii_uppercase();
-                let msgs = folder_messages(&state, selected_folder).await;
+                let msgs = folder_messages(state, selected_folder).await;
 
                 let mut resp_bytes: Vec<u8> = Vec::new();
                 for (seq, m) in &msgs {
                     if !matches_seq_set(*seq, seq_set) {
                         continue;
                     }
-                    let pm = build_mime_message(&state, m).await;
+                    let pm = build_mime_message(state, m).await;
                     let mut line_items: Vec<Vec<u8>> = Vec::new();
 
                     if what.contains("UID") || is_uid {
@@ -679,11 +741,12 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 let _ = writer.write_all(&resp_bytes).await;
             }
             "STORE" => {
+                let state = authed_state.as_ref().expect("checked authed");
                 let mut sp = effective_rest.splitn(3, ' ');
                 let seq_set = sp.next().unwrap_or("1");
                 let mode = sp.next().unwrap_or("+FLAGS").to_ascii_uppercase();
                 let flags_raw = sp.next().unwrap_or("");
-                let msgs = folder_messages(&state, selected_folder).await;
+                let msgs = folder_messages(state, selected_folder).await;
                 let add = !mode.starts_with('-');
                 let mut out = String::new();
                 for (seq, m) in &msgs {
@@ -720,11 +783,12 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 let _ = writer.write_all(out.as_bytes()).await;
             }
             "COPY" | "MOVE" => {
+                let state = authed_state.as_ref().expect("checked authed");
                 let mut sp = effective_rest.splitn(2, ' ');
                 let seq_set = sp.next().unwrap_or("1");
                 let dest_raw = sp.next().unwrap_or("Inbox");
                 let dest_folder = parse_folder(dest_raw);
-                let msgs = folder_messages(&state, selected_folder).await;
+                let msgs = folder_messages(state, selected_folder).await;
                 let mut out = String::new();
                 for (seq, m) in &msgs {
                     if matches_seq_set(*seq, seq_set) {
@@ -743,6 +807,7 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                 let _ = writer.write_all(out.as_bytes()).await;
             }
             "APPEND" => {
+                let state = authed_state.as_ref().expect("checked authed");
                 let (mb_token, after_mb) = split_first_imap_token(&effective_rest);
                 let target_folder = parse_folder(&mb_token);
                 let (lit_len, is_literal_plus) = parse_imap_literal(after_mb);
@@ -788,7 +853,7 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                         subject,
                         body_markdown: body,
                         sent_at_utc: Utc::now().to_rfc3339(),
-                        auth_mode: AuthMode::SignedPecGrade,
+                        auth_mode: AuthMode::SignedNonRepudiable,
                         compliance_audited: false,
                         compliance_notice: None,
                         folder: target_folder,
@@ -797,6 +862,11 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                         labels: BTreeSet::new(),
                         legacy_downgraded: false,
                         shredded: false,
+                        content_digest_hex: None,
+                        request_delivery_receipt: false,
+                        delivery_receipt: None,
+                        trusted_pass: false,
+                        delivery_transport: None,
                         attachments: Vec::new(),
                     };
                     let _ = state
@@ -804,7 +874,7 @@ async fn handle_imap_conn(stream: TcpStream, state: Arc<AppState>) {
                         .await;
                 }
 
-                let next_uid = folder_messages(&state, target_folder).await.len() + 1;
+                let next_uid = folder_messages(state, target_folder).await.len() + 1;
                 let resp = format!("{tag} OK [APPENDUID 1 {next_uid}] APPEND completed\r\n");
                 let _ = writer.write_all(resp.as_bytes()).await;
             }
@@ -936,7 +1006,7 @@ mod tests {
             subject: "With Attachment".to_string(),
             body_markdown: "Hello Bob!".to_string(),
             sent_at_utc: "2026-12-16T09:00:00Z".to_string(),
-            auth_mode: AuthMode::SignedPecGrade,
+            auth_mode: AuthMode::SignedNonRepudiable,
             compliance_audited: false,
             compliance_notice: None,
             folder: Folder::Inbox,
@@ -945,11 +1015,17 @@ mod tests {
             labels: BTreeSet::new(),
             legacy_downgraded: false,
             shredded: false,
+            content_digest_hex: None,
+            request_delivery_receipt: false,
+            delivery_receipt: None,
+            trusted_pass: false,
+            delivery_transport: None,
             attachments: vec![StoredAttachmentMeta {
                 filename: "report.pdf".to_string(),
                 mime_type: "application/pdf".to_string(),
                 real_size: pdf_bytes.len() as u64,
                 k_blob: [1u8; 32],
+                plaintext_blake3: [0u8; 32],
                 locators: vec!["00".repeat(32)],
             }],
         };
@@ -972,5 +1048,22 @@ mod tests {
             .collect();
         let decoded = B64.decode(&compact_b64).unwrap();
         assert_eq!(decoded, pdf_bytes);
+    }
+
+    #[test]
+    fn parses_imap_login_and_sasl_plain_credentials() {
+        assert_eq!(
+            extract_login_credentials("alice@p.fsmp \"my secret pw\""),
+            Some(("alice@p.fsmp".to_string(), "my secret pw".to_string()))
+        );
+        assert_eq!(
+            extract_login_credentials("\"bob@acme.o.fsmp\" pass123"),
+            Some(("bob@acme.o.fsmp".to_string(), "pass123".to_string()))
+        );
+        let plain_b64 = B64.encode(b"\0roby.mantega@p.fsmp\0strong-pass");
+        assert_eq!(
+            extract_plain_credentials(&plain_b64),
+            Some(("roby.mantega@p.fsmp".to_string(), "strong-pass".to_string()))
+        );
     }
 }

@@ -2,22 +2,34 @@
 set -euo pipefail
 
 RELAY_URL="${FSMP_RELAY_URL:-https://fsmp.narrasite.com}"
+ALICE_TOKEN="${FSMP_ALICE_ADMIN_TOKEN:-lab-admin-token-alice-0123456789abcdef}"
+BOB_TOKEN="${FSMP_BOB_ADMIN_TOKEN:-lab-admin-token-bob-0123456789abcdef}"
+ALICE_PASS="${FSMP_ALICE_LOCAL_PASSWORD:-lab-local-pass-alice-128bit}"
+BOB_PASS="${FSMP_BOB_LOCAL_PASSWORD:-lab-local-pass-bob-128bit}"
+
+export RELAY_URL ALICE_TOKEN BOB_TOKEN ALICE_PASS BOB_PASS
 
 echo "=== 1. Waiting for Relay (${RELAY_URL}) and 3 Client Daemons ==="
-python3 - <<PY
-import json, time, urllib.request
+python3 - <<'PY'
+import json, os, time, urllib.request
 
-urls = [
-    ("relay", "${RELAY_URL}/health"),
-    ("alice-pc", "http://127.0.0.1:7780/api/status"),
-    ("alice-phone", "http://127.0.0.1:7781/api/status"),
-    ("bob-acme", "http://127.0.0.1:7782/api/status"),
+relay_url = os.environ["RELAY_URL"]
+alice_tok = os.environ["ALICE_TOKEN"]
+bob_tok = os.environ["BOB_TOKEN"]
+
+targets = [
+    ("relay", f"{relay_url}/health", None),
+    ("alice-pc", "http://127.0.0.1:7780/api/status", alice_tok),
+    ("alice-phone", "http://127.0.0.1:7781/api/status", alice_tok),
+    ("bob-acme", "http://127.0.0.1:7782/api/status", bob_tok),
 ]
 
-for name, url in urls:
+for name, url, tok in targets:
     for _ in range(45):
         try:
-            with urllib.request.urlopen(url, timeout=3) as r:
+            headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=3) as r:
                 if r.status == 200:
                     data = json.loads(r.read())
                     if name == "relay":
@@ -35,43 +47,76 @@ for name, url in urls:
         raise SystemExit(f"TIMEOUT waiting for {name} at {url}")
 PY
 
-echo "=== 2. Real TCP SMTP Loopback Send (alice@p.fsmp -> bob@acme.o.fsmp via fsmp.lan) ==="
+echo "=== 2. Real TCP SMTP Loopback Send (alice@p.fsmp -> bob@acme.o.fsmp) ==="
 SECRET_PHRASE="SOVEREIGN_PQ_SECRET_PAYLOAD_9941"
-python3 - <<PY
-import smtplib
+export SECRET_PHRASE
+python3 - <<'PY'
+import os, smtplib
+
+secret_phrase = os.environ["SECRET_PHRASE"]
+alice_pass = os.environ["ALICE_PASS"]
 
 msg = (
     "From: alice@p.fsmp\r\n"
     "To: bob@acme.o.fsmp\r\n"
     "Subject: Thunderbird SMTP Loopback Test\r\n"
     "\r\n"
-    "Hello Bob, this is ${SECRET_PHRASE} sealed inside X-Wing.\r\n"
+    f"Hello Bob, this is {secret_phrase} sealed inside X-Wing.\r\n"
 )
 with smtplib.SMTP("127.0.0.1", 1025, timeout=10) as s:
     code, resp = s.ehlo("thunderbird.local")
     assert code == 250, (code, resp)
+    s.login("alice@p.fsmp", alice_pass)
     s.sendmail("alice@p.fsmp", ["bob@acme.o.fsmp"], msg)
-print("PASS SMTP loopback 127.0.0.1:1025 accepted email -> 250 OK")
+print("PASS SMTP loopback 127.0.0.1:1025 authenticated & accepted email -> 250 OK")
 PY
 
-echo "=== 3. Real TCP IMAP Fetch on Bob (127.0.0.1:2143) & SignedPecGrade Verification ==="
-python3 - <<PY
-import imaplib, json, time, urllib.request
+echo "=== 3. Real TCP IMAP Fetch on Bob (127.0.0.1:2143) & SignedNonRepudiable Verification ==="
+python3 - <<'PY'
+import imaplib, json, os, time, urllib.request
+
+secret_phrase = os.environ["SECRET_PHRASE"]
+bob_tok = os.environ["BOB_TOKEN"]
+bob_pass = os.environ["BOB_PASS"]
+
+def get_bob_msgs():
+    req = urllib.request.Request(
+        "http://127.0.0.1:7782/api/messages",
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    return json.loads(urllib.request.urlopen(req).read())
 
 for _ in range(25):
-    msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7782/api/messages").read())
-    hit = [m for m in msgs if "${SECRET_PHRASE}" in m.get("body_markdown", "")]
+    msgs = get_bob_msgs()
+    hit = [m for m in msgs if secret_phrase in m.get("body_markdown", "")]
     if hit:
-        assert hit[0]["auth_mode"] == "SignedPecGrade", hit[0]
+        assert hit[0]["auth_mode"] == "SignedNonRepudiable", hit[0]
         assert hit[0]["from"] == "p:alice", hit[0]
-        print(f"PASS Bob decrypted X-Wing frame & verified SignedPecGrade from {hit[0]['from']}")
+        assert hit[0]["folder"] == "Requests", f"Cold contact must land in Requests first, got {hit[0]['folder']}"
+        assert hit[0].get("delivery_transport") == "direct-p2p", f"Expected direct-p2p, got {hit[0].get('delivery_transport')}"
+        print(f"PASS Bob received cold contact via direct-p2p into Requests & verified SignedNonRepudiable from {hit[0]['from']}")
         break
     time.sleep(1)
 else:
     raise SystemExit("FAIL Bob did not receive SMTP-sent FSMP message in time")
 
 M = imaplib.IMAP4("127.0.0.1", 2143)
-M.login("bob@acme.o.fsmp", "local")
+M.login("bob@acme.o.fsmp", bob_pass)
+typ, data = M.select("Requests")
+assert typ == "OK" and int(data[0]) >= 1, (typ, data)
+M.logout()
+
+trust_req = urllib.request.Request(
+    "http://127.0.0.1:7782/api/contacts/trust",
+    data=json.dumps({"address": "p:alice"}).encode(),
+    headers={"Content-Type": "application/json", "Authorization": f"Bearer {bob_tok}"},
+    method="POST",
+)
+trust_res = json.loads(urllib.request.urlopen(trust_req, timeout=10).read())
+assert trust_res.get("ok") is True and "p:alice" in trust_res.get("trustedContacts", []), trust_res
+
+M = imaplib.IMAP4("127.0.0.1", 2143)
+M.login("bob@acme.o.fsmp", bob_pass)
 typ, data = M.select("INBOX")
 assert typ == "OK" and int(data[0]) >= 1, (typ, data)
 typ, fetch_data = M.fetch("1:*", "(RFC822)")
@@ -81,39 +126,130 @@ all_emails = "\n".join(
     for part in fetch_data
     if isinstance(part, tuple) and len(part) >= 2
 )
-assert "${SECRET_PHRASE}" in all_emails, all_emails
+assert secret_phrase in all_emails, all_emails
 assert "alice@p.fsmp" in all_emails, all_emails
 M.logout()
-print("PASS Bob IMAP loopback 127.0.0.1:2143 returned decrypted RFC822 message")
+print("PASS Bob promoted p:alice via /api/contacts/trust and IMAP INBOX loopback 127.0.0.1:2143 returned decrypted RFC822 message")
 PY
 
-echo "=== 4. Zero-Knowledge Audit on Relay Storage (HTTP API: Strict 4096B frames, Zero Plaintext) ==="
-python3 - <<PY
-import base64, json, urllib.parse, urllib.request
+echo "=== 4. Zero-Knowledge & Auth Audit on Relay Storage (401 Unauthenticated, Strict 4096B Parked Frame, Delete-on-ACK) ==="
+python3 - <<'PY'
+import json, os, urllib.error, urllib.parse, urllib.request
 
+relay_url = os.environ["RELAY_URL"]
 resolved = json.loads(
     urllib.request.urlopen(
-        "${RELAY_URL}/api/v1/ledger/resolve/" + urllib.parse.quote("o:bob@acme", safe=""),
+        f"{relay_url}/api/v1/ledger/resolve/" + urllib.parse.quote("o:bob@acme", safe=""),
         timeout=10,
     ).read()
 )
 tag = resolved["claim"]["mailboxTagHex"]
-pulled = json.loads(
-    urllib.request.urlopen(f"${RELAY_URL}/api/v1/relay/pull/{tag}?after=0", timeout=10).read()
-)
-frames = pulled.get("frames", [])
-assert len(frames) > 0, f"No frames stored on relay for {tag}"
-for frame in frames:
-    raw = base64.b64decode(frame["dataBase64"])
-    assert len(raw) == 4096, f"Non-4096B frame seq={frame.get('seq')} len={len(raw)}"
-    assert b"SOVEREIGN_PQ_SECRET_PAYLOAD_9941" not in raw, f"ZK LEAK in frame seq={frame.get('seq')}"
-    assert b"p:alice" not in raw, f"Sender leak in frame seq={frame.get('seq')}"
-print(f"PASS Zero-Knowledge verified over HTTP across {len(frames)} strict 4096B frames (tag={tag[:16]}...)")
+
+# Unauthenticated pull and passes/register must be rejected with HTTP 401
+try:
+    urllib.request.urlopen(f"{relay_url}/api/v1/relay/pull/{tag}?after=0", timeout=10)
+    raise SystemExit("FAIL Unauthenticated relay pull was allowed")
+except urllib.error.HTTPError as e:
+    assert e.code == 401, f"Expected 401 on unauth pull, got {e.code}"
+
+try:
+    req = urllib.request.Request(
+        f"{relay_url}/api/v1/passes/register",
+        data=json.dumps({"mailboxTagHex": tag, "commitmentsHex": ["00" * 32]}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    urllib.request.urlopen(req, timeout=10)
+    raise SystemExit("FAIL Unauthenticated passes/register was allowed")
+except urllib.error.HTTPError as e:
+    assert e.code == 401, f"Expected 401 on unauth passes/register, got {e.code}"
+print("PASS Unauthenticated /relay/pull and /passes/register rejected with HTTP 401")
 PY
+
+if [ -d "android-app/web/node_modules/@noble/post-quantum" ] && command -v node >/dev/null 2>&1; then
+  RELAY_URL="${RELAY_URL}" node --input-type=module - <<'JS'
+import {
+  buildRelayAuthHeaders,
+  deriveIdentityFromSeed,
+  mineAndSignClaim,
+  openAsymmetricFrame,
+  randomBytes,
+  sealEnvelopeFrame,
+} from './android-app/web/src/fsmp-core.js';
+
+const relayUrl = process.env.RELAY_URL;
+const health = await (await fetch(`${relayUrl}/health`)).json();
+const claimBits = health.claimPowBits ?? 14;
+const stampBits = health.stampPowBits ?? 12;
+
+const offlineRecip = deriveIdentityFromSeed('p:offline.vault', randomBytes(32));
+const offlineClaim = mineAndSignClaim(offlineRecip, claimBits);
+const sender = deriveIdentityFromSeed('p:offline.sender', randomBytes(32));
+
+const { frame } = sealEnvelopeFrame({
+  senderIdentity: sender,
+  recipientClaim: offlineClaim,
+  subject: 'OFFLINE_ZK_AUDIT_9941',
+  bodyMarkdown: 'SOVEREIGN_OFFLINE_PARKED_SECRET_7788',
+  authMode: 'SignedNonRepudiable',
+  stampPowBits: stampBits,
+});
+const postRes = await fetch(`${relayUrl}/api/v1/relay/frame`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/octet-stream' },
+  body: frame,
+});
+if (postRes.status !== 202) throw new Error(`Expected 202 parked-offline, got ${postRes.status}`);
+const postJson = await postRes.json();
+if (postJson.delivery !== 'parked-offline' || postJson.parked !== true) {
+  throw new Error(`Expected parked-offline metadata, got ${JSON.stringify(postJson)}`);
+}
+
+const pullHdrs = buildRelayAuthHeaders(offlineRecip, 'relay_pull', offlineRecip.mailboxTagHex, '0');
+const pullRes = await fetch(`${relayUrl}/api/v1/relay/pull/${offlineRecip.mailboxTagHex}?after=0`, {
+  headers: pullHdrs,
+});
+if (pullRes.status !== 200) throw new Error(`Expected 200 authenticated pull, got ${pullRes.status}`);
+const pulled = await pullRes.json();
+if (pulled.frames.length !== 1) throw new Error(`Expected 1 parked frame, got ${pulled.frames.length}`);
+const raw = Buffer.from(pulled.frames[0].dataBase64, 'base64');
+if (raw.length !== 4096) throw new Error(`Non-4096B frame len=${raw.length}`);
+if (raw.includes(Buffer.from('SOVEREIGN_OFFLINE_PARKED_SECRET_7788')) || raw.includes(Buffer.from('p:offline.sender'))) {
+  throw new Error('ZK LEAK in parked 4096B frame');
+}
+const opened = openAsymmetricFrame(new Uint8Array(raw), offlineRecip);
+if (opened.content.bodyMarkdown !== 'SOVEREIGN_OFFLINE_PARKED_SECRET_7788') {
+  throw new Error('Decrypted offline parked body mismatch');
+}
+
+const seq = pulled.frames[0].seq;
+const ackRes = await fetch(`${relayUrl}/api/v1/relay/ack`, {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    ...buildRelayAuthHeaders(offlineRecip, 'relay_ack', offlineRecip.mailboxTagHex, `${seq}|`),
+  },
+  body: JSON.stringify({ mailboxTagHex: offlineRecip.mailboxTagHex, seqs: [seq], liveTokens: [] }),
+});
+if (ackRes.status !== 200) throw new Error(`Expected 200 ack, got ${ackRes.status}`);
+const afterAck = await (
+  await fetch(`${relayUrl}/api/v1/relay/pull/${offlineRecip.mailboxTagHex}?after=0`, {
+    headers: buildRelayAuthHeaders(offlineRecip, 'relay_pull', offlineRecip.mailboxTagHex, '0'),
+  })
+).json();
+if (afterAck.frames.length !== 0) {
+  throw new Error(`Expected 0 frames after Delete-on-ACK, got ${afterAck.frames.length}`);
+}
+console.log('PASS Parked offline 4096B frame audited for ZK, pulled with Ed25519 auth, and erased via Delete-on-ACK');
+JS
+fi
 
 echo "=== 5. DeniableConfidential Reply + Multi-Device CRDT Sync (alice-pc <-> alice-phone) ==="
 python3 - <<'PY'
-import json, time, urllib.request
+import json, os, time, urllib.request
+
+alice_tok = os.environ["ALICE_TOKEN"]
+bob_tok = os.environ["BOB_TOKEN"]
 
 reply_body = "DENIABLE_REPLY_MULTI_DEVICE_7732"
 req = urllib.request.Request(
@@ -124,16 +260,23 @@ req = urllib.request.Request(
         "body": reply_body,
         "authMode": "deniable",
     }).encode(),
-    headers={"Content-Type": "application/json"},
+    headers={"Content-Type": "application/json", "Authorization": f"Bearer {bob_tok}"},
     method="POST",
 )
 with urllib.request.urlopen(req, timeout=10) as r:
     assert r.status == 200
 
+def get_msgs(port):
+    r = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/messages",
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    return json.loads(urllib.request.urlopen(r).read())
+
 target_msg_id = None
 for _ in range(25):
-    pc_msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7780/api/messages").read())
-    ph_msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7781/api/messages").read())
+    pc_msgs = get_msgs(7780)
+    ph_msgs = get_msgs(7781)
     pc_hit = [m for m in pc_msgs if reply_body in m.get("body_markdown", "")]
     ph_hit = [m for m in ph_msgs if reply_body in m.get("body_markdown", "")]
     if pc_hit and ph_hit:
@@ -145,18 +288,17 @@ for _ in range(25):
 else:
     raise SystemExit("FAIL Deniable reply did not appear on both alice-pc and alice-phone")
 
-# Mark read on alice-pc -> verify CRDT propagation to alice-phone
 flag_req = urllib.request.Request(
     f"http://127.0.0.1:7780/api/messages/{target_msg_id}/flag",
     data=json.dumps({"read": True}).encode(),
-    headers={"Content-Type": "application/json"},
+    headers={"Content-Type": "application/json", "Authorization": f"Bearer {alice_tok}"},
     method="POST",
 )
 with urllib.request.urlopen(flag_req, timeout=10) as r:
     assert r.status == 200
 
 for _ in range(25):
-    ph_msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7781/api/messages").read())
+    ph_msgs = get_msgs(7781)
     ph_hit = [m for m in ph_msgs if m["msg_id"] == target_msg_id]
     if ph_hit and ph_hit[0]["read"] is True:
         print("PASS Multi-device CRDT sync propagated read=true from alice-pc to alice-phone via relay!")
@@ -171,6 +313,10 @@ PDF_SHA256=$(python3 - <<'PY'
 import base64, email, hashlib, imaplib, json, os, smtplib, time, urllib.request
 from email.message import EmailMessage
 
+alice_pass = os.environ["ALICE_PASS"]
+bob_tok = os.environ["BOB_TOKEN"]
+bob_pass = os.environ["BOB_PASS"]
+
 pdf_bytes = b"%PDF-1.4\n%FSMP-ATTACHMENT-E2E-BIN-\x00\xff\x80\xaa\x13\x37\n" + os.urandom(4096) + b"\n%%EOF\n"
 expected_sha = hashlib.sha256(pdf_bytes).hexdigest()
 subject = f"PDF_E2E_{expected_sha[:12]}"
@@ -184,11 +330,16 @@ msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="s
 
 with smtplib.SMTP("127.0.0.1", 1025, timeout=15) as s:
     s.ehlo("thunderbird.local")
+    s.login("alice@p.fsmp", alice_pass)
     s.send_message(msg)
 
 target_msg_id = None
 for _ in range(25):
-    msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7782/api/messages").read())
+    req = urllib.request.Request(
+        "http://127.0.0.1:7782/api/messages",
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    msgs = json.loads(urllib.request.urlopen(req).read())
     hit = [m for m in msgs if m.get("subject") == subject]
     if hit:
         atts = hit[0].get("attachments", [])
@@ -199,11 +350,15 @@ for _ in range(25):
 else:
     raise SystemExit("FAIL Bob did not receive PDF attachment message")
 
-dl = urllib.request.urlopen(f"http://127.0.0.1:7782/api/messages/{target_msg_id}/attachments/0").read()
+dl_req = urllib.request.Request(
+    f"http://127.0.0.1:7782/api/messages/{target_msg_id}/attachments/0",
+    headers={"Authorization": f"Bearer {bob_tok}"},
+)
+dl = urllib.request.urlopen(dl_req).read()
 assert hashlib.sha256(dl).hexdigest() == expected_sha, "Web UI attachment SHA-256 mismatch"
 
 M = imaplib.IMAP4("127.0.0.1", 2143)
-M.login("bob@acme.o.fsmp", "local")
+M.login("bob@acme.o.fsmp", bob_pass)
 typ, data = M.select("INBOX")
 assert typ == "OK"
 total = int(data[0])
@@ -241,7 +396,9 @@ BIG_SHA256=$(python3 - <<'PY'
 import hashlib, json, os, smtplib, time, urllib.request
 from email.message import EmailMessage
 
-# 11.5 MiB photo (~45 chunks of 256 KiB -> forces OverflowManifest + CrdtOverflowPtr)
+alice_pass = os.environ["ALICE_PASS"]
+bob_tok = os.environ["BOB_TOKEN"]
+
 photo_bytes = os.urandom(11_500_000)
 expected_sha = hashlib.sha256(photo_bytes).hexdigest()
 subject = f"PHOTO_11MB_{expected_sha[:12]}"
@@ -255,11 +412,16 @@ msg.add_attachment(photo_bytes, maintype="image", subtype="jpeg", filename="came
 
 with smtplib.SMTP("127.0.0.1", 1025, timeout=120) as s:
     s.ehlo("thunderbird.local")
+    s.login("alice@p.fsmp", alice_pass)
     s.send_message(msg)
 
 target_msg_id = None
 for _ in range(60):
-    msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7782/api/messages").read())
+    req = urllib.request.Request(
+        "http://127.0.0.1:7782/api/messages",
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    msgs = json.loads(urllib.request.urlopen(req).read())
     hit = [m for m in msgs if m.get("subject") == subject]
     if hit:
         atts = hit[0].get("attachments", [])
@@ -270,17 +432,27 @@ for _ in range(60):
 else:
     raise SystemExit("FAIL Bob did not receive 11.5 MiB multi-chunk photo message")
 
-dl = urllib.request.urlopen(f"http://127.0.0.1:7782/api/messages/{target_msg_id}/attachments/0", timeout=30).read()
+dl_req = urllib.request.Request(
+    f"http://127.0.0.1:7782/api/messages/{target_msg_id}/attachments/0",
+    headers={"Authorization": f"Bearer {bob_tok}"},
+)
+dl = urllib.request.urlopen(dl_req, timeout=30).read()
 assert hashlib.sha256(dl).hexdigest() == expected_sha, "11.5 MiB photo SHA-256 mismatch"
 print(expected_sha)
 PY
 )
 echo "PASS 11.5 MiB (45-chunk) OverflowManifest photo delivered & verified (sha256=${BIG_SHA256:0:16}...)"
 
-python3 - <<PY
-import json, urllib.request
+python3 - <<'PY'
+import json, os, urllib.error, urllib.request
 
-msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7782/api/messages", timeout=10).read())
+relay_url = os.environ["RELAY_URL"]
+bob_tok = os.environ["BOB_TOKEN"]
+req = urllib.request.Request(
+    "http://127.0.0.1:7782/api/messages",
+    headers={"Authorization": f"Bearer {bob_tok}"},
+)
+msgs = json.loads(urllib.request.urlopen(req, timeout=10).read())
 locators = []
 for target_name in ("signed_contract.pdf", "camera_photo.jpg"):
     for msg in msgs:
@@ -291,15 +463,23 @@ for target_name in ("signed_contract.pdf", "camera_photo.jpg"):
 locators = list(dict.fromkeys(locators))
 assert len(locators) > 0, "No attachment blob locators found on bob-acme"
 for loc in locators:
-    chunk = urllib.request.urlopen(f"${RELAY_URL}/api/v1/blobs/{loc}", timeout=15).read()
-    assert len(chunk) == 262144, f"Non-256KiB blob {loc} len={len(chunk)}"
+    chunk = urllib.request.urlopen(f"http://127.0.0.1:7792/fsmp/v1/direct-blob/{loc}", timeout=15).read()
+    assert len(chunk) == 262144, f"Non-256KiB direct P2P blob {loc} len={len(chunk)}"
     assert b"FSMP-ATTACHMENT-E2E-BIN" not in chunk, f"ZK LEAK in blob {loc}"
     assert b"signed_contract.pdf" not in chunk, f"Filename leak in blob {loc}"
-print(f"PASS Blob Zero-Knowledge verified over HTTP across {len(locators)} strict 262144B chunks")
+    try:
+        urllib.request.urlopen(f"{relay_url}/api/v1/blobs/{loc}", timeout=5)
+        raise SystemExit(f"FAIL Attachment blob {loc} bloated public relay despite active Direct P2P!")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404, f"Expected 404 on relay for direct-p2p blob {loc}, got {e.code}"
+print(f"PASS Direct P2P Blob Zero-Knowledge verified across {len(locators)} strict 262144B chunks (0 chunks on public relay)")
 PY
 
 python3 - <<'PY'
-import email.encoders, email.mime.base, email.mime.multipart, email.mime.text, json, smtplib, time, urllib.request
+import email.encoders, email.mime.base, email.mime.multipart, email.mime.text, json, os, smtplib, time, urllib.request
+
+alice_tok = os.environ["ALICE_TOKEN"]
+alice_pass = os.environ["ALICE_PASS"]
 
 subj = f"Oversize Test {int(time.time())}"
 msg = email.mime.multipart.MIMEMultipart()
@@ -316,6 +496,7 @@ msg.attach(part)
 
 try:
     with smtplib.SMTP("127.0.0.1", 1025, timeout=30) as s:
+        s.login("alice@p.fsmp", alice_pass)
         s.sendmail("alice@p.fsmp", ["bob@acme.o.fsmp"], msg.as_string())
     raise SystemExit("FAIL Expected 552 SMTPDataError for 26 MiB attachment")
 except smtplib.SMTPDataError as e:
@@ -323,7 +504,11 @@ except smtplib.SMTPDataError as e:
     err_txt = e.smtp_error.decode("utf-8", errors="replace")
     assert "25 MiB" in err_txt, err_txt
 
-msgs = json.loads(urllib.request.urlopen("http://127.0.0.1:7780/api/messages", timeout=10).read())
+req = urllib.request.Request(
+    "http://127.0.0.1:7780/api/messages",
+    headers={"Authorization": f"Bearer {alice_tok}"},
+)
+msgs = json.loads(urllib.request.urlopen(req, timeout=10).read())
 expected_subj = f"Undelivered: {subj} (exceeds 25 MiB limit)"
 bounce = [
     m for m in msgs
@@ -337,38 +522,282 @@ print(f"PASS 25 MiB attachment protocol limit enforced (SMTP 552 + Inbox bounce 
 PY
 
 echo "=== 7. Multi-Relay Federation Endpoints & Client Key Pinning Cache ==="
-python3 - <<PY
-import json, urllib.request
+python3 - <<'PY'
+import json, os, urllib.request
 
-peers = json.loads(urllib.request.urlopen("${RELAY_URL}/api/v1/peers", timeout=5).read())
+relay_url = os.environ["RELAY_URL"]
+alice_tok = os.environ["ALICE_TOKEN"]
+
+peers = json.loads(urllib.request.urlopen(f"{relay_url}/api/v1/peers", timeout=5).read())
 assert "merkleRoot" in peers and isinstance(peers["peers"], list), peers
 
-exported = json.loads(urllib.request.urlopen("${RELAY_URL}/api/v1/ledger/export", timeout=5).read())
+exported = json.loads(urllib.request.urlopen(f"{relay_url}/api/v1/ledger/export", timeout=5).read())
 assert len(exported.get("claims", [])) >= 2, exported
 
-status = json.loads(urllib.request.urlopen("http://127.0.0.1:7780/api/status", timeout=5).read())
+req = urllib.request.Request(
+    "http://127.0.0.1:7780/api/status",
+    headers={"Authorization": f"Bearer {alice_tok}"},
+)
+status = json.loads(urllib.request.urlopen(req, timeout=5).read())
 assert len(status.get("relays", [])) >= 1, status
 assert status.get("cachedContactsCount", 0) >= 1, status
 print(f"PASS Federation API & Client Key Pinning Cache verified (pinnedKeys={status['cachedContactsCount']}, claims={len(exported['claims'])})")
 PY
 
 echo "=== 8. Organization Root Authority (OrgRootClaim & Mandatory o: Delegation) ==="
-python3 - <<PY
-import json, urllib.parse, urllib.request
+python3 - <<'PY'
+import json, os, urllib.parse, urllib.request
 
-org_info = json.loads(urllib.request.urlopen("${RELAY_URL}/api/v1/ledger/org/acme", timeout=5).read())
+relay_url = os.environ["RELAY_URL"]
+org_info = json.loads(urllib.request.urlopen(f"{relay_url}/api/v1/ledger/org/acme", timeout=5).read())
 assert org_info["orgClaim"]["org"] == "acme", org_info
 org_pk = org_info["orgClaim"]["orgRootPkHex"]
 
 bob = json.loads(
     urllib.request.urlopen(
-        "${RELAY_URL}/api/v1/ledger/resolve/" + urllib.parse.quote("o:bob@acme", safe=""),
+        f"{relay_url}/api/v1/ledger/resolve/" + urllib.parse.quote("o:bob@acme", safe=""),
         timeout=5,
     ).read()
 )
 assert bob["claim"].get("orgRootPkHex") == org_pk, bob
 assert bob["claim"].get("orgCertSigHex"), bob
 print(f"PASS OrgRootClaim & signed delegation verified for acme (rootPk={org_pk[:16]}...)")
+PY
+
+echo "=== 9. Milestone 1 Security Hardening & Live Multi-Account Multiplexing ==="
+python3 - <<'PY'
+import imaplib, json, os, smtplib, time, urllib.error, urllib.request
+
+alice_tok = os.environ["ALICE_TOKEN"]
+bob_tok = os.environ["BOB_TOKEN"]
+
+# 9a. Unauthenticated API calls must return 401
+for method, path, body in [
+    ("GET", "/api/status", None),
+    ("POST", "/api/send", json.dumps({"to": "o:bob@acme", "subject": "x", "body": "y"}).encode()),
+]:
+    req = urllib.request.Request(f"http://127.0.0.1:7780{path}", data=body, method=method)
+    if body:
+        req.add_header("Content-Type", "application/json")
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        raise SystemExit(f"FAIL {path} allowed unauthenticated request")
+    except urllib.error.HTTPError as e:
+        assert e.code == 401, f"Expected 401 for {path}, got {e.code}"
+print("PASS Unauthenticated /api/status and /api/send rejected with 401")
+
+# 9b. DNS-rebinding Host header & cross-site Origin must return 403
+for hdrs, label in [
+    ({"Host": "evil.rebind.invalid:7780", "Authorization": f"Bearer {alice_tok}"}, "Host rebind"),
+    ({"Origin": "https://attacker.invalid", "Authorization": f"Bearer {alice_tok}"}, "Cross-site Origin"),
+]:
+    req = urllib.request.Request("http://127.0.0.1:7780/api/status", headers=hdrs)
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        raise SystemExit(f"FAIL {label} was not blocked")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403, f"Expected 403 for {label}, got {e.code}"
+print("PASS DNS-rebinding Host and cross-site Origin blocked with 403")
+
+# 9c. Unauthenticated SMTP MAIL FROM -> 530 and wrong IMAP password -> NO
+with smtplib.SMTP("127.0.0.1", 1025, timeout=5) as s:
+    code, _ = s.mail("alice@p.fsmp")
+    assert code == 530, f"Expected 530 unauthenticated MAIL FROM, got {code}"
+M_bad = imaplib.IMAP4("127.0.0.1", 1143)
+try:
+    M_bad.login("alice@p.fsmp", "wrong-password")
+    raise SystemExit("FAIL IMAP accepted wrong password")
+except imaplib.IMAP4.error:
+    pass
+print("PASS Unauthenticated SMTP rejected (530) and wrong IMAP password rejected (NO)")
+
+# 9d. Live Multi-Account Multiplexing on alice-pc (same 1143 / 1025 ports)
+add_req = urllib.request.Request(
+    "http://127.0.0.1:7780/api/accounts",
+    data=json.dumps({"address": "p:alice.second"}).encode(),
+    headers={"Content-Type": "application/json", "Authorization": f"Bearer {alice_tok}"},
+    method="POST",
+)
+acc2 = json.loads(urllib.request.urlopen(add_req, timeout=10).read())
+assert acc2["address"] == "p:alice.second", acc2
+acc2_pw = acc2["localPassword"]
+assert len(acc2_pw) >= 32, f"Expected >=128-bit auto password, got len={len(acc2_pw)}"
+
+# Wait for p:alice.second claim registration on relay
+for _ in range(25):
+    st_req = urllib.request.Request(
+        "http://127.0.0.1:7780/api/status?account=p:alice.second",
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    st_json = json.loads(urllib.request.urlopen(st_req, timeout=5).read())
+    assert "modelBTrusteeShares" not in st_json, "modelBTrusteeShares must not be exposed on /api/status"
+    if st_json.get("merkleRoot"):
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("TIMEOUT waiting for p:alice.second merkleRoot")
+
+# Verify unified 3-of-5 Shamir recovery kit & blind verify (never returns recoveredHex)
+kit_req = urllib.request.Request(
+    "http://127.0.0.1:7780/api/recovery/shamir-kit",
+    data=json.dumps({"threshold": 3, "total": 5}).encode(),
+    headers={"Content-Type": "application/json", "Authorization": f"Bearer {alice_tok}"},
+    method="POST",
+)
+kit_json = json.loads(urllib.request.urlopen(kit_req, timeout=10).read())
+assert kit_json["scope"] == "personal" and len(kit_json["files"]) == 5, kit_json
+subset_shares = [kit_json["files"][0]["shareFile"], kit_json["files"][2]["shareFile"], kit_json["files"][4]["shareFile"]]
+ver_req = urllib.request.Request(
+    "http://127.0.0.1:7780/api/recovery/shamir-verify",
+    data=json.dumps({"shares": subset_shares}).encode(),
+    headers={"Content-Type": "application/json", "Authorization": f"Bearer {alice_tok}"},
+    method="POST",
+)
+ver_json = json.loads(urllib.request.urlopen(ver_req, timeout=10).read())
+assert ver_json["ok"] is True and ver_json["matchesAccountSeed"] is True, ver_json
+assert "recoveredHex" not in ver_json, "recoveredHex must never be exposed by API"
+print("PASS Unified 3-of-5 Shamir kit & blind verification passed without exposing raw seed")
+
+# Cross-account MAIL FROM spoofing must be rejected with 550
+with smtplib.SMTP("127.0.0.1", 1025, timeout=10) as s:
+    s.ehlo("thunderbird.local")
+    s.login("alice.second@p.fsmp", acc2_pw)
+    code, _ = s.mail("alice@p.fsmp")
+    assert code == 550, f"Expected 550 for cross-account MAIL FROM, got {code}"
+
+# Send from alice.second@p.fsmp -> bob@acme.o.fsmp
+marker_out = f"MULTI_ACC_OUT_{int(time.time())}"
+with smtplib.SMTP("127.0.0.1", 1025, timeout=10) as s:
+    s.ehlo("thunderbird.local")
+    s.login("alice.second@p.fsmp", acc2_pw)
+    s.sendmail(
+        "alice.second@p.fsmp",
+        ["bob@acme.o.fsmp"],
+        f"From: alice.second@p.fsmp\r\nTo: bob@acme.o.fsmp\r\nSubject: Multi-Account Out\r\n\r\n{marker_out}\r\n",
+    )
+
+# Verify Bob received from p:alice.second and replies to p:alice.second
+for _ in range(25):
+    req = urllib.request.Request("http://127.0.0.1:7782/api/messages", headers={"Authorization": f"Bearer {bob_tok}"})
+    msgs = json.loads(urllib.request.urlopen(req).read())
+    if any(m.get("from") == "p:alice.second" and marker_out in m.get("body_markdown", "") for m in msgs):
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("FAIL Bob did not receive message from second multiplexed account p:alice.second")
+
+marker_in = f"MULTI_ACC_REPLY_{int(time.time())}"
+reply_req = urllib.request.Request(
+    "http://127.0.0.1:7782/api/send",
+    data=json.dumps({"to": "p:alice.second", "subject": "Reply to Second", "body": marker_in}).encode(),
+    headers={"Content-Type": "application/json", "Authorization": f"Bearer {bob_tok}"},
+    method="POST",
+)
+urllib.request.urlopen(reply_req, timeout=10).read()
+
+# Wait for p:alice.second on alice-pc to pull reply, then verify isolated IMAP INBOXes on port 1143
+for _ in range(25):
+    req = urllib.request.Request(
+        "http://127.0.0.1:7780/api/messages?account=p:alice.second",
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    msgs2 = json.loads(urllib.request.urlopen(req).read())
+    if any(marker_in in m.get("body_markdown", "") for m in msgs2):
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("FAIL p:alice.second did not receive Bob's reply")
+
+M2 = imaplib.IMAP4("127.0.0.1", 1143)
+M2.login("alice.second@p.fsmp", acc2_pw)
+typ, data2 = M2.select("INBOX")
+assert typ == "OK" and int(data2[0]) == 1, f"Expected isolated 1-msg INBOX for alice.second, got {data2}"
+_, fetch2 = M2.fetch("1", "(RFC822)")
+raw2 = fetch2[0][1].decode("utf-8", errors="replace")
+assert marker_in in raw2, raw2
+assert "DENIABLE_REPLY_MULTI_DEVICE_7732" not in raw2, "Mailbox isolation breach!"
+M2.logout()
+
+# Confirm primary p:alice INBOX does NOT see marker_in
+M1 = imaplib.IMAP4("127.0.0.1", 1143)
+M1.login("alice@p.fsmp", os.environ["ALICE_PASS"])
+M1.select("INBOX")
+_, fetch1 = M1.fetch("1:*", "(RFC822)")
+raw1 = "\n".join(p[1].decode("utf-8", errors="replace") for p in fetch1 if isinstance(p, tuple))
+assert marker_in not in raw1, "Primary account leaked second account's message!"
+M1.logout()
+print("PASS Multi-account IMAP/SMTP multiplexing & cross-account isolation verified on 127.0.0.1:1143/:1025!")
+PY
+
+echo "=== 10. Milestone 2 Cryptographic Core: SignedDeliveryReceipt & 2-DH Deniable Anti-Spoofing ==="
+python3 - <<'PY'
+import imaplib, json, os, time, urllib.request
+
+alice_tok = os.environ["ALICE_TOKEN"]
+phone_tok = os.environ.get("PHONE_TOKEN", alice_tok)
+alice_pass = os.environ["ALICE_PASS"]
+
+receipt_subj = f"POD_RECEIPT_TEST_{int(time.time())}"
+send_req = urllib.request.Request(
+    "http://127.0.0.1:7780/api/send",
+    data=json.dumps({
+        "to": "o:bob@acme",
+        "subject": receipt_subj,
+        "body": "Requesting recipient-bridge signed proof-of-delivery receipt.",
+        "authMode": "signed",
+        "requestDeliveryReceipt": True,
+    }).encode(),
+    headers={"Content-Type": "application/json", "Authorization": f"Bearer {alice_tok}"},
+    method="POST",
+)
+sent_msg = json.loads(urllib.request.urlopen(send_req, timeout=15).read())
+sent_id = sent_msg["msg_id"]
+assert sent_msg.get("request_delivery_receipt") is True, sent_msg
+assert sent_msg.get("content_digest_hex"), "Missing FSMP-ENVELOPE-DIGEST-v2 hex on SentMessage"
+
+# Wait for bob-acme to decrypt and return client-signed DeliveryReceipt -> Alice CRDT Sent
+for _ in range(30):
+    msgs = json.loads(urllib.request.urlopen(
+        urllib.request.Request("http://127.0.0.1:7780/api/messages", headers={"Authorization": f"Bearer {alice_tok}"}),
+        timeout=5,
+    ).read())
+    hit = [m for m in msgs if m.get("msg_id") == sent_id]
+    if hit and hit[0].get("delivery_receipt"):
+        dr = hit[0]["delivery_receipt"]
+        assert dr["recipient_address"] == "o:bob@acme", dr
+        assert len(dr["sig_hex"]) == 128, dr
+        assert dr["content_digest_hex"] == hit[0]["content_digest_hex"], (dr, hit[0])
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("FAIL Timed out waiting for recipient-signed DeliveryReceipt on alice-pc")
+
+# Verify DeliveryReceipt propagated across FSMP02 CRDT sync to alice-phone
+for _ in range(25):
+    pmsgs = json.loads(urllib.request.urlopen(
+        urllib.request.Request("http://127.0.0.1:7781/api/messages", headers={"Authorization": f"Bearer {phone_tok}"}),
+        timeout=5,
+    ).read())
+    phit = [m for m in pmsgs if m.get("msg_id") == sent_id]
+    if phit and phit[0].get("delivery_receipt"):
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("FAIL DeliveryReceipt did not replicate to alice-phone via FSMP02 CRDT")
+
+# Verify IMAP Sent headers include X-FSMP-Content-Digest & X-FSMP-Delivery-Receipt
+M = imaplib.IMAP4("127.0.0.1", 1143)
+M.login("alice@p.fsmp", alice_pass)
+M.select("Sent")
+typ, ids = M.search(None, f'SUBJECT "{receipt_subj}"')
+assert typ == "OK" and ids[0].strip(), f"Could not find {receipt_subj} in IMAP Sent"
+last_seq = ids[0].split()[-1]
+_, fetched = M.fetch(last_seq, "(BODY[HEADER])")
+hdr_txt = fetched[0][1].decode("utf-8", errors="replace")
+assert "X-FSMP-Content-Digest:" in hdr_txt, hdr_txt
+assert "X-FSMP-Delivery-Receipt: recipient=o:bob@acme;" in hdr_txt, hdr_txt
+M.logout()
+print("PASS Client-signed SignedDeliveryReceipt E2E + FSMP02 CRDT replication + IMAP headers verified!")
 PY
 
 if [ -d "server-node/node_modules/@noble/curves" ] && command -v node >/dev/null 2>&1; then
@@ -414,47 +843,247 @@ JS
 fi
 
 if [ -d "android-app/web/node_modules/@noble/post-quantum" ] && command -v node >/dev/null 2>&1; then
-  RELAY_URL="${RELAY_URL}" node --input-type=module - <<'JS'
+  RELAY_URL="${RELAY_URL}" ALICE_TOKEN="${ALICE_TOKEN}" BOB_TOKEN="${BOB_TOKEN}" node --input-type=module - <<'JS'
 import {
+  bytesToHex,
   deriveIdentityFromSeed,
-  hexToBytes,
-  packFixedFrame,
   randomBytes,
-  sealEnvelope,
+  sealEnvelopeFrame,
 } from './android-app/web/src/fsmp-core.js';
 
 const relayUrl = process.env.RELAY_URL;
+const bobTok = process.env.BOB_TOKEN;
 const health = await (await fetch(`${relayUrl}/health`)).json();
 const stampBits = health.stampPowBits ?? 12;
 const bob = await (await fetch(`${relayUrl}/api/v1/ledger/resolve/` + encodeURIComponent('o:bob@acme'))).json();
+const alice = await (await fetch(`${relayUrl}/api/v1/ledger/resolve/` + encodeURIComponent('p:alice'))).json();
 
 const attacker = deriveIdentityFromSeed('p:alice', randomBytes(32));
-const { compact } = sealEnvelope({
-  senderIdentity: attacker,
-  recipientClaim: bob.claim,
-  subject: 'SPOOFED_ALICE_CHECK_9991',
-  bodyMarkdown: 'Forged sender attempt',
-});
-const frame = packFixedFrame({
-  kind: 0x01,
-  mailboxTag: hexToBytes(bob.claim.mailboxTagHex),
-  payload: compact,
-  stampPowBits: stampBits,
-});
-const postRes = await fetch(`${relayUrl}/api/v1/relay/frame`, {
+const forgedFrames = [
+  sealEnvelopeFrame({
+    senderIdentity: attacker,
+    recipientClaim: bob.claim,
+    subject: 'SPOOFED_SIGNED_ALICE_9991',
+    bodyMarkdown: 'Forged SignedNonRepudiable attempt',
+    authMode: 'SignedNonRepudiable',
+    stampPowBits: stampBits,
+  }).frame,
+  sealEnvelopeFrame({
+    senderIdentity: attacker,
+    recipientClaim: bob.claim,
+    subject: 'SPOOFED_DENIABLE_OWNKEY_9992',
+    bodyMarkdown: 'Forged DeniableConfidential own-key attempt',
+    authMode: 'DeniableConfidential',
+    stampPowBits: stampBits,
+  }).frame,
+  sealEnvelopeFrame({
+    senderIdentity: attacker,
+    recipientClaim: bob.claim,
+    subject: 'SPOOFED_DENIABLE_KEYSUB_9993',
+    bodyMarkdown: 'Forged DeniableConfidential key-substitution attempt',
+    authMode: 'DeniableConfidential',
+    stampPowBits: stampBits,
+    overrideContentKeys: {
+      ed25519PkHex: alice.claim.ed25519PkHex,
+      x25519PkHex: alice.claim.x25519PkHex,
+    },
+  }).frame,
+];
+
+for (const frame of forgedFrames) {
+  const postRes = await fetch(`${relayUrl}/api/v1/relay/frame`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: frame,
+  });
+  if (!postRes.ok) {
+    throw new Error(`Expected blind relay frame acceptance, got ${postRes.status}`);
+  }
+}
+
+await new Promise((r) => setTimeout(r, 3500));
+const msgs = await (
+  await fetch('http://127.0.0.1:7782/api/messages', {
+    headers: { Authorization: `Bearer ${bobTok}` },
+  })
+).json();
+for (const badSubj of [
+  'SPOOFED_SIGNED_ALICE_9991',
+  'SPOOFED_DENIABLE_OWNKEY_9992',
+  'SPOOFED_DENIABLE_KEYSUB_9993',
+]) {
+  if (msgs.some((m) => m.subject === badSubj)) {
+    throw new Error(`SECURITY FAIL: Spoofed envelope ${badSubj} was admitted to bob-acme Inbox!`);
+  }
+}
+console.log('PASS FSMP02 anti-spoofing dropped forged SignedNonRepudiable & 2-DH DeniableConfidential envelopes');
+JS
+fi
+
+echo "=== 11. Milestone 3 Relay SQLite WAL, Zero-Disk Live Cut-Through & Zero Parked Mail Audit ==="
+python3 - <<'PY'
+import json, os, urllib.request
+
+relay_url = os.environ["RELAY_URL"]
+health = json.loads(urllib.request.urlopen(f"{relay_url}/health", timeout=5).read())
+assert health.get("storageEngine") == "sqlite-wal", health
+assert health.get("liveCutThroughCount", 0) >= 1, f"Expected liveCutThroughCount >= 1, got {health}"
+assert health.get("deletedOnAckCount", 0) >= 1, f"Expected deletedOnAckCount >= 1, got {health}"
+assert 0 <= health.get("blobCount", 999) <= 12, f"Expected only CRDT overflow ptr blobs (<=12) on relay during online Direct P2P, got {health}"
+print(
+    f"PASS Relay SQLite WAL verified (liveCutThroughCount={health['liveCutThroughCount']}, "
+    f"deletedOnAckCount={health['deletedOnAckCount']}, relayBlobCount={health['blobCount']}, "
+    f"totalStoredFrames={health['totalStoredFrames']}, ktTreeSize={health.get('ktTreeSize')})"
+)
+PY
+
+echo "=== 12. Milestone 4: KT Consistency Pinning, Confusable Guard, PQXDH Prekeys & Multi-Device Revocation ==="
+python3 - <<'PY'
+import json, os, time, urllib.error, urllib.request
+
+relay_url = os.environ["RELAY_URL"]
+alice_tok = os.environ["ALICE_TOKEN"]
+phone_tok = os.environ.get("PHONE_TOKEN", alice_tok)
+bob_tok = os.environ["BOB_TOKEN"]
+
+# 1. KT STH pinning active on alice-pc and valid prekey pool on bob-acme
+st_alice = json.loads(urllib.request.urlopen(
+    urllib.request.Request("http://127.0.0.1:7780/api/status", headers={"Authorization": f"Bearer {alice_tok}"}),
+    timeout=5,
+).read())
+assert st_alice.get("ktPinnedRelaysCount", 0) >= 1, st_alice
+
+for _ in range(15):
+    st_bob = json.loads(urllib.request.urlopen(
+        urllib.request.Request("http://127.0.0.1:7782/api/status", headers={"Authorization": f"Bearer {bob_tok}"}),
+        timeout=5,
+    ).read())
+    if st_bob.get("localOneTimePrekeysCount", 0) >= 1:
+        break
+    time.sleep(0.5)
+before_otk = st_bob.get("localOneTimePrekeysCount", 0)
+assert before_otk >= 1, f"Expected bob-acme to publish one-time prekeys, got {st_bob}"
+
+# Send message alice-pc -> o:bob@acme and confirm one-time prekey is consumed & deleted on bob-acme
+marker = f"PQXDH_M4_{int(time.time())}"
+urllib.request.urlopen(
+    urllib.request.Request(
+        "http://127.0.0.1:7780/api/send",
+        data=json.dumps({"to": "o:bob@acme", "subject": "PQXDH Forward Secrecy", "body": marker, "authMode": "deniable"}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {alice_tok}"},
+        method="POST",
+    ),
+    timeout=15,
+).read()
+
+for _ in range(25):
+    bmsgs = json.loads(urllib.request.urlopen(
+        urllib.request.Request("http://127.0.0.1:7782/api/messages", headers={"Authorization": f"Bearer {bob_tok}"}),
+        timeout=5,
+    ).read())
+    if any(marker in m.get("body_markdown", "") for m in bmsgs):
+        break
+    time.sleep(0.5)
+else:
+    raise SystemExit("FAIL bob-acme did not decrypt PQXDH prekey message")
+
+st_bob_after = json.loads(urllib.request.urlopen(
+    urllib.request.Request("http://127.0.0.1:7782/api/status", headers={"Authorization": f"Bearer {bob_tok}"}),
+    timeout=5,
+).read())
+after_otk = st_bob_after.get("localOneTimePrekeysCount", 0)
+assert after_otk < before_otk, f"Expected OTK consumed/deleted (before={before_otk}, after={after_otk})"
+
+# 2. Multi-device CRDT authorizedDevices & RevokeDevice replication alice-pc -> alice-phone
+devs_pc = json.loads(urllib.request.urlopen(
+    urllib.request.Request("http://127.0.0.1:7780/api/devices", headers={"Authorization": f"Bearer {alice_tok}"}),
+    timeout=5,
+).read())
+assert len(devs_pc.get("authorizedDevices", [])) >= 2, f"Expected both alice-pc & alice-phone authorized: {devs_pc}"
+
+rogue_pk = "aa" * 32
+rev_res = json.loads(urllib.request.urlopen(
+    urllib.request.Request(
+        "http://127.0.0.1:7780/api/devices/revoke",
+        data=json.dumps({"devicePkHex": rogue_pk, "reason": "m4-lab-revocation-test"}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {alice_tok}"},
+        method="POST",
+    ),
+    timeout=10,
+).read())
+assert rev_res.get("revoked") is True, rev_res
+
+for _ in range(20):
+    devs_phone = json.loads(urllib.request.urlopen(
+        urllib.request.Request("http://127.0.0.1:7781/api/devices", headers={"Authorization": f"Bearer {phone_tok}"}),
+        timeout=5,
+    ).read())
+    if any(r.get("devicePkHex") == rogue_pk for r in devs_phone.get("revokedDevices", [])):
+        break
+    time.sleep(0.5)
+else:
+    raise SystemExit("FAIL DeviceRevocation tombstone did not replicate to alice-phone")
+
+print(f"PASS M4: KT STH pinned ({st_alice['ktPinnedRelaysCount']}), PQXDH OTK deleted on decrypt ({before_otk}->{after_otk}), Multi-device registry & revocation replicated!")
+PY
+
+if [ -d "server-node/node_modules/@noble/curves" ] && command -v node >/dev/null 2>&1; then
+  RELAY_URL="${RELAY_URL}" node --input-type=module - <<'JS'
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { ed25519 } from './server-node/node_modules/@noble/curves/ed25519.js';
+import {
+  blake3,
+  bytesToHex,
+  computeClaimHash,
+  hasLeadingZeroBits,
+  utf8,
+  verifyKtConsistencyProof,
+  verifyKtInclusionProof,
+  verifyKtSth,
+} from './server-node/src/crypto.js';
+
+const relayUrl = process.env.RELAY_URL;
+const health = await (await fetch(`${relayUrl}/health`)).json();
+const powBits = health.claimPowBits ?? 14;
+
+// 1. Confusable skeleton guard rejects p:alice_second (collides with p:alice.second registered in Section 9)
+const priv = ed25519.utils.randomPrivateKey();
+const edPk = ed25519.getPublicKey(priv);
+const base = {
+  address: 'p:alice_second',
+  ed25519PkHex: bytesToHex(edPk),
+  x25519PkHex: bytesToHex(crypto.randomBytes(32)),
+  mlkem768PkHex: bytesToHex(crypto.randomBytes(1184)),
+  mailboxTagHex: bytesToHex(blake3(utf8('FSMP-MBOX-TAG-v1' + bytesToHex(edPk)))),
+  policyTag: 'model-a',
+  epoch: 1,
+  powNonce: 0,
+};
+let lookalike;
+for (let nonce = 0; ; nonce++) {
+  const cand = { ...base, powNonce: nonce };
+  const h = computeClaimHash(cand);
+  if (hasLeadingZeroBits(h, powBits)) {
+    lookalike = { ...cand, sigHex: bytesToHex(ed25519.sign(h, priv)) };
+    break;
+  }
+}
+const confRes = await fetch(`${relayUrl}/api/v1/ledger/claim`, {
   method: 'POST',
-  headers: { 'Content-Type': 'application/octet-stream' },
-  body: frame,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(lookalike),
 });
-if (!postRes.ok) {
-  throw new Error(`Expected relay frame acceptance, got ${postRes.status}`);
-}
-await new Promise((r) => setTimeout(r, 3000));
-const msgs = await (await fetch('http://127.0.0.1:7782/api/messages')).json();
-if (msgs.some((m) => m.subject === 'SPOOFED_ALICE_CHECK_9991')) {
-  throw new Error('SECURITY FAIL: Spoofed envelope was admitted to bob-acme Inbox!');
-}
-console.log('PASS Sender anti-spoofing dropped forged p:alice envelope before Inbox admission');
+assert.equal(confRes.status, 409);
+
+// 2. Verify live KT STH, inclusion proof for o:bob@acme, and consistency proof 1 -> treeSize
+const sth = await (await fetch(`${relayUrl}/api/v1/kt/sth`)).json();
+verifyKtSth(sth);
+const bobResolved = await (await fetch(`${relayUrl}/api/v1/ledger/resolve/` + encodeURIComponent('o:bob@acme'))).json();
+verifyKtInclusionProof(bobResolved.ktProof, bobResolved.sth);
+const cons = await (await fetch(`${relayUrl}/api/v1/kt/consistency?from=1&to=${sth.treeSize}`)).json();
+verifyKtConsistencyProof(1, sth.treeSize, cons.fromRootHex, sth.rootHex, cons.proof);
+console.log(`PASS M4 Relay checks: Confusable 409 rejected, KT STH treeSize=${sth.treeSize} & consistency proof 1->${sth.treeSize} verified!`);
 JS
 fi
 

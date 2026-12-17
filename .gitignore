@@ -14,6 +14,11 @@ data/
 .fsmp-data/
 .env
 *.local
+*.sqlite
+*.sqlite-*
+*.db
+*.db-wal
+*.db-shm
 
 # Android APK build artifacts & signing keys (binary APKs go to Releases)
 dist/

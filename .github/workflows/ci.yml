@@ -21,6 +21,20 @@ jobs:
       - run: npm install
       - run: npm test
 
+  android-web-tests:
+    name: Web & Cert-Crypto Interop Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android-app/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install
+      - run: npm test
+
   rust-core-tests:
     name: Rust Core Protocol Workspace Tests
     runs-on: ubuntu-latest

@@ -1,13 +1,20 @@
 import { blake3 } from '@noble/hashes/blake3';
+import { sha3_256 } from '@noble/hashes/sha3';
 import { ed25519, x25519 } from '@noble/curves/ed25519';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha';
 import { ml_kem768 } from '@noble/post-quantum/ml-kem';
 
 export const FRAME_SIZE = 4096;
-export const HEADER_SIZE = 81;
+export const HEADER_SIZE = 80;
+export const HEADER_AAD_LEN = 40;
 export const SEALED_REGION_SIZE = FRAME_SIZE - HEADER_SIZE;
-export const MAX_INLINE_CIPHERTEXT = SEALED_REGION_SIZE - 2;
-export const FRAME_MAGIC = new Uint8Array([0x46, 0x53, 0x4d, 0x50, 0x30, 0x31]);
+export const MODEL_A_PLAINTEXT_SIZE = 2784;
+export const MODEL_A_MAX_JSON = MODEL_A_PLAINTEXT_SIZE - 3;
+export const MODEL_B_PLAINTEXT_SIZE = 1592;
+export const MODEL_B_MAX_JSON = MODEL_B_PLAINTEXT_SIZE - 3;
+export const MAX_INLINE_CIPHERTEXT = MODEL_A_MAX_JSON;
+export const FRAME_MAGIC = new Uint8Array([0x46, 0x53, 0x4d, 0x50, 0x30, 0x32]);
+export const XWING_LABEL = new Uint8Array([0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]); // "\.//^\"
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -17,7 +24,7 @@ const SYLLABLES = [
   'giro', 'halo', 'iris', 'juno', 'kilo', 'lago', 'lama', 'lira', 'luna', 'mago', 'mare', 'mira',
   'modo', 'mora', 'moto', 'nido', 'nodo', 'nora', 'nova', 'onda', 'orbe', 'oroa', 'palo', 'pila',
   'polo', 'puma', 'pura', 'ramo', 'rara', 'remo', 'riva', 'rosa', 'rota', 'rupe', 'sala', 'selo',
-  'sena', 'sila', 'sole', 'soma', 'stela', 'tala', 'tema', 'toga', 'toro', 'vela', 'vena', 'vera',
+  'sena', 'sila', 'sole', 'soma', 'stel', 'tala', 'tema', 'toga', 'toro', 'vela', 'vena', 'vera',
   'viva', 'volo', 'zero', 'zona',
 ];
 
@@ -89,6 +96,67 @@ export function normalizeAddress(raw) {
     throw new Error('Invalid address length');
   }
   return trimmed;
+}
+
+export function labelSkeleton(s) {
+  return String(s || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+export function confusableAddressSkeleton(rawAddr) {
+  const addr = normalizeAddress(rawAddr);
+  if (addr.startsWith('p:')) {
+    const rest = addr.slice(2);
+    const hashIdx = rest.indexOf('#');
+    if (hashIdx >= 0) {
+      return `p:${labelSkeleton(rest.slice(0, hashIdx))}#${rest.slice(hashIdx + 1)}`;
+    }
+    return `p:${labelSkeleton(rest)}`;
+  }
+  const rest = addr.slice(2);
+  const atIdx = rest.indexOf('@');
+  return `o:${labelSkeleton(rest.slice(0, atIdx))}@${rest.slice(atIdx + 1)}`;
+}
+
+export function computePrekeyHint(ephemX25519Pk, targetX25519Pk) {
+  return blake3(concatBytes([utf8('FSMP02-PKHINT-v1'), ephemX25519Pk, targetX25519Pk])).subarray(0, 4);
+}
+
+export function signPrekeyRecord({ identity, prekeyId, kind = 'signed', keypair, createdAtMs = Date.now(), expiresAtMs }) {
+  const xHex = bytesToHex(keypair.x25519Pk);
+  const mlHex = bytesToHex(keypair.mlkemEk);
+  const canon = `FSMP-PREKEY-v1|${identity.mailboxTagHex.toLowerCase()}|${prekeyId}|${kind}|${xHex}|${mlHex}|${expiresAtMs}`;
+  const sig = ed25519.sign(blake3(utf8(canon)), identity.masterSk);
+  return {
+    prekeyId,
+    kind,
+    x25519PkHex: xHex,
+    mlkem768PkHex: mlHex,
+    createdAtMs,
+    expiresAtMs,
+    sigHex: bytesToHex(sig),
+  };
+}
+
+export function verifyPrekeyRecord(rec, expectedMailboxTagHex, ownerEd25519PkHex, nowMs = Date.now()) {
+  if (!rec || (rec.kind !== 'signed' && rec.kind !== 'one-time')) {
+    throw new Error('Invalid prekey kind');
+  }
+  if (Number(rec.expiresAtMs) <= nowMs) {
+    throw new Error('Prekey expired');
+  }
+  const xPk = hexToBytes(rec.x25519PkHex);
+  const mlPk = hexToBytes(rec.mlkem768PkHex);
+  if (xPk.length !== 32 || mlPk.length !== 1184) {
+    throw new Error('Invalid prekey public key length');
+  }
+  const canon = `FSMP-PREKEY-v1|${expectedMailboxTagHex.toLowerCase()}|${rec.prekeyId}|${rec.kind}|${bytesToHex(xPk)}|${bytesToHex(mlPk)}|${rec.expiresAtMs}`;
+  if (!ed25519.verify(hexToBytes(rec.sigHex), blake3(utf8(canon)), hexToBytes(ownerEd25519PkHex))) {
+    throw new Error('Invalid prekey Ed25519 signature');
+  }
+  return { x25519Pk: xPk, mlkemEk: mlPk };
 }
 
 export function addressHash(addr) {
@@ -214,225 +282,436 @@ export function verifyClaimAndProof(claim, claimHashHex, proof, requiredPowBits 
   return true;
 }
 
-function combineXWingSecret(xSs, mlSs, ephemX25519Pk, mlkemCt) {
-  return blake3(concatBytes([utf8('FSMP-XWING-v1'), xSs, mlSs, ephemX25519Pk, mlkemCt]));
+function constantTimeEq(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function u32be(n) {
+  const buf = new Uint8Array(4);
+  new DataView(buf.buffer).setUint32(0, n >>> 0, false);
+  return buf;
+}
+
+function u64be(n) {
+  const buf = new Uint8Array(8);
+  new DataView(buf.buffer).setBigUint64(0, BigInt(n), false);
+  return buf;
+}
+
+function lpBytes(bytes) {
+  return concatBytes([u32be(bytes.length), bytes]);
+}
+
+function lpStr(str) {
+  return lpBytes(utf8(str ?? ''));
+}
+
+function optStr(str) {
+  return str != null ? concatBytes([new Uint8Array([1]), lpStr(str)]) : new Uint8Array([0]);
+}
+
+function combineXWingSecret(mlSs, xSs, ephemX25519Pk, recipientX25519Pk) {
+  return sha3_256(concatBytes([mlSs, xSs, ephemX25519Pk, recipientX25519Pk, XWING_LABEL]));
 }
 
 export function xwingEncapsulate(recipientX25519Pk, recipientMlkemEk) {
   const ephemSk = randomBytes(32);
   const ephemPk = x25519.getPublicKey(ephemSk);
   const xSs = x25519.getSharedSecret(ephemSk, recipientX25519Pk);
+  if (xSs.every((b) => b === 0)) {
+    throw new Error('Rejected all-zero X25519 shared secret');
+  }
   const { cipherText, sharedSecret: mlSs } = ml_kem768.encapsulate(recipientMlkemEk);
-  const shared = combineXWingSecret(xSs, mlSs, ephemPk, cipherText);
+  const shared = combineXWingSecret(mlSs, xSs, ephemPk, recipientX25519Pk);
   return { ephemPk, mlkemCt: cipherText, sharedSecret: shared };
 }
 
 export function xwingDecapsulate(identity, ephemX25519Pk, mlkemCt) {
   const xSs = x25519.getSharedSecret(identity.x25519Sk, ephemX25519Pk);
+  if (xSs.every((b) => b === 0)) {
+    throw new Error('Rejected all-zero X25519 shared secret');
+  }
   const mlSs = ml_kem768.decapsulate(mlkemCt, identity.mlkemDk);
-  return combineXWingSecret(xSs, mlSs, ephemX25519Pk, mlkemCt);
+  return combineXWingSecret(mlSs, xSs, ephemX25519Pk, identity.x25519Pk);
 }
 
-function computeContentDigest(content) {
-  const subjHash = bytesToHex(blake3(utf8(content.subject)));
-  const bodyHash = bytesToHex(blake3(utf8(content.bodyMarkdown)));
-  const audited = content.complianceAudited ? '1' : '0';
-  const canonical = [
-    'FSMP-SIG-v1',
-    content.msgId,
-    content.threadId,
-    content.sentAtUtc,
-    content.senderAddress,
-    content.senderEd25519PkHex.toLowerCase(),
-    content.recipientAddress,
-    subjHash,
-    bodyHash,
-    audited,
-  ].join('|');
-  return blake3(utf8(canonical));
+export function computeContentDigest(content) {
+  const parts = [
+    utf8('FSMP-ENVELOPE-DIGEST-v2'),
+    lpStr(content.msgId),
+    lpStr(content.threadId),
+    optStr(content.inReplyTo ?? null),
+    lpStr(content.sentAtUtc),
+    lpStr(normalizeAddress(content.senderAddress)),
+    hexToBytes(content.senderEd25519PkHex),
+    hexToBytes(content.senderX25519PkHex),
+    lpStr(normalizeAddress(content.recipientAddress)),
+    lpStr(content.subject),
+    lpStr(content.bodyMarkdown),
+    content.replyPassTokenHex
+      ? concatBytes([new Uint8Array([1]), hexToBytes(content.replyPassTokenHex)])
+      : new Uint8Array([0]),
+  ];
+  const attachments = content.attachments || [];
+  parts.push(u32be(attachments.length));
+  for (const att of attachments) {
+    parts.push(
+      lpStr(att.filename),
+      lpStr(att.mimeType),
+      u64be(att.realSize),
+      hexToBytes(att.kBlobHex),
+      hexToBytes(att.plaintextBlake3Hex),
+    );
+    const locs = att.locators || [];
+    parts.push(u32be(locs.length));
+    for (const loc of locs) parts.push(lpStr(loc));
+  }
+  parts.push(new Uint8Array([content.requestDeliveryReceipt ? 1 : 0]));
+  if (content.deliveryReceipt) {
+    const dr = content.deliveryReceipt;
+    parts.push(
+      new Uint8Array([1]),
+      lpStr(dr.msgId),
+      lpStr(dr.contentDigestHex.toLowerCase()),
+      lpStr(normalizeAddress(dr.recipientAddress)),
+      hexToBytes(dr.recipientEd25519PkHex),
+      lpStr(dr.deliveredAtUtc),
+      lpStr(dr.sigHex.toLowerCase()),
+    );
+  } else {
+    parts.push(new Uint8Array([0]));
+  }
+  if (content.identityAttestation) {
+    const ia = content.identityAttestation;
+    parts.push(
+      new Uint8Array([1]),
+      lpStr(ia.scheme),
+      lpStr(ia.issuer),
+      lpStr(ia.subjectId),
+      lpStr(ia.issuedAtUtc),
+      lpStr(ia.proofHex),
+    );
+  } else {
+    parts.push(new Uint8Array([0]));
+  }
+  parts.push(
+    new Uint8Array([content.complianceAudited ? 1 : 0]),
+    optStr(content.complianceNotice ?? null),
+  );
+  return blake3(concatBytes(parts));
 }
 
-export function sealEnvelope({
+function deliveryReceiptDigest(msgId, contentDigestHex, recipientAddress, recipientEdPk, deliveredAtUtc) {
+  return blake3(
+    concatBytes([
+      utf8('FSMP-DELIVERY-RECEIPT-v2'),
+      lpStr(msgId),
+      lpStr(contentDigestHex.toLowerCase()),
+      lpStr(normalizeAddress(recipientAddress)),
+      recipientEdPk,
+      lpStr(deliveredAtUtc),
+    ]),
+  );
+}
+
+export function signDeliveryReceipt({ msgId, contentDigestHex, recipientIdentity, deliveredAtUtc }) {
+  const digest = deliveryReceiptDigest(
+    msgId,
+    contentDigestHex,
+    recipientIdentity.address,
+    recipientIdentity.masterPk,
+    deliveredAtUtc,
+  );
+  const sig = ed25519.sign(digest, recipientIdentity.masterSk);
+  return {
+    msgId,
+    contentDigestHex: contentDigestHex.toLowerCase(),
+    recipientAddress: normalizeAddress(recipientIdentity.address),
+    recipientEd25519PkHex: bytesToHex(recipientIdentity.masterPk),
+    deliveredAtUtc,
+    sigHex: bytesToHex(sig),
+  };
+}
+
+export function verifyDeliveryReceipt(receipt) {
+  const pk = hexToBytes(receipt.recipientEd25519PkHex);
+  const sig = hexToBytes(receipt.sigHex);
+  const digest = deliveryReceiptDigest(
+    receipt.msgId,
+    receipt.contentDigestHex,
+    receipt.recipientAddress,
+    pk,
+    receipt.deliveredAtUtc,
+  );
+  if (!ed25519.verify(sig, digest, pk)) {
+    throw new Error('Delivery receipt Ed25519 verification failed');
+  }
+  return true;
+}
+
+export function verifySenderClaimBinding(content, claim) {
+  if (normalizeAddress(content.senderAddress) !== normalizeAddress(claim.address)) {
+    throw new Error('Sender address mismatch against verified NameClaim');
+  }
+  if (content.senderEd25519PkHex.toLowerCase() !== claim.ed25519PkHex.toLowerCase()) {
+    throw new Error('Sender Ed25519 key does not match verified NameClaim');
+  }
+  if (content.senderX25519PkHex.toLowerCase() !== claim.x25519PkHex.toLowerCase()) {
+    throw new Error('Sender X25519 static key does not match verified NameClaim');
+  }
+  if (content.deliveryReceipt) {
+    verifyDeliveryReceipt(content.deliveryReceipt);
+  }
+  return true;
+}
+
+function deriveDeniable2dhMacKey(xwingSs, staticDh, senderXPk, recipXPk) {
+  return blake3(concatBytes([utf8('FSMP-DENIABLE-2DH-v2'), xwingSs, staticDh, senderXPk, recipXPk]));
+}
+
+export function sealEnvelopeFrame({
+  kind = 0x01,
   senderIdentity,
   recipientClaim,
   subject,
   bodyMarkdown,
-  authMode = 'SignedPecGrade',
+  authMode = 'SignedNonRepudiable',
   replyPassToken = null,
+  attachments = [],
+  requestDeliveryReceipt = false,
+  deliveryReceipt = null,
+  identityAttestation = null,
+  recipientPrekey = null,
+  blindPass = null,
+  ttlDays = 14,
+  stampPowBits = 12,
+  overrideContentKeys = null,
 }) {
   const msgId = `msg-${globalThis.crypto.randomUUID()}`;
   const threadId = `thr-${globalThis.crypto.randomUUID()}`;
   const sentAtUtc = new Date().toISOString();
   const isModelB = recipientClaim.policyTag.startsWith('model-b:');
+  const resolvedAuthMode = authMode === 'SignedPecGrade' ? 'SignedNonRepudiable' : authMode;
 
   const content = {
     msgId,
     threadId,
     inReplyTo: null,
     sentAtUtc,
-    senderAddress: senderIdentity.address,
-    senderEd25519PkHex: bytesToHex(senderIdentity.masterPk),
+    senderAddress: normalizeAddress(senderIdentity.address),
+    senderEd25519PkHex: (overrideContentKeys?.ed25519PkHex ?? bytesToHex(senderIdentity.masterPk)).toLowerCase(),
+    senderX25519PkHex: (overrideContentKeys?.x25519PkHex ?? bytesToHex(senderIdentity.x25519Pk)).toLowerCase(),
     recipientAddress: normalizeAddress(recipientClaim.address),
     subject,
     bodyMarkdown,
     replyPassTokenHex: replyPassToken ? bytesToHex(replyPassToken) : null,
-    attachments: [],
+    attachments,
+    requestDeliveryReceipt: Boolean(requestDeliveryReceipt),
+    deliveryReceipt,
+    identityAttestation,
     complianceAudited: isModelB,
     complianceNotice: isModelB ? `Model B Legal Continuity Active (${recipientClaim.policyTag})` : null,
   };
 
-  const recipX = hexToBytes(recipientClaim.x25519PkHex);
-  const recipMl = hexToBytes(recipientClaim.mlkem768PkHex);
+  const recipX = hexToBytes(recipientPrekey?.x25519PkHex ?? recipientClaim.x25519PkHex);
+  const recipMl = hexToBytes(recipientPrekey?.mlkem768PkHex ?? recipientClaim.mlkem768PkHex);
   const { ephemPk, mlkemCt, sharedSecret } = xwingEncapsulate(recipX, recipMl);
 
   const digest = computeContentDigest(content);
   let authProof;
-  if (authMode === 'DeniableConfidential') {
-    authProof = blake3(digest, { key: sharedSecret });
-  } else {
+  if (resolvedAuthMode === 'DeniableConfidential') {
+    const staticDh = x25519.getSharedSecret(senderIdentity.x25519Sk, recipX);
+    if (staticDh.every((b) => b === 0)) {
+      throw new Error('Rejected all-zero static X25519 shared secret');
+    }
+    const macKey = deriveDeniable2dhMacKey(
+      sharedSecret,
+      staticDh,
+      hexToBytes(content.senderX25519PkHex),
+      recipX,
+    );
+    authProof = blake3(digest, { key: macKey });
+  } else if (resolvedAuthMode === 'SignedNonRepudiable') {
     authProof = ed25519.sign(digest, senderIdentity.masterSk);
+  } else {
+    throw new Error(`Unsupported authMode: ${resolvedAuthMode}`);
   }
 
   const wireEnv = {
     content,
-    authMode,
+    authMode: resolvedAuthMode,
     authProofHex: bytesToHex(authProof),
   };
 
-  const plain = utf8(JSON.stringify(wireEnv));
-  const contentKey = randomBytes(32);
-  const contentNonce = randomBytes(24);
-  const ciphertext = xchacha20poly1305(contentKey, contentNonce).encrypt(plain);
-
-  const keyNonce = randomBytes(24);
-  const encryptedContentKey = xchacha20poly1305(sharedSecret, keyNonce).encrypt(contentKey);
-
-  let escrowBlock = new Uint8Array(0);
-  let flags = 0x00;
+  const jsonBytes = utf8(JSON.stringify(wireEnv));
+  let escrow = null;
   if (isModelB) {
     const parts = recipientClaim.policyTag.split(':');
     if (parts.length === 4) {
-      const exPk = hexToBytes(parts[2]);
-      const emPk = hexToBytes(parts[3]);
-      const esc = xwingEncapsulate(exPk, emPk);
-      const eNonce = randomBytes(24);
-      const eWrapped = xchacha20poly1305(esc.sharedSecret, eNonce).encrypt(contentKey);
-      escrowBlock = concatBytes([esc.ephemPk, esc.mlkemCt, eNonce, eWrapped]);
-      flags = 0x01;
+      escrow = { exPk: hexToBytes(parts[2]), emPk: hexToBytes(parts[3]) };
+    }
+  }
+  const plaintextTotal = escrow ? MODEL_B_PLAINTEXT_SIZE : MODEL_A_PLAINTEXT_SIZE;
+  if (jsonBytes.length > plaintextTotal - 3) {
+    throw new Error(`Envelope JSON (${jsonBytes.length}B) exceeds FSMP02 fixed frame capacity (${plaintextTotal - 3}B)`);
+  }
+
+  const frame = new Uint8Array(FRAME_SIZE);
+  frame.set(FRAME_MAGIC, 0);
+  frame.set(hexToBytes(recipientClaim.mailboxTagHex), 6);
+  const view = new DataView(frame.buffer);
+  const coarseTtlDay = Math.floor(Date.now() / 86_400_000) + ttlDays;
+  view.setUint16(38, coarseTtlDay, false);
+  if (blindPass) {
+    frame.set(blindPass, 48);
+  }
+
+  const contentKey = randomBytes(32);
+  const keyNonce = randomBytes(24);
+  keyNonce.set(computePrekeyHint(ephemPk, recipX), 0);
+  const contentNonce = randomBytes(24);
+  const wrappedKey = xchacha20poly1305(sharedSecret, keyNonce, utf8('FSMP02-KEYWRAP')).encrypt(contentKey);
+
+  const plaintext = randomBytes(plaintextTotal);
+  plaintext[0] = kind;
+  new DataView(plaintext.buffer).setUint16(1, jsonBytes.length, false);
+  plaintext.set(jsonBytes, 3);
+
+  const headerAad = frame.subarray(0, HEADER_AAD_LEN);
+  const ciphertext = xchacha20poly1305(contentKey, contentNonce, headerAad).encrypt(plaintext);
+
+  frame.set(ephemPk, 80);
+  frame.set(mlkemCt, 112);
+  frame.set(keyNonce, 1200);
+  frame.set(wrappedKey, 1224);
+  frame.set(contentNonce, 1272);
+  frame.set(ciphertext, 1296);
+
+  if (escrow) {
+    const esc = xwingEncapsulate(escrow.exPk, escrow.emPk);
+    const eNonce = randomBytes(24);
+    const eWrapped = xchacha20poly1305(esc.sharedSecret, eNonce, utf8('FSMP02-ESCROW-KEYWRAP')).encrypt(contentKey);
+    frame.set(esc.ephemPk, 2904);
+    frame.set(esc.mlkemCt, 2936);
+    frame.set(eNonce, 4024);
+    frame.set(eWrapped, 4048);
+  }
+
+  if (!blindPass && stampPowBits > 0) {
+    const payloadDigest = blake3(frame.subarray(HEADER_SIZE));
+    for (let nonce = 0n; ; nonce++) {
+      view.setBigUint64(40, nonce, false);
+      const stamp = blake3(concatBytes([utf8('FSMP-STAMP-v2'), frame.subarray(6, 48), payloadDigest]));
+      if (hasLeadingZeroBits(stamp, stampPowBits)) break;
     }
   }
 
-  const ctLenBuf = new Uint8Array(2);
-  new DataView(ctLenBuf.buffer).setUint16(0, ciphertext.length, false);
-
-  const compact = concatBytes([
-    new Uint8Array([flags]),
-    ephemPk,
-    mlkemCt,
-    keyNonce,
-    encryptedContentKey,
-    contentNonce,
-    ctLenBuf,
-    ciphertext,
-    escrowBlock,
-  ]);
-
-  if (compact.length > MAX_INLINE_CIPHERTEXT) {
-    throw new Error(`Envelope exceeds inline 4096B capacity (${compact.length} bytes)`);
-  }
-
-  return { compact, content, authMode };
+  return { frame, content, authMode: resolvedAuthMode };
 }
 
-export function openEnvelope(sealedBytes, recipientIdentity) {
-  if (sealedBytes.length < 1219) {
-    throw new Error('Truncated Layer 2 envelope');
+export function openAsymmetricFrame(frame, recipientIdentity, extraPrekeys = []) {
+  if (!(frame instanceof Uint8Array) || frame.length !== FRAME_SIZE) {
+    throw new Error(`Expected ${FRAME_SIZE} bytes, got ${frame?.length}`);
   }
-  const ephemX = sealedBytes.subarray(1, 33);
-  const mlkemCt = sealedBytes.subarray(33, 1121);
-  const keyNonce = sealedBytes.subarray(1121, 1145);
-  const encryptedContentKey = sealedBytes.subarray(1145, 1193);
-  const contentNonce = sealedBytes.subarray(1193, 1217);
-  const ctLen = new DataView(
-    sealedBytes.buffer,
-    sealedBytes.byteOffset + 1217,
-    2,
-  ).getUint16(0, false);
-  const ciphertext = sealedBytes.subarray(1219, 1219 + ctLen);
+  for (let i = 0; i < FRAME_MAGIC.length; i++) {
+    if (frame[i] !== FRAME_MAGIC[i]) throw new Error('Invalid FSMP02 magic');
+  }
+  const mailboxTag = frame.subarray(6, 38);
+  const headerAad = frame.subarray(0, HEADER_AAD_LEN);
 
-  const sharedSecret = xwingDecapsulate(recipientIdentity, ephemX, mlkemCt);
-  const contentKey = xchacha20poly1305(sharedSecret, keyNonce).decrypt(encryptedContentKey);
-  const plainBytes = xchacha20poly1305(contentKey, contentNonce).decrypt(ciphertext);
-  const wireEnv = JSON.parse(decoder.decode(plainBytes));
+  const ephemX = frame.subarray(80, 112);
+  const mlkemCt = frame.subarray(112, 1200);
+  const keyNonce = frame.subarray(1200, 1224);
+  const keyHint = keyNonce.subarray(0, 4);
+  const wrappedKey = frame.subarray(1224, 1272);
+  const contentNonce = frame.subarray(1272, 1296);
+
+  const allCandidates = [recipientIdentity, ...(Array.isArray(extraPrekeys) ? extraPrekeys : [])];
+  const ordered = [];
+  for (const cand of allCandidates) {
+    if (constantTimeEq(computePrekeyHint(ephemX, cand.x25519Pk), keyHint)) {
+      ordered.push(cand);
+    }
+  }
+  if (!ordered.includes(recipientIdentity)) {
+    ordered.push(recipientIdentity);
+  }
+
+  let matchedIdentity = null;
+  let sharedSecret = null;
+  let contentKey = null;
+  let lastErr = null;
+  for (const cand of ordered) {
+    try {
+      const ss = xwingDecapsulate(cand, ephemX, mlkemCt);
+      const ck = xchacha20poly1305(ss, keyNonce, utf8('FSMP02-KEYWRAP')).decrypt(wrappedKey);
+      matchedIdentity = cand;
+      sharedSecret = ss;
+      contentKey = ck;
+      break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  if (!matchedIdentity) {
+    throw lastErr || new Error('Failed to decapsulate FSMP02 frame');
+  }
+
+  let plaintext;
+  try {
+    plaintext = xchacha20poly1305(contentKey, contentNonce, headerAad).decrypt(frame.subarray(1296, 4096));
+  } catch {
+    plaintext = xchacha20poly1305(contentKey, contentNonce, headerAad).decrypt(frame.subarray(1296, 2904));
+  }
+
+  const kind = plaintext[0];
+  if (kind === 0xff) {
+    return { kind, mailboxTag, content: null, authMode: null, authVerified: false };
+  }
+  const jsonLen = new DataView(plaintext.buffer, plaintext.byteOffset, 3).getUint16(1, false);
+  if (3 + jsonLen > plaintext.length) {
+    throw new Error('Truncated inner FSMP02 envelope');
+  }
+  const wireEnv = JSON.parse(decoder.decode(plaintext.subarray(3, 3 + jsonLen)));
 
   const digest = computeContentDigest(wireEnv.content);
   const proofBytes = hexToBytes(wireEnv.authProofHex);
   let verified = false;
   if (wireEnv.authMode === 'DeniableConfidential') {
-    const expected = blake3(digest, { key: sharedSecret });
-    verified = bytesToHex(expected) === bytesToHex(proofBytes);
-  } else {
+    const senderXPk = hexToBytes(wireEnv.content.senderX25519PkHex);
+    const staticDh = x25519.getSharedSecret(matchedIdentity.x25519Sk, senderXPk);
+    if (staticDh.every((b) => b === 0)) {
+      throw new Error('Rejected all-zero static X25519 shared secret');
+    }
+    const macKey = deriveDeniable2dhMacKey(sharedSecret, staticDh, senderXPk, matchedIdentity.x25519Pk);
+    const expected = blake3(digest, { key: macKey });
+    verified = constantTimeEq(expected, proofBytes);
+  } else if (wireEnv.authMode === 'SignedNonRepudiable' || wireEnv.authMode === 'SignedPecGrade') {
     const senderPk = hexToBytes(wireEnv.content.senderEd25519PkHex);
     verified = ed25519.verify(proofBytes, digest, senderPk);
+  } else {
+    throw new Error(`Unsupported envelope authMode: ${wireEnv.authMode}`);
   }
   if (!verified) {
-    throw new Error('Envelope signature / deniable MAC verification failed');
+    throw new Error('Envelope signature / 2-DH deniable MAC verification failed');
   }
-  return wireEnv;
-}
-
-export function packFixedFrame({
-  kind = 0x01,
-  mailboxTag,
-  ttlDays = 14,
-  blindPass = null,
-  payload,
-  stampPowBits = 12,
-}) {
-  if (payload.length > MAX_INLINE_CIPHERTEXT) {
-    throw new Error(`Payload too large for 4096B frame (${payload.length})`);
+  if (wireEnv.content.deliveryReceipt) {
+    verifyDeliveryReceipt(wireEnv.content.deliveryReceipt);
   }
-  const frame = new Uint8Array(FRAME_SIZE);
-  frame.set(FRAME_MAGIC, 0);
-  frame[6] = kind;
-  frame.set(mailboxTag, 7);
-
-  const view = new DataView(frame.buffer);
-  const coarseTtlDay = Math.floor(Date.now() / 86_400_000) + ttlDays;
-  view.setUint16(39, coarseTtlDay, false);
-  if (blindPass) {
-    frame.set(blindPass, 49);
-  }
-
-  frame.set(randomBytes(SEALED_REGION_SIZE), HEADER_SIZE);
-  view.setUint16(HEADER_SIZE, payload.length, false);
-  frame.set(payload, HEADER_SIZE + 2);
-
-  if (!blindPass && stampPowBits > 0) {
-    const payloadDigest = blake3(frame.subarray(HEADER_SIZE));
-    for (let nonce = 0n; ; nonce++) {
-      view.setBigUint64(41, nonce, false);
-      const stamp = blake3(concatBytes([utf8('FSMP-STAMP-v1'), frame.subarray(6, 49), payloadDigest]));
-      if (hasLeadingZeroBits(stamp, stampPowBits)) break;
-    }
-  }
-  return frame;
-}
-
-export function unpackFixedFrame(frame) {
-  if (frame.length !== FRAME_SIZE) {
-    throw new Error(`Expected ${FRAME_SIZE} bytes, got ${frame.length}`);
-  }
-  for (let i = 0; i < FRAME_MAGIC.length; i++) {
-    if (frame[i] !== FRAME_MAGIC[i]) throw new Error('Invalid FSMP01 magic');
-  }
-  const kind = frame[6];
-  const len = new DataView(frame.buffer, frame.byteOffset + HEADER_SIZE, 2).getUint16(0, false);
   return {
     kind,
-    payload: frame.subarray(HEADER_SIZE + 2, HEADER_SIZE + 2 + len),
+    mailboxTag,
+    ...wireEnv,
+    authVerified: true,
+    matchedPrekeyId: matchedIdentity.prekeyId ?? null,
   };
 }
+
+export const sealEnvelope = sealEnvelopeFrame;
+export const openEnvelope = openAsymmetricFrame;
 
 // --- Verifiable Shamir Secret Sharing over GF(2^8) matching crates/fsmp-recovery ---
 function gfMul(a, b) {
@@ -540,4 +819,123 @@ export function recoverSecret(shares) {
     throw new Error('Recovered secret commitment mismatch');
   }
   return out;
+}
+
+export function computeRelayAuthDigest(action, mailboxTagHex, tsMs, scope = '') {
+  const canonical = `FSMP-RELAY-AUTH-v2|${action}|${mailboxTagHex.toLowerCase()}|${String(tsMs)}|${scope}`;
+  return blake3(utf8(canonical));
+}
+
+export function buildRelayAuthHeaders(identity, action, mailboxTagHex, scope = '', tsMs = Date.now()) {
+  const digest = computeRelayAuthDigest(action, mailboxTagHex, tsMs, scope);
+  const sig = ed25519.sign(digest, identity.masterSk);
+  return {
+    'X-FSMP-Auth-Pk': bytesToHex(identity.masterPk),
+    'X-FSMP-Auth-Ts': String(tsMs),
+    'X-FSMP-Auth-Sig': bytesToHex(sig),
+  };
+}
+
+// --- RFC 6962 Key Transparency Verification Helpers ---
+const KT_EMPTY_ROOT_HEX = bytesToHex(blake3(utf8('FSMP-KT-EMPTY-v1')));
+
+function largestPow2Lt(n) {
+  let k = 1;
+  while (k * 2 < n) k *= 2;
+  return k;
+}
+
+export function computeKtLeafHash(entry) {
+  const canon = `FSMP-KT-LEAF-v1|${entry.entryType}|${entry.subject}|${entry.pkHex.toLowerCase()}|${entry.claimHashHex.toLowerCase()}|${entry.epoch}|${entry.timestampMs}`;
+  return blake3(concatBytes([new Uint8Array([0x00]), utf8(canon)]));
+}
+
+function ktParentHash(left, right) {
+  return blake3(concatBytes([new Uint8Array([0x01]), left, right]));
+}
+
+export function verifyKtSth(sth) {
+  const root = hexToBytes(sth.rootHex);
+  if (root.length !== 32) throw new Error('Invalid STH rootHex');
+  if (sth.treeSize === 0 && bytesToHex(root) !== KT_EMPTY_ROOT_HEX) {
+    throw new Error('Empty KT tree root mismatch');
+  }
+  const digest = blake3(utf8(`FSMP-KT-STH-v1|${sth.treeSize}|${bytesToHex(root)}|${sth.timestampMs}`));
+  if (!ed25519.verify(hexToBytes(sth.sigHex), digest, hexToBytes(sth.relayKtPkHex))) {
+    throw new Error('Invalid STH Ed25519 signature');
+  }
+  return root;
+}
+
+function evalKtInclusion(m, n, leafHash, path) {
+  if (n === 1) {
+    if (m !== 0 || path.length !== 0) throw new Error('Invalid KT inclusion path base');
+    return leafHash;
+  }
+  if (path.length === 0) throw new Error('Truncated KT inclusion path');
+  const k = largestPow2Lt(n);
+  const last = path[path.length - 1];
+  const sub = path.slice(0, -1);
+  if (m < k) return ktParentHash(evalKtInclusion(m, k, leafHash, sub), last);
+  return ktParentHash(last, evalKtInclusion(m - k, n - k, leafHash, sub));
+}
+
+export function verifyKtInclusionProof(proof, sth) {
+  const sthRoot = verifyKtSth(sth);
+  if (sth.treeSize === 0 || proof.treeSize !== sth.treeSize || proof.leafIndex >= sth.treeSize) {
+    throw new Error('KT inclusion proof bounds mismatch');
+  }
+  const leafHash = computeKtLeafHash(proof.entry);
+  if (bytesToHex(leafHash) !== String(proof.leafHashHex).toLowerCase()) {
+    throw new Error('KT leaf hash mismatch');
+  }
+  const path = (proof.auditPath || []).map(hexToBytes);
+  const root = evalKtInclusion(proof.leafIndex, proof.treeSize, leafHash, path);
+  if (bytesToHex(root) !== bytesToHex(sthRoot)) {
+    throw new Error('KT inclusion root mismatch');
+  }
+  return true;
+}
+
+function evalKtConsistencySubproof(m, n, complete, oldRoot, proof) {
+  if (m === n) {
+    if (complete) {
+      if (proof.length !== 0) throw new Error('Unexpected trailing consistency proof nodes');
+      return [oldRoot, oldRoot];
+    }
+    if (proof.length !== 1) throw new Error('Expected single subtree hash');
+    return [proof[0], proof[0]];
+  }
+  if (proof.length === 0) throw new Error('Truncated consistency proof');
+  const k = largestPow2Lt(n);
+  const last = proof[proof.length - 1];
+  const sub = proof.slice(0, -1);
+  if (m <= k) {
+    const [compOld, leftNew] = evalKtConsistencySubproof(m, k, complete, oldRoot, sub);
+    return [compOld, ktParentHash(leftNew, last)];
+  }
+  const [rightOld, rightNew] = evalKtConsistencySubproof(m - k, n - k, false, oldRoot, sub);
+  return [ktParentHash(last, rightOld), ktParentHash(last, rightNew)];
+}
+
+export function verifyKtConsistencyProof(oldSize, newSize, oldRootHex, newRootHex, proofHex) {
+  const oldRoot = hexToBytes(oldRootHex);
+  const newRoot = hexToBytes(newRootHex);
+  if (oldSize > newSize) throw new Error('KT rollback detected');
+  if (oldSize === 0) {
+    if ((proofHex || []).length !== 0) throw new Error('Expected empty consistency proof for empty tree');
+    return true;
+  }
+  if (oldSize === newSize) {
+    if ((proofHex || []).length !== 0 || bytesToHex(oldRoot) !== bytesToHex(newRoot)) {
+      throw new Error('KT split-view mismatch');
+    }
+    return true;
+  }
+  const proof = (proofHex || []).map(hexToBytes);
+  const [compOld, compNew] = evalKtConsistencySubproof(oldSize, newSize, true, oldRoot, proof);
+  if (bytesToHex(compOld) !== bytesToHex(oldRoot) || bytesToHex(compNew) !== bytesToHex(newRoot)) {
+    throw new Error('KT consistency proof failed');
+  }
+  return true;
 }

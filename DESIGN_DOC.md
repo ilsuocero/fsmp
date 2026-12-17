@@ -1,4 +1,4 @@
-# FSMP Technical Architecture & Design Document (`v0.1`)
+# FSMP Technical Architecture & Design Document (`v0.7.0`)
 
 **Free Sovereign Mail Protocol (`FSMP`)**
 
@@ -6,151 +6,158 @@
 
 ## 1. Executive Summary
 
-`FSMP` is an asynchronous, peer-to-peer, end-to-end encrypted, Post-Quantum Hybrid, and metadata-resistant communication protocol designed to replace legacy `SMTP / IMAP / DNS-MX` for both individuals (`p:`) and organizations (`o:`).
+`FSMP` is an asynchronous, peer-to-peer-first, end-to-end encrypted, Post-Quantum Hybrid communication protocol designed to replace legacy `SMTP / IMAP / DNS-MX` for both individuals (`p:`) and organizations (`o:`).
 
-Traditional P2P messaging fails when sender and receiver are never online simultaneously, while low-latency onion routing fails against a **Global Passive Adversary (GPA)** using AI traffic-analysis on packet sizes and timing bursts. `FSMP` resolves this through a **Split-Plane Architecture**:
+`FSMP v0.7.0` organizes messaging across three cooperative planes, while keeping a strict engineering separation between **what is shipped and verified in `v0.7.0`** and **future research milestones**:
 
-1. **Discovery Plane:** `libp2p` Kademlia DHT + Zero-Coin PoW Name Ledger with `16-bit` prefix-bucketed `k`-anonymous lookups and Key Transparency Merkle proofs.
-2. **Metadata-Shielded Transport Plane:** Pluggable `MixTransport` supporting both the public **Nym Mixnet** and **Sovereign Sphinx Mixnodes**, carrying fixed **`4096`-byte `FSMP01` frames** with Poisson cover traffic (`0xFF`).
-3. **Blind Store-and-Forward Plane:** Asynchronous Dead-Drop Swarm & Enterprise `ZK-Relay` storing uniform **`262,144`-byte (`256 KiB`) `PADMÉ`-padded** encrypted chunks (`XChaCha20-Poly1305`) so offline delivery across time zones leaks neither sender, receiver social graph, nor real attachment size.
+1. **Discovery, Naming & Key Transparency Plane:** Zero-Coin `BLAKE3` PoW Name Ledger (`16-bit` prefix buckets for `k`-anonymous lookup), Unicode confusable skeleton collision rejection, optional Dual-Tier DNS / `.well-known` verification for `o:` organizations, and an **RFC 6962 append-only Key Transparency Log (`kt_log`)** with client-side Signed Tree Head (`STH`) + consistency proof pinning.
+2. **Direct-First & Blind Wire Plane (`FSMP02` `4096 B`):** Clients attempt **Direct P2P HTTP delivery (`:7790`) → Zero-Disk Relay Live Cut-Through (`/api/v1/relay/live/:tag`) → Single-Relay Offline Parking + Delete-on-ACK**, eliminating unnecessary relay disk retention. All frames are fixed **`4096`-byte `FSMP02` packets** with `FrameKind` and inner length encrypted inside AEAD ciphertext and `0xFF` decoy-tag cover frames.
+3. **Blind Blob & Local Multi-Account Plane:** Attachments are padded via `PADMÉ` and split into uniform **`262,144`-byte (`256 KiB`)** `XChaCha20-Poly1305` chunks (`FSMP-BLOB-CHUNK-v2` AAD). Personal devices converge over an encrypted **Causal Merkle-DAG CRDT** governed by master-signed `DeviceGrant` / `DeviceRevocation` entries and expose a multi-account authenticated loopback `IMAP (:1143)` / `SMTP (:1025)` bridge (`fsmpd`).
 
 ```mermaid
 flowchart TD
-    Sender["FSMP Client (p: or o:)"]
-    DHT["1. Discovery Plane<br/>PoW Name Ledger + libp2p Kademlia<br/>16-bit Prefix Bucket k-Anon Lookup"]
-    Mix["2. Transport Plane<br/>Mixnet (Sphinx 4096 B / Nym)<br/>Exponential Delay + Cover Traffic"]
-    Blobs["3. Blind Blob Plane<br/>Uniform 256 KiB Chunks (PADMÉ)<br/>XChaCha20-Poly1305 + Micro-PoW"]
-    Relay["Enterprise ZK-Relay (o:) or<br/>Public Seed / Blind Relay (p:)"]
-    Recv["Recipient Devices (TPM / Enclave)<br/>+ Encrypted P2P CRDT Self-Sync"]
+    Sender["FSMP Client / Bridge (p: or o:)"]
+    Ledger["1. Discovery & KT Plane<br/>16-bit k-Anon Buckets + RFC 6962 STH Pinning<br/>Dual-Tier o: DNS Check + Prekey Fetch"]
+    P2P["2a. Direct P2P Ingress (:7790)<br/>Online endpoint? Deliver directly"]
+    Live["2b. Zero-Disk Live Cut-Through<br/>Recipient long-polling /api/v1/relay/live/:tag"]
+    Park["2c. Blind SQLite WAL Relay + Blobs<br/>Offline 4096 B FSMP02 Parking + Delete-on-ACK<br/>256 KiB PADMÉ Chunks"]
+    Recv["Recipient Bridge<br/>Decrypt, Verify Sender + OTK Erase<br/>Optional SignedDeliveryReceipt + CRDT Sync"]
 
-    Sender -->|"1. Fetch k-anon prefix bucket & verify Merkle Proof"| DHT
-    Sender -->|"2. Upload 256 KiB encrypted chunks (if attachments)"| Blobs
-    Sender -->|"3. Send 4096 B FSMP01 Sphinx frame"| Mix
-    Mix -->|"4. Deliver sealed frame (sender & IP stripped)"| Relay
-    Relay -->|"5. Authenticated / anonymous pull"| Recv
-    Recv -->|"6. Fetch 256 KiB chunks with jitter"| Blobs
+    Sender -->|"1. Resolve key + verify Merkle & KT consistency + fetch PQXDH prekey"| Ledger
+    Sender -->|"2. Upload 256 KiB PADMÉ chunks (if attachments)"| Park
+    Sender -->|"3a. Try direct FSMP02 frame if online endpoint reachable"| P2P
+    Sender -->|"3b. Else try zero-disk relay cut-through"| Live
+    Sender -->|"3c. Else park single-relay offline (PoW or Blind Pass)"| Park
+    P2P --> Recv
+    Live --> Recv
+    Park -->|"Authenticated FSMP-RELAY-AUTH-v2 pull & ACK delete"| Recv
 ```
 
 ---
 
-## 2. Pillar I — Identity, Addressing (`p:` / `o:`) & Post-Quantum Hybrid Crypto
+## 2. Pillar I — Identity, Zooko's Triangle & Post-Quantum Hybrid Crypto
 
-### 2.1 Human-Readable Self-Sovereign Addressing (No DNS, No Coin)
-Addresses combine a namespace prefix, a human-chosen handle, and an optional deterministic mnemonic key tag (derived from the master public key) or organizational root:
-
+### 2.1 Self-Sovereign Addressing (`p:` and `o:`)
 ```text
 # Personal addresses:
 p:alice
-p:caio#vela42
+p:caio#stel42        # Deterministic 4-letter syllable + 2-digit mnemonic tag
 
 # Organizational addresses (individual employee or team mailbox):
 o:bob@acme
 o:legal@acme
 ```
+- **Confusable Skeleton Protection:** Relays compute deterministic confusable skeletons (`confusableAddressSkeleton` / `confusableOrgSkeleton`) and reject lookalike spoofs (such as `0`/`o`, `1`/`l`/`i`, `rn`/`m`) with `409 Conflict`.
+- **Dual-Tier Organization Anchoring (`o:`):** Organizations can remain pure sovereign PoW (`anchorTier: "sovereign-pow"`) or verify domain ownership via HTTPS `https://<domain>/.well-known/fsmp-org.json` + DNS TXT `_fsmp-org.<domain>` (`POST /api/v1/ledger/org-verify-dns`, elevating to `anchorTier: "dns-verified"` with SSRF IP validation).
+- **RFC 6962 Key Transparency (`kt_log`):** Every `org_claim`, `claim`, `org_revoke`, and `org_dns_verify` mutation appends an immutable leaf to `kt_log`. Relays expose `GET /api/v1/kt/sth`, `GET /api/v1/kt/consistency`, and `GET /api/v1/kt/entries`; clients pin the last verified `(treeSize, rootHex)` per relay and verify `O(log N)` consistency proofs to detect split-view attacks or history rewrites.
 
-- **Zero-Coin PoW Name Ledger:** To claim a name without central registrars or cryptocurrency speculation, clients compute a memory-hard/BLAKE3 **Proof-of-Work (`NameClaim`)** over the canonical claim string and sign it with their master `Ed25519` key.
-- **Light-Client Verification:** Ledger nodes maintain a deterministic binary **Merkle Tree** over sorted claims. Any smartphone verifies name-to-key bindings via a compact **`InclusionProof` (`~1 KiB`)** without downloading the full ledger.
-- **Anti-Squatting Heartbeat:** Registered names require a free signed **Heartbeat** once per year and expire back to the public pool after **730 days (2 years)** of inactivity.
+### 2.2 Cryptographic Suite (`v0.7.0` Active vs. Roadmap)
 
-### 2.2 Post-Quantum Hybrid Cryptographic Suite
-
-| Function | Primitive | Rationale |
+| Function | `v0.7.0` Active Primitive | Roadmap Extension |
 | :--- | :--- | :--- |
-| **Identity & Claim Signing** | `Ed25519` (+ `ML-DSA-65` hybrid in production certs) | Proven classical signatures paired with PQ readiness. |
-| **Asynchronous Key Encapsulation** | **`X-Wing` (`X25519` + `ML-KEM-768` FIPS 203)** | One-shot asynchronous forward secrecy resilient to Harvest-Now-Decrypt-Later. |
-| **Authenticated Encryption (AEAD)** | `XChaCha20-Poly1305` | 192-bit nonce prevents collisions across decentralized offline devices. |
-| **Hashing, Merkle Trees & KDF** | `BLAKE3` | Streaming verification and high-speed PoW / Merkle proofs. |
-| **Multi-Device & Team Groups** | **OpenMLS (RFC 9420)** | Scales `FS` and `PCS` across devices and departmental mailboxes. |
+| **Identity, Claims & Relay Auth** | `Ed25519` (`FSMP-CLAIM-v1`, `FSMP-RELAY-AUTH-v2`, `FSMP-ORG-REVOKE-v1`) | Hybrid `Ed25519` + `ML-DSA-65` |
+| **PQ Hybrid KEM** | **IETF CFRG `X-Wing`** (`X25519` + `ML-KEM-768` FIPS 203 via `SHA3-256` with `\.//^\`) + rejecting all-zero `X25519` shared secrets | — |
+| **Forward Secrecy Prekeys** | **PQXDH** signed rotating prekeys + single-use one-time prekeys (`O(1)` blinded 4-byte `FSMP02-PKHINT-v1`), CRDT-synced & erased after decrypt | **OpenMLS (RFC 9420)** group ratcheting |
+| **Authenticated Encryption (AEAD)** | `XChaCha20-Poly1305` (with 40-byte frame header AAD and per-chunk blob AAD) | — |
+| **Hashing, PoW & Password KDF** | `BLAKE3` (Merkle/KT/PoW/digests) & **`Argon2id`** (`m=19456 KiB, t=2, p=1` for `.fsmpid`/`.fsmp-org`) | Hardware TPM / StrongBox sealed KEKs |
+| **Secret Sharing Recovery** | Verifiable `M`-of-`N` Shamir Secret Sharing over `GF(2^8)` (`fsmp-shamir-share-v2`) | **FROST (RFC 9591)** distributed org root signing |
 
-### 2.3 Dual Authentication Modes (Layer 2)
-Inside the Sealed-Sender encrypted envelope, senders choose between two cryptographic authentication modes:
-1. **`SignedPecGrade` (Default):** Non-repudiable `Ed25519` signature over the envelope digest (`BLAKE3`). Provides legal/audit grade proof of origin (equivalent to certified mail / PEC).
-2. **`DeniableConfidential` (Opt-In):** Keyed `BLAKE3` MAC derived from the ephemeral `X-Wing` shared secret. The recipient knows with mathematical certainty who sent the message, while third parties cannot verify transferred transcripts.
+### 2.3 Dual Authentication Modes & Recipient Proof-of-Delivery
+Inside the `XChaCha20-Poly1305` JSON payload, canonical signing/MAC input uses unambiguous length-prefixed encoding (`FSMP-ENVELOPE-DIGEST-v2`) binding `msg_id`, `thread_id`, `in_reply_to`, `sent_at_utc`, `sender_address`, `sender_ed25519_pk`, `sender_x25519_pk`, `recipient_address`, `subject`, `body_markdown`, every attachment's `(filename, mime_type, real_size, k_blob, plaintext_blake3)`, optional `delivery_receipt`, optional `identity_attestation`, and compliance flags:
+
+1. **`SignedNonRepudiable` (Default):** Non-repudiable `Ed25519` signature over `FSMP-ENVELOPE-DIGEST-v2` (retaining silent legacy auth-mode wire compatibility).
+2. **`DeniableConfidential` (Opt-In):** Mutual 2-DH keyed `BLAKE3` MAC (`FSMP-DENIABLE-2DH-v2`) combining the ephemeral DH secret (`ephem_x25519 * recv_x25519`) and static DH secret (`sender_x25519 * recv_x25519`), verified together with `verify_sender_claim_binding` (`Ed25519` + `X25519`). Any party possessing `(sender_pk, recv_sk)` can simulate a transcript, preventing third-party verification while guaranteeing authenticity to the recipient.
+3. **Recipient-Signed Delivery Receipts (`SignedDeliveryReceipt`):** When `request_delivery_receipt` is set, only the **recipient's bridge** signs `{ msg_id, content_digest_hex, recipient_address, recipient_ed25519_pk, delivered_at_utc }` upon real AEAD decryption—proving endpoint receipt rather than relay storage.
 
 ---
 
-## 3. Transport Wire Format (`FSMP01`) & AI-Resistant Anti-Spam
+## 3. Wire Format (`FSMP02`), Authenticated Relays & Anti-Spam
 
-Every envelope or CRDT sync frame crossing the network is **strictly `4096` bytes**:
+Every envelope, blob manifest, delivery receipt, CRDT op, or cover frame crossing the network is **strictly `4096` bytes**:
 
 ```text
-+===========================================================================+
-| FSMP01 FIXED-SIZE WIRE FRAME (Exact 4096 Bytes)                           |
-|---------------------------------------------------------------------------|
-| [0..6]    Magic ("FSMP01")                                                |
-| [6]       FrameKind (0x01=Mail, 0x02=BlobPtr, 0x03=SURB, 0x04=CRDT,       |
-|                      0xFF=CoverTraffic)                                   |
-| [7..39]   BlindedMailboxTag (32B opaque routing queue tag)                |
-| [39..41]  CoarseTtlDay (u16 BE: UTC day bucket — zero timestamp leak)     |
-| [41..49]  AntiSpamPowNonce (u64 BE)                                       |
-| [49..81]  BlindContactPass (32B single-use token or 0x00 for Micro-PoW)   |
-| [81..4096] SealedPayload (4015B: u16_be len + X-Wing/AEAD ciphertext +    |
-|                           high-entropy CSPRNG padding)                    |
-+===========================================================================+
++================================================================================+
+| FSMP02 FIXED-SIZE WIRE FRAME (Exact 4096 Bytes)                                |
+|--------------------------------------------------------------------------------|
+| [0..6]    Magic ("FSMP02")                                     \               |
+| [6..38]   BlindedMailboxTag (32 B; decoy tag for cover traffic) } 40B AEAD AAD |
+| [38..40]  CoarseTtlDay (u16 BE UTC day bucket)                 /               |
+| [40..48]  AntiSpamPowNonce (u64 BE)                                            |
+| [48..80]  BlindContactPass (32 B single-use token or 0x00*32 for Micro-PoW)    |
+| [80..4096] SealedRegion (4016 B):                                              |
+|   Asymmetric / PQXDH frame:                                                    |
+|     [80..112]    ephem_x25519_pk (32 B)                                        |
+|     [112..1200]  mlkem_ct (1088 B FIPS 203 ML-KEM-768)                         |
+|     [1200..1224] key_nonce (24 B; bytes [0..4] = FSMP02-PKHINT-v1)             |
+|     [1224..1272] wrapped_content_key (48 B AEAD, AAD="FSMP02-KEYWRAP")         |
+|     [1272..1296] content_nonce (24 B)                                          |
+|     [1296..4096] [Optional 1192 B Model B Escrow] + XChaCha20-Poly1305 CT      |
+|                  Plaintext = [FrameKind(1B) || u16_be len || Payload || Rand]  |
+|   Symmetric CRDT frame:                                                        |
+|     [80..104]    content_nonce (24 B)                                          |
+|     [104..4096]  3992 B XChaCha20-Poly1305 CT ([FrameKind || len || CBOR+Pad]) |
++================================================================================+
 ```
 
-### Dual Zero-Knowledge Anti-Spam
-Relays verify spam resistance **without ever knowing who the sender is**:
-1. **1-Second Micro-PoW Stamp (Unknown Contacts):** When writing to a stranger, the sender solves a `BLAKE3` micro-PoW (`"FSMP-STAMP-v1" || header || BLAKE3(sealed_payload)`). Negligible for a human (~1s), economically ruinous for mass spammers.
-2. **Single-Use Blind Contact Passes (Known Contacts):** When Alice sends or replies to Bob, her sealed envelope encloses a fresh 32-byte `reply_pass_token` whose `BLAKE3` commitment she pre-registers blindly on her relay. Bob attaches the token on reply for instant zero-PoW delivery—and the relay burns the nullifier after one use.
+### Relay Authentication, Admission & Load Minimization
+- **`FSMP-RELAY-AUTH-v2`:** Mailbox owners must sign requests to `passes/register`, `relay/pull`, `relay/live`, `relay/ack`, `prekeys/publish`, `presence/heartbeat`, and WebSocket `subscribe` using their active `Ed25519` key over `"FSMP-RELAY-AUTH-v2|{action}|{tag}|{ts_ms}|{scope}"` within a bounded skew window and anti-replay nonce cache.
+- **Lane Isolation & `Requests` Triage:** Relay queues separate `priority` frames (authenticated via pre-registered single-use Blind Contact Passes) from `pow` cold-contact frames (`FSMP-STAMP-v1` micro-PoW). Unknown senders land in `Folder::Requests` on the client (`requests-triage` default, or `open-pow` / `strict-allowlist`).
+- **Delivery Cost Minimization:** Senders query presence/P2P endpoints first, deliver directly over `:7790` when reachable, else attempt zero-disk live relay streaming (`/api/v1/relay/live/:tag`), else park on one best relay (`202`) and delete immediately via `/api/v1/relay/ack` after `IngestOutcome::Accepted` or `Duplicate`.
 
 ---
 
-## 4. Pillar II — Multi-Device CRDT Sync & Right-to-Shred (No IMAP)
+## 4. Pillar II — Multi-Device CRDT Sync, PQXDH Sync & Device Governance
 
-- **Device Count Concealment:** External senders encrypt to a single rotated inbox subkey (`K_inbox_epoch`) whose private key is shared strictly among the user's devices via a private **OpenMLS Self-Sync Group**. External observers cannot tell whether a user owns 1 or 10 devices.
-- **Causal Merkle-DAG (`fsmp-crdt`):** Mailbox state is an append-only, device-signed, `XChaCha20-Poly1305`-encrypted DAG of `EncryptedCrdtOp` nodes tied together by parent hashes (`op_id = BLAKE3(...)`) and a **Hybrid Logical Clock (`HLC`)**:
-  - `ReceiveMessage`: Idempotent message insertion keyed by `msg_id`.
-  - `SetReadFlag` / `SetStarredFlag` / `MoveFolder`: Deterministic `LWW-Element-Register` resolved by `HLC` (plus thread resurfacing if a reply arrives newer than `trash_hlc`).
-  - `AddLabel` / `RemoveLabel`: Add-Wins `OR-Set`.
-  - `SaveDraft`: Offline-safe text merge (`Peritext` / `Loro` compatible).
-  - `ShredMessage` (**Right-to-Shred**): Cryptographically erases the per-message symmetric key and plaintext payload across all synchronized devices while preserving a minimal tombstone so deleted messages never reappear during late offline merges.
+- **Causal Merkle-DAG (`fsmp-crdt`):** Mailbox state is an append-only, device-signed, `XChaCha20-Poly1305`-encrypted DAG of `EncryptedCrdtOp` nodes tied together by parent hashes and **Hybrid Logical Clocks (`HLC`)**:
+  - `RecordMessage` / `RecordDeliveryReceipt` (handles out-of-order receipt buffering).
+  - `SetReadFlag` / `SetStarredFlag` / `MoveFolder` (`LWW-Register`), `TrustContact` (for `Requests` promotion), `AddLabel`/`RemoveLabel` (Add-Wins `OR-Set`), `SaveDraft`, and cryptographic `ShredMessage` (erases key material/plaintext while keeping a minimal tombstone).
+  - `RegisterPrekeys` & `ConsumeOneTimePrekey`: Encrypted device-to-device synchronization of 96-byte PQXDH prekey seeds across authorized devices using 16-bit device-namespaced prekey IDs, preventing multi-device collisions while preserving one-time erasure across sibling devices.
+- **Master-Signed Device Registry:** `MasterSeed` signs `DeviceGrant` (`AuthorizeDevice`) and `DeviceRevocation` (`RevokeDevice`) mutations in the CRDT log. Non-revoked devices reject CRDT ops from revoked or unauthorized device keys deterministically.
 
 ---
 
-## 5. Pillar III — Enterprise Zero-Knowledge Relay (`Model A` & `Model B`)
+## 5. Pillar III — Enterprise Zero-Knowledge Governance (`Model A` & `Model B`)
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant OrgRoot as "Org Root Key (FROST M-of-N Offline)"
-    participant Ledger as "PoW Name Ledger & KT Tree"
-    participant Sender as "External Sender"
-    participant Mix as "Mixnet / Blind Relay"
-    participant ZKR as "Enterprise ZK-Relay (HA)"
-    participant Bob as "Employee Client (o:bob@acme)"
-
-    OrgRoot->>Ledger: Sign employee cert + publish Policy (Model A or B) in KT Tree
-    Bob->>Ledger: Continuously audit own KT leaf against split-view attacks
-    Sender->>Ledger: k-anon 16-bit bucket lookup -> Verify Policy & Merkle Proof
-    Sender->>Mix: Seal 4096 B X-Wing frame (optional Model B 3-trustee wrap if policy=B)
-    Mix->>ZKR: Deliver frame (sender identity & IP invisible to Sysadmin)
-    Bob->>ZKR: Pull opaque frames & decrypt locally on hardware key/enclave
-```
-
-- **Model A (Default — Pure Zero-Knowledge):** `ZK-Relay` operators see only opaque `blinded_mailbox_tag` queues, quantized arrival windows, and `256 KiB` chunk counts. Departmental continuity (`o:orders@acme`, `o:legal@acme`) uses shared **OpenMLS team mailboxes**.
-- **Model B (Opt-In Legal Continuity — Transparent 3-Trustee Escrow):** When required by corporate law, an organization may publish an explicit `ModelBThresholdEscrow` policy inside its signed `NameClaim` / Key Transparency entry, containing a 3-trustee threshold key (e.g. `2-of-3`: *Management + DPO/Legal + Worker Representative*). Senders automatically wrap the message's ephemeral symmetric key to both the recipient's `X-Wing` key and the 3-trustee key, and **both sender and recipient UIs display a permanent compliance badge**. Silent escrow is cryptographically impossible.
+- **Organization Root (`K_org_root`):** Founded browser-side via `/org` or offline via `fsmp-org init` (`POST /api/v1/ledger/org-claim`, higher PoW difficulty `FSMP_POW_BITS + 2`), anchored in `kt_log`, and backed up as an `Argon2id`-encrypted `.fsmp-org` + 5 `.fsmp-share` files (`3-of-5`). Because relays only verify public certificates, an org administrator possessing `K_org_root` can provision redundant relays (`fsmp2.example.com`) or recover an entire organization domain elsewhere at any time.
+- **Bounded Employee Delegations (`cert2:` & `invite2:`):**
+  - `cert2:<maxEpoch>:<expiresAtMs>:<sigHex>` (direct issuance) and `invite2:<invitePkHex>:<maxEpoch>:<expiresAtMs>:<grantSigHex>:<bindSigHex>` (zero-knowledge collaborator onboarding) bind expiration timestamps and maximum epoch ceilings directly into the `K_org_root` signature. Relays enforce expiration unconditionally on renewals and rotations.
+- **Explicit Mailbox Revocation (`FSMP-ORG-REVOKE-v1`):** Admins can revoke a compromised or offboarded mailbox (`POST /api/v1/ledger/org-revoke` via `fsmp-org revoke` or `/org`), which evicts active claims `< minValidEpoch` or matching the revoked key, records an immutable `kt_log` revocation entry, and blocks future `cert2:`/`invite2:` reuse below `minValidEpoch`.
+- **Org-Level Governance Models:**
+  - **Model A (Default):** Strictly employee/role keypair decryption only (`policyTag: "model-a"`).
+  - **Model B (`policyTag: "model-b:<threshold>-of-3:<escrow_xwing_pk_hex>"`):** Org-level threshold escrow key derived from the org's declared escrow trustees; sending clients wrap the message's `content_key` to both recipient and escrow keys and surface a mandatory compliance badge (`compliance_audited = true`).
 
 ---
 
-## 6. Offline Shamir Recovery & Legacy SMTP Bridge
+## 6. Offline Shamir Recovery & Multi-Account Local Bridge
 
-- **Verifiable Shamir Secret Sharing (`fsmp-recovery`):** Splits the 256-bit Master Seed into `N` shares with threshold `M` over `GF(2^8)` alongside a `BLAKE3` commitment and per-share authentication tag. The same engine powers both personal `3-of-5` offline account/CRDT snapshot recovery and `2-of-3` corporate Model B trustee recovery.
-- **Bidirectional Legacy SMTP Bridge:** Translates between `FSMP` and traditional `SMTP` (`SPF/DKIM/DMARC/MTA-STS`), stripping internal CRDT/HLC metadata outbound, sanitizing HTML tracking pixels inbound, and enforcing a mandatory **amber Trust-Downgrade indicator** in clients whenever traffic crosses legacy `SMTP`.
+- **Unified `3-of-5` Shamir Kit (`fsmp-shamir-share-v2`):** Splits the 256-bit Master Seed for either personal (`p:`) or organizational (`o:` / `K_org_root`) recovery over `GF(2^8)` with `BLAKE3` commitment & per-share MAC (`crates/fsmp-recovery`). Legacy `.fsmp-usb-recovery` files remain supported for restore.
+- **Multi-Account Authenticated `fsmpd` Bridge:** A single `fsmpd` instance hosts multiple `p:` and `o:` accounts concurrently via `accounts.json`, isolating their encrypted mailbox state subdirectories while multiplexing `127.0.0.1:1143` (`IMAP`) and `127.0.0.1:1025` (`SMTP`). Every account has a CSPRNG `localPassword`, `SMTP` enforces `MAIL FROM` ownership against the authenticated user, and HTTP `:7780` enforces `FSMP_ADMIN_TOKEN` + `Host`/`Origin`/`Sec-Fetch-Site` validation.
 
 ---
 
-## 7. Client Adoption Strategy & Multi-Language Implementation
+## 7. Multi-Language Verification & Android Loopback APK
 
-1. **Multi-Language Standard Proof (Node.js + Rust):**
-   - `server-node/`: Lightweight **Node.js 22** public Seed + PoW Name Ledger + Blind Zero-Knowledge Relay (`HTTP` + `WebSocket`), ready to deploy on VPS hosts such as `fsmp.narrasite.com`.
-   - `crates/*` + `bins/fsmpd`: **Rust** protocol core (`fsmp-identity`, `fsmp-wire`, `fsmp-crdt`, `fsmp-recovery`) and local daemon (`fsmpd`).
-2. **Immediate Compatibility with Existing Clients (Thunderbird Desktop & Android):**
-   - `fsmpd` exposes a loopback `IMAP (:1143)` / `SMTP (:1025)` bridge on `127.0.0.1`, mapping Thunderbird-valid addresses seamlessly:
-     - `alice@p.fsmp` / `caio.vela42@p.fsmp` → native `p:alice` / `p:caio#vela42`
-     - `bob@acme.o.fsmp` → native `o:bob@acme`
-     - `user@gmail.com` / `.it` → Legacy SMTP Bridge
-   - Every IMAP action (`\Seen`, `\Flagged`, `\Deleted`) translates directly into encrypted P2P CRDT operations.
-3. **Embedded Native Web Dashboard (`127.0.0.1:7780`) & Roadmap to Mobile `.apk`:**
-   - Exposes native `FSMP` features not present in Thunderbird (PoW claiming, `PEC` vs `Deniable` toggle, Shamir 3-share split/recover, `Right-to-Shred`, live CRDT inspection).
-   - **Milestone 2:** Package `fsmpd` inside **Tauri v2** to ship one-tap `FSMP-Mail.apk` for Android (with `FLAG_SECURE` screen protection) and automated sovereign mirrors on self-hosted **Forgejo** (e.g., Raspberry Pi release vault).
+- **Rust Core & Daemon:** `crates/*` + `bins/fsmpd` (cross-compiled to `aarch64-linux-android` `libfsmpd.so` inside `FSMP-Bridge-v0.7.0.apk`).
+- **Node.js 22+ Seed & Blind Relay:** `server-node/` (`node:sqlite` WAL + WebSocket + `/org` portal).
+- **Web / JavaScript Crypto Core:** `android-app/web/` (`@noble/curves`, `@noble/post-quantum`, `@noble/ciphers`, `@noble/hashes` with cross-language interop tests verifying byte-for-byte parity with Rust).
+
+---
+
+## 8. Threat Model & Security Boundaries (`v0.7.0`)
+
+| Threat Actor | Mitigation in `v0.7.0` | Residual Gap / Future Work |
+| :--- | :--- | :--- |
+| **Passive Wire Sniffer / HNDL Collector** | IETF `X-Wing` (`X25519 + ML-KEM-768`), PQXDH OTKs, `4096 B` `FSMP02` frames, `256 KiB` `PADMÉ` chunks | Long-term `Ed25519` handshake/claim auth remains classical until `ML-DSA` hybrid certs ship |
+| **Compromised / Malicious Blind Relay** | AEAD hides `FrameKind` & inner len; `FSMP-RELAY-AUTH-v2` prevents queue spoofing/draining; RFC 6962 `kt_log` + client `STH` consistency pinning prevents silent key equivocation; `SignedDeliveryReceipt` prevents fake relay delivery claims | First-seen TOFU relay bias if all relays collude before cross-relay witness co-signing |
+| **Global Passive Adversary (ISP/IXP timing)** | Fixed frame size (`4096 B`), decoupled blob chunks, direct P2P when online | No multi-hop Sphinx/Nym mixnet latency in `v0.7.0`; simultaneous endpoint packet timing correlation remains possible |
+| **Spammer / Queue-Flooding Attacker** | Separate `priority` / `pow` lanes, `FSMP-STAMP-v1` micro-PoW, single-use Blind Contact Passes, `Requests` triage, per-uploader blob quotas | High-compute botnets solving PoW can still reach `Folder::Requests` (bounded by `FSMP_MAX_POW_FRAMES_PER_MAILBOX`) |
+| **Malicious Local Browser / Process** | Loopback `127.0.0.1` binding, Host DNS-rebinding & Origin/Sec-Fetch-Site guards, Bearer `FSMP_ADMIN_TOKEN`, per-account IMAP/SMTP passwords | Same-user malware with filesystem read permissions can read `accounts.json` / `.config` until hardware enclave/keystore sealing is added |
+
+---
+
+## 9. Positioning vs. State-Regulated Certified Mail Systems
+
+National certified email systems rely on legally accredited Certification Authorities / Qualified Trust Service Providers (and statutory qualified timestamps) to establish legal presumption in court. **FSMP `v0.7.0` is an open cryptographic protocol, not an accredited CA.** However, FSMP already delivers ~90% of the technical evidence layer with end-to-end properties legacy certified mail lacks:
+- **`SignedNonRepudiable` origin proofs** bound to canonical `FSMP-ENVELOPE-DIGEST-v2` (including `plaintext_blake3` attachment digests, preventing post-hoc attachment substitution).
+- **Endpoint `SignedDeliveryReceipt`** issued exclusively by the recipient's bridge after real AEAD decryption—proving the message was actually decrypted on the recipient's device, not merely accepted by an intermediate mail server.
+- **Extensible `IdentityAttestation` hooks** inside the signed envelope digest so external institutional CAs, national eID providers, or qualified timestamping authorities can bind legal identity assertions when regulated compliance is desired.

@@ -10,21 +10,27 @@ use fips203::{
     traits::{KeyGen, SerDes},
 };
 use fsmp_crdt::{
-    CrdtMutation, EncryptedCrdtOp, Folder, MailboxCrdtEngine, StoredAttachmentMeta, StoredMessage,
+    CrdtMutation, DeviceGrant, EncryptedCrdtOp, Folder, MailboxCrdtEngine, StoredAttachmentMeta,
+    StoredMessage, SyncedPrekeySeed,
 };
 use fsmp_identity::{
-    derive_mnemonic_tag, parse_bridge_recipient, sign_org_delegation_cert, verify_merkle_proof,
-    EnterprisePolicy, FsmpAddress, InclusionProof, NameClaim, OrgRootClaim, RouteTarget,
+    derive_mnemonic_tag, parse_bridge_recipient, sign_org_delegation_cert_v2,
+    verify_kt_consistency_proof, verify_kt_inclusion_proof, verify_kt_sth, verify_merkle_proof,
+    EnterprisePolicy, FsmpAddress, InclusionProof, KtInclusionProof, NameClaim, OrgRootClaim,
+    RouteTarget, SignedTreeHead,
 };
 use fsmp_recovery::{split_secret, VerifiableShare};
 use fsmp_wire::{
-    mine_blob_stamp, open_envelope, pack_fixed_frame, seal_envelope, unpack_fixed_frame,
-    AuthMode, EnvelopeContent, FrameKind, XWingKeyPair, FRAME_SIZE, MAX_INLINE_CIPHERTEXT,
-    MAX_TOTAL_ATTACHMENT_BYTES,
+    blake3_hash, compute_content_digest, derive_org_escrow_xwing, generate_xwing_seed96,
+    mine_blob_stamp, open_asymmetric_frame_any_key, pack_cover_frame, pack_crdt_frame,
+    seal_envelope_with_kind, sign_delivery_receipt, sign_prekey_record, sign_relay_auth,
+    unpack_crdt_frame, verify_prekey_record, verify_sender_claim_binding, xwing_from_seed96,
+    AuthMode, EnvelopeContent, FrameKind, PrekeyPublicRecord, WireError, XWingKeyPair,
+    CRDT_MAX_CBOR, FRAME_SIZE, MAX_TOTAL_ATTACHMENT_BYTES,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{RwLock, Semaphore};
@@ -70,6 +76,7 @@ pub struct DaemonConfig {
     pub claim_pow_bits: u32,
     pub stamp_pow_bits: u32,
     pub org_policy_mode: String,
+    #[allow(dead_code)]
     pub http_addr: String,
     pub imap_addr: String,
     pub smtp_addr: String,
@@ -78,6 +85,9 @@ pub struct DaemonConfig {
     pub org_root_seed: Option<[u8; 32]>,
     pub claim_epoch: u64,
     pub local_password: Option<String>,
+    pub p2p_blobs_dir: PathBuf,
+    pub direct_endpoint: Option<String>,
+    pub default_inbound_policy: String,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +104,15 @@ pub struct CachedVerifiedClaim {
     pub verified_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedRelaySth {
+    pub relay_kt_pk_hex: String,
+    pub tree_size: u64,
+    pub root_hex: String,
+    pub timestamp_ms: u64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayClaimResponse {
@@ -101,6 +120,10 @@ struct RelayClaimResponse {
     status: String,
     claim_hash_hex: String,
     proof: InclusionProof,
+    #[serde(default)]
+    sth: Option<SignedTreeHead>,
+    #[serde(default)]
+    kt_proof: Option<KtInclusionProof>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,12 +132,31 @@ struct RelayBucketEntry {
     claim: NameClaim,
     claim_hash_hex: String,
     proof: InclusionProof,
+    #[serde(default)]
+    kt_proof: Option<KtInclusionProof>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayBucketResponse {
+    #[serde(default)]
+    sth: Option<SignedTreeHead>,
     entries: Vec<RelayBucketEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayKtConsistencyResponse {
+    proof: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayPrekeyFetchResponse {
+    #[serde(default)]
+    prekey: Option<PrekeyPublicRecord>,
+    #[serde(default)]
+    signed_fallback: Option<PrekeyPublicRecord>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,9 +168,14 @@ struct RelayPeersResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayPullFrame {
+    #[serde(default)]
+    seq: Option<u64>,
+    #[serde(default)]
+    live_token: Option<String>,
+    #[serde(default)]
+    lane: Option<String>,
     #[allow(dead_code)]
-    seq: u64,
-    #[allow(dead_code)]
+    #[serde(default)]
     frame_kind: u8,
     data_base64: String,
 }
@@ -136,14 +183,85 @@ struct RelayPullFrame {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayPullResponse {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
     next_cursor: u64,
     frames: Vec<RelayPullFrame>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayPresenceResponse {
+    #[allow(dead_code)]
+    online: bool,
+    #[serde(default)]
+    direct_endpoint: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    live_relay_ready: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestOutcome {
+    IngestedNew,
+    HandledNoOp,
+    Undecryptable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalPrekeyEntry {
+    pub prekey_id: u32,
+    pub kind: String,
+    pub x25519_sk: [u8; 32],
+    #[serde(default)]
+    pub ml_d: [u8; 32],
+    #[serde(default)]
+    pub ml_z: [u8; 32],
+    pub x25519_pk: [u8; 32],
+    pub mlkem_dk: Vec<u8>,
+    pub mlkem_ek: Vec<u8>,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+    #[serde(default)]
+    pub published: bool,
+}
+
+impl LocalPrekeyEntry {
+    fn to_xwing_kp(&self) -> Result<XWingKeyPair, WireError> {
+        XWingKeyPair::from_bytes(self.x25519_sk, self.mlkem_dk.clone(), self.mlkem_ek.clone())
+    }
+
+    fn to_synced_seed(&self) -> SyncedPrekeySeed {
+        SyncedPrekeySeed {
+            prekey_id: self.prekey_id,
+            kind: self.kind.clone(),
+            x25519_sk: self.x25519_sk,
+            ml_d: self.ml_d,
+            ml_z: self.ml_z,
+            created_at_ms: self.created_at_ms,
+            expires_at_ms: self.expires_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalPrekeyVault {
+    pub next_prekey_id: u32,
+    #[serde(default)]
+    pub signed_prekeys: Vec<LocalPrekeyEntry>,
+    #[serde(default)]
+    pub one_time_prekeys: Vec<LocalPrekeyEntry>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedDevice {
     device_id: [u8; 8],
     device_sk: [u8; 32],
+    #[serde(default)]
+    created_at_ms: Option<u64>,
+    #[serde(default)]
+    grant: Option<DeviceGrant>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -158,9 +276,15 @@ struct PersistedSyncState {
     crdt_cursors_by_relay: HashMap<String, u64>,
     #[serde(default)]
     verified_claims: HashMap<String, CachedVerifiedClaim>,
+    #[serde(default)]
+    pinned_relay_sths: HashMap<String, PinnedRelaySth>,
     crdt: MailboxCrdtEngine,
     #[serde(default)]
     legacy_outbox: Vec<LegacyOutboxItem>,
+    #[serde(default)]
+    inbound_policy: Option<String>,
+    #[serde(default)]
+    issued_pass_commitments: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,9 +301,11 @@ pub struct AppState {
     pub master_sk: SigningKey,
     pub xwing_kp: XWingKeyPair,
     pub policy: EnterprisePolicy,
+    #[allow(dead_code)]
     pub model_b_trustee_shares: Vec<VerifiableShare>,
     pub sync_key: [u8; 32],
     pub mailbox_tag: [u8; 32],
+    pub crdt_auth_sk: SigningKey,
     pub crdt_sync_tag: [u8; 32],
     pub device_id: [u8; 8],
     pub device_sk: SigningKey,
@@ -188,9 +314,14 @@ pub struct AppState {
     pub crdt: RwLock<MailboxCrdtEngine>,
     pub known_relays: RwLock<Vec<String>>,
     pub verified_claims: RwLock<HashMap<String, CachedVerifiedClaim>>,
+    pub pinned_relay_sths: RwLock<HashMap<String, PinnedRelaySth>>,
+    pub prekeys: RwLock<LocalPrekeyVault>,
     pub mail_cursors: RwLock<HashMap<String, u64>>,
     pub crdt_cursors: RwLock<HashMap<String, u64>>,
+    pub undecryptable_polls: RwLock<HashMap<(String, u64), u8>>,
     pub contact_passes: RwLock<HashMap<String, Vec<[u8; 32]>>>,
+    pub issued_pass_commitments: RwLock<HashSet<String>>,
+    pub inbound_policy: RwLock<String>,
     pub legacy_outbox: RwLock<Vec<LegacyOutboxItem>>,
     pub identity_error: RwLock<Option<String>>,
 }
@@ -214,33 +345,57 @@ impl AppState {
             b"FSMP-MBOX-TAG-v1",
             &master_sk.verifying_key().to_bytes(),
         );
-        let crdt_sync_tag = derive_key(b"FSMP-CRDT-TAG-v1", &sync_key);
+        let crdt_auth_sk_bytes = derive_key(b"FSMP-CRDT-AUTH-SK-v2", &sync_key);
+        let crdt_auth_sk = SigningKey::from_bytes(&crdt_auth_sk_bytes);
+        let crdt_sync_tag = derive_key(
+            b"FSMP-MBOX-TAG-v1",
+            &crdt_auth_sk.verifying_key().to_bytes(),
+        );
         let mnemonic_tag = derive_mnemonic_tag(&master_sk.verifying_key().to_bytes());
 
-        let (policy, model_b_trustee_shares) = if config.org_policy_mode == "model-b" {
-            let escrow_seed = derive_key(b"FSMP-MODEL-B-ESCROW", &config.self_sync_seed);
-            let ex_sk = XStaticSecret::from(derive_key(b"FSMP-ESCROW-X", &escrow_seed));
-            let ex_pk = XPublicKey::from(&ex_sk);
-            let (e_ek, _) = ml_kem_768::KG::keygen_from_seed(
-                derive_key(b"FSMP-ESCROW-MLD", &escrow_seed),
-                derive_key(b"FSMP-ESCROW-MLZ", &escrow_seed),
-            );
-            let shares = split_secret(&escrow_seed, 2, 3)?;
-            (
-                EnterprisePolicy::ModelBThresholdEscrow {
-                    threshold: 2,
-                    total: 3,
-                    escrow_x25519_pk_hex: hex::encode(ex_pk.to_bytes()),
-                    escrow_mlkem768_pk_hex: hex::encode(e_ek.into_bytes()),
-                },
-                shares,
-            )
+        let (policy, model_b_trustee_shares) = if let Ok(explicit_pol) =
+            EnterprisePolicy::from_policy_tag(&config.org_policy_mode)
+        {
+            (explicit_pol, vec![])
+        } else if config.org_policy_mode == "model-b" {
+            if let Some(root_seed) = config.org_root_seed {
+                let (escrow_seed, kp) = derive_org_escrow_xwing(&root_seed)?;
+                let shares = split_secret(&escrow_seed, 3, 5)?;
+                (
+                    EnterprisePolicy::ModelBThresholdEscrow {
+                        threshold: 3,
+                        total: 5,
+                        escrow_x25519_pk_hex: hex::encode(kp.x25519_pk),
+                        escrow_mlkem768_pk_hex: hex::encode(kp.mlkem_ek),
+                    },
+                    shares,
+                )
+            } else {
+                let escrow_seed = derive_key(b"FSMP-MODEL-B-ESCROW", &config.self_sync_seed);
+                let ex_sk = XStaticSecret::from(derive_key(b"FSMP-ESCROW-X", &escrow_seed));
+                let ex_pk = XPublicKey::from(&ex_sk);
+                let (e_ek, _) = ml_kem_768::KG::keygen_from_seed(
+                    derive_key(b"FSMP-ESCROW-MLD", &escrow_seed),
+                    derive_key(b"FSMP-ESCROW-MLZ", &escrow_seed),
+                );
+                let shares = split_secret(&escrow_seed, 2, 3)?;
+                (
+                    EnterprisePolicy::ModelBThresholdEscrow {
+                        threshold: 2,
+                        total: 3,
+                        escrow_x25519_pk_hex: hex::encode(ex_pk.to_bytes()),
+                        escrow_mlkem768_pk_hex: hex::encode(e_ek.into_bytes()),
+                    },
+                    shares,
+                )
+            }
         } else {
             (EnterprisePolicy::ModelAPureZk, vec![])
         };
 
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let device_path = config.data_dir.join("device.json");
-        let persisted_dev: PersistedDevice = if device_path.exists() {
+        let mut persisted_dev: PersistedDevice = if device_path.exists() {
             serde_json::from_slice(&std::fs::read(&device_path)?)?
         } else {
             let mut rng = rand::thread_rng();
@@ -248,16 +403,36 @@ impl AppState {
             let mut device_sk = [0u8; 32];
             rng.fill_bytes(&mut device_id);
             rng.fill_bytes(&mut device_sk);
-            let d = PersistedDevice {
+            PersistedDevice {
                 device_id,
                 device_sk,
-            };
-            std::fs::write(&device_path, serde_json::to_vec_pretty(&d)?)?;
-            d
+                created_at_ms: Some(now_ms),
+                grant: None,
+            }
         };
+        let dev_signing = SigningKey::from_bytes(&persisted_dev.device_sk);
+        let dev_pk_bytes = dev_signing.verifying_key().to_bytes();
+        let master_pk_bytes = master_sk.verifying_key().to_bytes();
+        let needs_grant = persisted_dev
+            .grant
+            .as_ref()
+            .is_none_or(|g| g.verify(&master_pk_bytes, now_ms).is_err() || g.device_pk != dev_pk_bytes);
+        if needs_grant || !device_path.exists() {
+            let issued_at = persisted_dev.created_at_ms.unwrap_or(now_ms);
+            persisted_dev.created_at_ms = Some(issued_at);
+            persisted_dev.grant = Some(DeviceGrant::sign(
+                &master_sk,
+                persisted_dev.device_id,
+                dev_pk_bytes,
+                format!("fsmpd-{}", hex::encode(&persisted_dev.device_id[..4])),
+                issued_at,
+                0,
+            ));
+            std::fs::write(&device_path, serde_json::to_vec_pretty(&persisted_dev)?)?;
+        }
+        let local_grant = persisted_dev.grant.clone().unwrap();
 
         let state_path = config.data_dir.join("mailbox.json");
-        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let mut persisted_state: PersistedSyncState = if state_path.exists() {
             serde_json::from_slice(&std::fs::read(&state_path)?)?
         } else {
@@ -267,10 +442,37 @@ impl AppState {
                 mail_cursors_by_relay: HashMap::new(),
                 crdt_cursors_by_relay: HashMap::new(),
                 verified_claims: HashMap::new(),
+                pinned_relay_sths: HashMap::new(),
                 crdt: MailboxCrdtEngine::new(persisted_dev.device_id, now_ms),
                 legacy_outbox: Vec::new(),
+                inbound_policy: Some(config.default_inbound_policy.clone()),
+                issued_pass_commitments: HashSet::new(),
             }
         };
+        persisted_state
+            .crdt
+            .configure_master_auth(master_pk_bytes, local_grant);
+        let prekeys_path = config.data_dir.join("prekeys.json");
+        let prekey_vault: LocalPrekeyVault = if prekeys_path.exists() {
+            serde_json::from_slice(&std::fs::read(&prekeys_path)?).unwrap_or_else(|_| {
+                LocalPrekeyVault {
+                    next_prekey_id: 1,
+                    signed_prekeys: Vec::new(),
+                    one_time_prekeys: Vec::new(),
+                }
+            })
+        } else {
+            LocalPrekeyVault {
+                next_prekey_id: 1,
+                signed_prekeys: Vec::new(),
+                one_time_prekeys: Vec::new(),
+            }
+        };
+        let inbound_policy = persisted_state
+            .inbound_policy
+            .clone()
+            .unwrap_or_else(|| config.default_inbound_policy.clone());
+        let issued_pass_commitments = persisted_state.issued_pass_commitments.clone();
 
         // Migrate single-relay cursors seamlessly without re-pulling old frames
         if let Some(primary) = config.relay_urls.first() {
@@ -316,6 +518,7 @@ impl AppState {
             model_b_trustee_shares,
             sync_key,
             mailbox_tag,
+            crdt_auth_sk,
             crdt_sync_tag,
             device_id: persisted_dev.device_id,
             device_sk: SigningKey::from_bytes(&persisted_dev.device_sk),
@@ -324,9 +527,14 @@ impl AppState {
             crdt: RwLock::new(persisted_state.crdt),
             known_relays: RwLock::new(initial_relays),
             verified_claims: RwLock::new(persisted_state.verified_claims),
+            pinned_relay_sths: RwLock::new(persisted_state.pinned_relay_sths),
+            prekeys: RwLock::new(prekey_vault),
             mail_cursors: RwLock::new(persisted_state.mail_cursors_by_relay),
             crdt_cursors: RwLock::new(persisted_state.crdt_cursors_by_relay),
+            undecryptable_polls: RwLock::new(HashMap::new()),
             contact_passes: RwLock::new(HashMap::new()),
+            issued_pass_commitments: RwLock::new(issued_pass_commitments),
+            inbound_policy: RwLock::new(inbound_policy),
             legacy_outbox: RwLock::new(persisted_state.legacy_outbox),
             identity_error: RwLock::new(None),
         });
@@ -343,7 +551,10 @@ impl AppState {
         let mail_cursors_by_relay = self.mail_cursors.read().await.clone();
         let crdt_cursors_by_relay = self.crdt_cursors.read().await.clone();
         let verified_claims = self.verified_claims.read().await.clone();
+        let pinned_relay_sths = self.pinned_relay_sths.read().await.clone();
         let legacy_outbox = self.legacy_outbox.read().await.clone();
+        let inbound_policy = self.inbound_policy.read().await.clone();
+        let issued_pass_commitments = self.issued_pass_commitments.read().await.clone();
         let primary_mail = self
             .config
             .relay_urls
@@ -363,8 +574,11 @@ impl AppState {
             mail_cursors_by_relay,
             crdt_cursors_by_relay,
             verified_claims,
+            pinned_relay_sths,
             crdt,
             legacy_outbox,
+            inbound_policy: Some(inbound_policy),
+            issued_pass_commitments,
         };
         if let Ok(bytes) = serde_json::to_vec(&snapshot) {
             let tmp = self.config.data_dir.join("mailbox.json.tmp");
@@ -398,14 +612,17 @@ impl AppState {
             if let Some(root_seed) = self.config.org_root_seed {
                 let root_sk = SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &root_seed));
                 let org_pow = self.config.claim_pow_bits.saturating_add(2);
-                match OrgRootClaim::mine_and_sign(org, &root_sk, "model-a", 1, org_pow) {
+                let default_org_policy = self.policy.to_policy_tag();
+                match OrgRootClaim::mine_and_sign(org, &root_sk, &default_org_policy, 1, org_pow) {
                     Ok(oc) => {
                         pending_org_claim = Some(oc);
-                        if let Ok((rpk, rsig)) = sign_org_delegation_cert(
+                        if let Ok((rpk, rsig)) = sign_org_delegation_cert_v2(
                             &root_sk,
                             &self.config.address,
                             &claim.ed25519_pk_hex,
                             &claim.policy_tag,
+                            claim.epoch,
+                            0,
                         ) {
                             claim = claim.with_org_cert(rpk, rsig);
                         }
@@ -442,6 +659,12 @@ impl AppState {
                             .is_ok()
                             {
                                 *self.merkle_root.write().await = Some(body.proof.root_hex);
+                                if let Some(ref sth) = body.sth {
+                                    let _ = self.verify_and_pin_relay_sth(relay_url, sth).await;
+                                    if let Some(ref ktp) = body.kt_proof {
+                                        let _ = verify_kt_inclusion_proof(ktp, sth);
+                                    }
+                                }
                                 registered_any = true;
                             }
                         }
@@ -467,6 +690,7 @@ impl AppState {
             }
             if registered_any {
                 *self.identity_error.write().await = None;
+                self.announce_presence_once().await;
                 info!(
                     "Registered {} on PoW ledger (mnemonic tag #{}, relays={})",
                     self.config.address,
@@ -514,8 +738,371 @@ impl AppState {
         }
     }
 
+    pub async fn verify_and_pin_relay_sth(
+        &self,
+        relay: &str,
+        sth: &SignedTreeHead,
+    ) -> Result<(), String> {
+        verify_kt_sth(sth).map_err(|e| format!("KT STH invalid for {relay}: {e}"))?;
+        let existing = { self.pinned_relay_sths.read().await.get(relay).cloned() };
+        if let Some(pin) = existing {
+            if !pin.relay_kt_pk_hex.eq_ignore_ascii_case(&sth.relay_kt_pk_hex) {
+                let msg = format!(
+                    "SECURITY: KT relay signing key changed on {relay} (pinned {}, got {})",
+                    pin.relay_kt_pk_hex, sth.relay_kt_pk_hex
+                );
+                warn!("FSMP_ALERT: {msg}");
+                return Err(msg);
+            }
+            if sth.tree_size < pin.tree_size {
+                let msg = format!(
+                    "SECURITY: KT tree size rollback detected on {relay} ({} -> {})",
+                    pin.tree_size, sth.tree_size
+                );
+                warn!("FSMP_ALERT: {msg}");
+                return Err(msg);
+            }
+            if sth.tree_size == pin.tree_size {
+                if !pin.root_hex.eq_ignore_ascii_case(&sth.root_hex) {
+                    let msg = format!("SECURITY: KT split-view root mismatch detected on {relay}");
+                    warn!("FSMP_ALERT: {msg}");
+                    return Err(msg);
+                }
+                return Ok(());
+            }
+            let cons_url = format!(
+                "{relay}/api/v1/kt/consistency?from={}&to={}",
+                pin.tree_size, sth.tree_size
+            );
+            let resp = self
+                .http
+                .get(&cons_url)
+                .send()
+                .await
+                .map_err(|e| format!("KT consistency fetch failed ({relay}): {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("KT consistency HTTP {}", resp.status()));
+            }
+            let cons: RelayKtConsistencyResponse = resp
+                .json()
+                .await
+                .map_err(|e| format!("invalid KT consistency json ({relay}): {e}"))?;
+            verify_kt_consistency_proof(
+                pin.tree_size,
+                sth.tree_size,
+                &pin.root_hex,
+                &sth.root_hex,
+                &cons.proof,
+            )
+            .map_err(|e| {
+                let msg = format!("SECURITY: KT consistency proof failed on {relay}: {e}");
+                warn!("FSMP_ALERT: {msg}");
+                msg
+            })?;
+        }
+
+        self.pinned_relay_sths.write().await.insert(
+            relay.to_string(),
+            PinnedRelaySth {
+                relay_kt_pk_hex: sth.relay_kt_pk_hex.to_ascii_lowercase(),
+                tree_size: sth.tree_size,
+                root_hex: sth.root_hex.to_ascii_lowercase(),
+                timestamp_ms: sth.timestamp_ms,
+            },
+        );
+        self.persist_state().await;
+        Ok(())
+    }
+
+    fn persist_prekeys_vault(&self, vault: &LocalPrekeyVault) {
+        let dst = self.config.data_dir.join("prekeys.json");
+        let tmp = self.config.data_dir.join("prekeys.json.tmp");
+        if let Ok(bytes) = serde_json::to_vec_pretty(vault) {
+            if std::fs::write(&tmp, bytes).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, &dst);
+            }
+        }
+    }
+
+    pub async fn active_one_time_prekeys_count(&self) -> usize {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let mut ids = HashSet::new();
+        let consumed: HashSet<u32> = {
+            let crdt = self.crdt.read().await;
+            for pk in crdt.active_prekeys.values() {
+                if pk.kind == "one-time"
+                    && pk.expires_at_ms > now_ms
+                    && !crdt.consumed_prekey_ids.contains(&pk.prekey_id)
+                {
+                    ids.insert(pk.prekey_id);
+                }
+            }
+            crdt.consumed_prekey_ids.clone()
+        };
+        let vault = self.prekeys.read().await;
+        for pk in &vault.one_time_prekeys {
+            if pk.expires_at_ms > now_ms && !consumed.contains(&pk.prekey_id) {
+                ids.insert(pk.prekey_id);
+            }
+        }
+        ids.len()
+    }
+
+    pub async fn ensure_and_publish_prekeys(&self) {
+        self.poll_crdt_queue().await;
+
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let seven_days_ms = 7 * 86_400_000u64;
+        let fourteen_days_ms = 14 * 86_400_000u64;
+        let thirty_days_ms = 30 * 86_400_000u64;
+        let dev_prefix = (u16::from_be_bytes([self.device_id[0], self.device_id[1]]) as u32).max(1);
+
+        let (union_has_fresh_signed, union_otk_count, consumed_ids) = {
+            let crdt = self.crdt.read().await;
+            let vault = self.prekeys.read().await;
+            let mut has_signed = vault.signed_prekeys.iter().any(|k| {
+                k.expires_at_ms > now_ms + 86_400_000 && !crdt.consumed_prekey_ids.contains(&k.prekey_id)
+            });
+            let mut otk_ids = HashSet::new();
+            for k in &vault.one_time_prekeys {
+                if k.expires_at_ms > now_ms && !crdt.consumed_prekey_ids.contains(&k.prekey_id) {
+                    otk_ids.insert(k.prekey_id);
+                }
+            }
+            for k in crdt.active_prekeys.values() {
+                if crdt.consumed_prekey_ids.contains(&k.prekey_id) {
+                    continue;
+                }
+                if k.kind == "signed" && k.expires_at_ms > now_ms + 86_400_000 {
+                    has_signed = true;
+                } else if k.kind == "one-time" && k.expires_at_ms > now_ms {
+                    otk_ids.insert(k.prekey_id);
+                }
+            }
+            (has_signed, otk_ids.len(), crdt.consumed_prekey_ids.clone())
+        };
+
+        let (new_synced_seeds, signed_rec, otk_recs) = {
+            let mut vault = self.prekeys.write().await;
+            if vault.next_prekey_id == 0 {
+                vault.next_prekey_id = 1;
+            }
+            vault.signed_prekeys.retain(|k| {
+                k.expires_at_ms.saturating_add(seven_days_ms) > now_ms
+                    && !consumed_ids.contains(&k.prekey_id)
+            });
+            vault
+                .one_time_prekeys
+                .retain(|k| k.expires_at_ms > now_ms && !consumed_ids.contains(&k.prekey_id));
+
+            let mut created_seeds = Vec::new();
+            let alloc_id = |next_seq: &mut u32| -> u32 {
+                let seq = (*next_seq & 0xFFFF).max(1);
+                *next_seq = (seq % 0xFFFF) + 1;
+                (dev_prefix << 16) | seq
+            };
+
+            if !union_has_fresh_signed {
+                let (x_sk, ml_d, ml_z) = generate_xwing_seed96();
+                if let Ok(kp) = xwing_from_seed96(x_sk, ml_d, ml_z) {
+                    let id = alloc_id(&mut vault.next_prekey_id);
+                    let entry = LocalPrekeyEntry {
+                        prekey_id: id,
+                        kind: "signed".to_string(),
+                        x25519_sk: kp.x25519_sk,
+                        ml_d,
+                        ml_z,
+                        x25519_pk: kp.x25519_pk,
+                        mlkem_dk: kp.mlkem_dk,
+                        mlkem_ek: kp.mlkem_ek,
+                        created_at_ms: now_ms,
+                        expires_at_ms: now_ms + fourteen_days_ms,
+                        published: false,
+                    };
+                    created_seeds.push(entry.to_synced_seed());
+                    vault.signed_prekeys.push(entry);
+                }
+            }
+
+            if union_otk_count < 8 {
+                let mut cur_total = union_otk_count;
+                while cur_total < 16 {
+                    let (x_sk, ml_d, ml_z) = generate_xwing_seed96();
+                    let Ok(kp) = xwing_from_seed96(x_sk, ml_d, ml_z) else {
+                        break;
+                    };
+                    let id = alloc_id(&mut vault.next_prekey_id);
+                    let entry = LocalPrekeyEntry {
+                        prekey_id: id,
+                        kind: "one-time".to_string(),
+                        x25519_sk: kp.x25519_sk,
+                        ml_d,
+                        ml_z,
+                        x25519_pk: kp.x25519_pk,
+                        mlkem_dk: kp.mlkem_dk,
+                        mlkem_ek: kp.mlkem_ek,
+                        created_at_ms: now_ms,
+                        expires_at_ms: now_ms + thirty_days_ms,
+                        published: false,
+                    };
+                    created_seeds.push(entry.to_synced_seed());
+                    vault.one_time_prekeys.push(entry);
+                    cur_total += 1;
+                }
+            }
+
+            let signed_unpublished = vault
+                .signed_prekeys
+                .iter()
+                .rfind(|k| !k.published && k.expires_at_ms > now_ms)
+                .and_then(|entry| {
+                    entry.to_xwing_kp().ok().map(|kp| {
+                        sign_prekey_record(
+                            &self.master_sk,
+                            &self.mailbox_tag,
+                            entry.prekey_id,
+                            "signed",
+                            &kp,
+                            entry.created_at_ms,
+                            entry.expires_at_ms,
+                        )
+                    })
+                });
+            let otk_unpublished: Vec<PrekeyPublicRecord> = vault
+                .one_time_prekeys
+                .iter()
+                .filter(|k| !k.published && k.expires_at_ms > now_ms)
+                .filter_map(|entry| {
+                    entry.to_xwing_kp().ok().map(|kp| {
+                        sign_prekey_record(
+                            &self.master_sk,
+                            &self.mailbox_tag,
+                            entry.prekey_id,
+                            "one-time",
+                            &kp,
+                            entry.created_at_ms,
+                            entry.expires_at_ms,
+                        )
+                    })
+                })
+                .collect();
+            self.persist_prekeys_vault(&vault);
+            (created_seeds, signed_unpublished, otk_unpublished)
+        };
+
+        if !new_synced_seeds.is_empty() {
+            let _ = self
+                .apply_and_broadcast_mutation(CrdtMutation::RegisterPrekeys {
+                    prekeys: new_synced_seeds,
+                })
+                .await;
+        }
+
+        if signed_rec.is_none() && otk_recs.is_empty() {
+            return;
+        }
+
+        let mut scope_parts = Vec::with_capacity(1 + otk_recs.len());
+        scope_parts.push(match &signed_rec {
+            Some(s) => format!("s:{}:{}", s.prekey_id, s.x25519_pk_hex),
+            None => "none".to_string(),
+        });
+        for k in &otk_recs {
+            scope_parts.push(format!("{}:{}", k.prekey_id, k.x25519_pk_hex));
+        }
+        let scope = hex::encode(blake3::hash(scope_parts.join(",").as_bytes()).as_bytes());
+        let tag_hex = hex::encode(self.mailbox_tag);
+        let relays = self.active_relays().await;
+        let body = serde_json::json!({
+            "mailboxTagHex": tag_hex,
+            "signedPrekey": signed_rec,
+            "oneTimePrekeys": otk_recs,
+        });
+
+        let mut any_published = false;
+        for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
+            let hdrs = Self::relay_auth_headers(&self.master_sk, "prekeys_publish", &tag_hex, &scope);
+            if let Ok(resp) = self
+                .http
+                .post(format!("{relay}/api/v1/prekeys/publish"))
+                .header(hdrs[0].0, &hdrs[0].1)
+                .header(hdrs[1].0, &hdrs[1].1)
+                .header(hdrs[2].0, &hdrs[2].1)
+                .json(&body)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    any_published = true;
+                }
+            }
+        }
+
+        if any_published {
+            let mut vault = self.prekeys.write().await;
+            if let Some(ref s) = signed_rec {
+                for entry in &mut vault.signed_prekeys {
+                    if entry.prekey_id == s.prekey_id {
+                        entry.published = true;
+                    }
+                }
+            }
+            let published_ids: HashSet<u32> = otk_recs.iter().map(|k| k.prekey_id).collect();
+            for entry in &mut vault.one_time_prekeys {
+                if published_ids.contains(&entry.prekey_id) {
+                    entry.published = true;
+                }
+            }
+            self.persist_prekeys_vault(&vault);
+        }
+    }
+
+    async fn fetch_verified_recipient_prekey(&self, claim: &NameClaim) -> Option<([u8; 32], Vec<u8>)> {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let relays = self.active_relays().await;
+        for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
+            let url = format!("{relay}/api/v1/prekeys/fetch/{}", claim.mailbox_tag_hex);
+            let Ok(Ok(resp)) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.http.get(&url).send(),
+            )
+            .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(bundle) = resp.json::<RelayPrekeyFetchResponse>().await else {
+                continue;
+            };
+            for candidate in [bundle.prekey, bundle.signed_fallback].into_iter().flatten() {
+                match verify_prekey_record(
+                    &candidate,
+                    &claim.mailbox_tag_hex,
+                    &claim.ed25519_pk_hex,
+                    now_ms,
+                ) {
+                    Ok(keys) => return Some(keys),
+                    Err(e) => {
+                        warn!(
+                            "SECURITY: Ignored invalid/unauthenticated prekey from {relay} for {}: {e}",
+                            claim.address
+                        );
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Resolves a recipient using 16-bit prefix-bucket k-anonymity + Merkle inclusion proof check
-    /// + Client-side Key Pinning cache across all known relays.
+    /// + KT STH consistency pinning + Client-side Key Pinning cache across all known relays.
     pub async fn resolve_k_anon(
         &self,
         target: &FsmpAddress,
@@ -548,6 +1135,12 @@ impl AppState {
                     continue;
                 }
             };
+            if let Some(ref sth) = bucket.sth {
+                if let Err(e) = self.verify_and_pin_relay_sth(&relay, sth).await {
+                    last_err = e;
+                    continue;
+                }
+            }
             any_relay_responded = true;
 
             let mut target_claim: Option<NameClaim> = None;
@@ -558,10 +1151,26 @@ impl AppState {
                     if entry.claim.verify(self.config.claim_pow_bits).is_err() {
                         continue;
                     }
+                    if entry.claim.address.starts_with("o:")
+                        && (entry.claim.org_root_pk_hex.is_none()
+                            || entry.claim.org_cert_sig_hex.is_none())
+                    {
+                        continue;
+                    }
                     if verify_merkle_proof(&entry.claim.address, &entry.claim_hash_hex, &entry.proof)
                         .is_err()
                     {
                         continue;
+                    }
+                    if let (Some(ref sth), Some(ref ktp)) = (&bucket.sth, &entry.kt_proof) {
+                        if verify_kt_inclusion_proof(ktp, sth).is_err()
+                            || !ktp
+                                .entry
+                                .claim_hash_hex
+                                .eq_ignore_ascii_case(&entry.claim_hash_hex)
+                        {
+                            continue;
+                        }
                     }
                     if let Some(existing) = cache.get(&entry.claim.address) {
                         if existing.claim.ed25519_pk_hex != entry.claim.ed25519_pk_hex {
@@ -671,6 +1280,11 @@ impl AppState {
         let relays = self.active_relays().await;
         let mut chunks = Vec::with_capacity(locators.len());
         for loc in locators {
+            let local_p2p = self.config.p2p_blobs_dir.join(format!("{loc}.bin"));
+            if let Ok(bytes) = std::fs::read(&local_p2p) {
+                chunks.push(bytes);
+                continue;
+            }
             let mut got: Option<Vec<u8>> = None;
             for relay in &relays {
                 let url = format!("{relay}/api/v1/blobs/{loc}");
@@ -693,11 +1307,16 @@ impl AppState {
 
     pub async fn load_attachment_bytes(&self, meta: &StoredAttachmentMeta) -> Result<Vec<u8>, String> {
         if let Some(cached) = self.read_local_attachment(&meta.k_blob) {
-            return Ok(cached);
+            if meta.plaintext_blake3 == [0u8; 32] || blake3_hash(&cached) == meta.plaintext_blake3 {
+                return Ok(cached);
+            }
         }
         let chunks = self.fetch_blob_chunks_any_relay(&meta.locators).await?;
         let plain = fsmp_wire::decrypt_blob_chunks(&meta.k_blob, &chunks)
             .map_err(|e| format!("blob decrypt failed: {e}"))?;
+        if meta.plaintext_blake3 != [0u8; 32] && blake3_hash(&plain) != meta.plaintext_blake3 {
+            return Err("attachment plaintext BLAKE3 integrity mismatch".to_string());
+        }
         let _ = self.save_local_attachment(&meta.k_blob, &plain);
         Ok(plain)
     }
@@ -815,6 +1434,282 @@ impl AppState {
         Ok(locators)
     }
 
+    fn relay_auth_headers(
+        sk: &SigningKey,
+        action: &str,
+        tag_hex: &str,
+        scope: &str,
+    ) -> [(&'static str, String); 3] {
+        let ts_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let (pk_hex, ts_str, sig_hex) = sign_relay_auth(sk, action, tag_hex, ts_ms, scope);
+        [
+            ("X-FSMP-Auth-Pk", pk_hex),
+            ("X-FSMP-Auth-Ts", ts_str),
+            ("X-FSMP-Auth-Sig", sig_hex),
+        ]
+    }
+
+    pub async fn consume_local_pass_commitment(&self, commit_hex: &str) -> bool {
+        let removed = self
+            .issued_pass_commitments
+            .write()
+            .await
+            .remove(&commit_hex.to_ascii_lowercase());
+        if removed {
+            self.persist_state().await;
+        }
+        removed
+    }
+
+    pub async fn ack_relay_mail(&self, relay: &str, seqs: &[u64], live_tokens: &[String]) {
+        if seqs.is_empty() && live_tokens.is_empty() {
+            return;
+        }
+        let mut sorted_seqs = seqs.to_vec();
+        sorted_seqs.sort_unstable();
+        sorted_seqs.dedup();
+        let seqs_csv: String = sorted_seqs
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let tokens_csv = live_tokens.join(",");
+        let scope = format!("{seqs_csv}|{tokens_csv}");
+        let tag_hex = hex::encode(self.mailbox_tag);
+        let hdrs = Self::relay_auth_headers(&self.master_sk, "relay_ack", &tag_hex, &scope);
+        let body = serde_json::json!({
+            "mailboxTagHex": tag_hex,
+            "seqs": sorted_seqs,
+            "liveTokens": live_tokens,
+        });
+        let _ = self
+            .http
+            .post(format!("{relay}/api/v1/relay/ack"))
+            .header(hdrs[0].0, &hdrs[0].1)
+            .header(hdrs[1].0, &hdrs[1].1)
+            .header(hdrs[2].0, &hdrs[2].1)
+            .json(&body)
+            .send()
+            .await;
+    }
+
+    pub async fn announce_presence_once(&self) {
+        let relays = self.active_relays().await;
+        let tag_hex = hex::encode(self.mailbox_tag);
+        let scope = self.config.direct_endpoint.as_deref().unwrap_or("");
+        for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
+            let hdrs = Self::relay_auth_headers(
+                &self.master_sk,
+                "presence_heartbeat",
+                &tag_hex,
+                scope,
+            );
+            let body = serde_json::json!({
+                "mailboxTagHex": tag_hex,
+                "directEndpoint": self.config.direct_endpoint,
+            });
+            let _ = self
+                .http
+                .post(format!("{relay}/api/v1/presence/heartbeat"))
+                .header(hdrs[0].0, &hdrs[0].1)
+                .header(hdrs[1].0, &hdrs[1].1)
+                .header(hdrs[2].0, &hdrs[2].1)
+                .json(&body)
+                .send()
+                .await;
+        }
+    }
+
+    async fn upload_blob_chunks_to_base_url(
+        &self,
+        base_url: &str,
+        chunks: &[([u8; 32], Vec<u8>)],
+        direct_p2p: bool,
+    ) -> Result<(), String> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let sem = Arc::new(Semaphore::new(BLOB_UPLOAD_CONCURRENCY));
+        let mut join_set = JoinSet::new();
+        let endpoint = if direct_p2p {
+            format!("{base_url}/fsmp/v1/direct-blob")
+        } else {
+            format!("{base_url}/api/v1/blobs")
+        };
+
+        for (loc, chunk) in chunks.iter() {
+            let http = self.http.clone();
+            let ep = endpoint.clone();
+            let nonce = mine_blob_stamp(loc, self.config.stamp_pow_bits);
+            let data = chunk.clone();
+            let sem_cloned = sem.clone();
+            join_set.spawn(async move {
+                let _permit = sem_cloned
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| format!("blob semaphore closed: {e}"))?;
+                let mut last_err = format!("blob upload failed ({ep})");
+                for attempt in 1..=BLOB_UPLOAD_MAX_ATTEMPTS {
+                    match http
+                        .post(&ep)
+                        .header("Content-Type", "application/octet-stream")
+                        .header("X-FSMP-Blob-Nonce", nonce.to_string())
+                        .body(data.clone())
+                        .send()
+                        .await
+                    {
+                        Ok(res) if res.status().is_success() => return Ok(()),
+                        Ok(res) => {
+                            let status = res.status();
+                            last_err = format!("blob upload rejected ({ep}): {status}");
+                            if is_transient_http_status(status) && attempt < BLOB_UPLOAD_MAX_ATTEMPTS {
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    300 * u64::from(attempt),
+                                ))
+                                .await;
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = format!("blob upload error ({ep}): {e}");
+                            if attempt < BLOB_UPLOAD_MAX_ATTEMPTS {
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    300 * u64::from(attempt),
+                                ))
+                                .await;
+                            }
+                        }
+                    }
+                }
+                Err(last_err)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            joined.map_err(|e| format!("blob upload task failed: {e}"))??;
+        }
+        Ok(())
+    }
+
+    async fn post_frame_single_url(
+        &self,
+        url: &str,
+        frame: &[u8; FRAME_SIZE],
+        fallback: Option<&[u8; FRAME_SIZE]>,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        let send_one = |f: &[u8; FRAME_SIZE]| {
+            self.http
+                .post(url)
+                .header("Content-Type", "application/octet-stream")
+                .body(f.to_vec())
+                .send()
+        };
+        let mut resp = send_one(frame).await.map_err(|e| format!("{url}: {e}"))?;
+        if resp.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
+            if let Some(fb) = fallback {
+                resp = send_one(fb).await.map_err(|e| format!("{url}: {e}"))?;
+            }
+        }
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            Ok((status, text))
+        } else {
+            Err(format!("{url} returned {status}: {text}"))
+        }
+    }
+
+    async fn deliver_payload(
+        &self,
+        dest_mailbox_tag: &[u8; 32],
+        frame: &[u8; FRAME_SIZE],
+        chunks: &[([u8; 32], Vec<u8>)],
+        fallback_frame_without_pass: Option<&[u8; FRAME_SIZE]>,
+    ) -> Result<String, String> {
+        let relays = self.active_relays().await;
+        let dest_tag_hex = hex::encode(dest_mailbox_tag);
+        let mut direct_endpoint: Option<String> = None;
+        let mut live_relays: Vec<String> = Vec::new();
+        let mut other_relays: Vec<String> = Vec::new();
+
+        for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
+            let p_url = format!("{relay}/api/v1/presence/{dest_tag_hex}");
+            if let Ok(Ok(res)) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.http.get(&p_url).send(),
+            )
+            .await
+            {
+                if res.status().is_success() {
+                    if let Ok(pres) = res.json::<RelayPresenceResponse>().await {
+                        if direct_endpoint.is_none() {
+                            direct_endpoint = pres.direct_endpoint.clone();
+                        }
+                        if pres.live_relay_ready {
+                            live_relays.push(relay.clone());
+                            continue;
+                        }
+                    }
+                }
+            }
+            other_relays.push(relay.clone());
+        }
+
+        if let Some(ref direct_ep) = direct_endpoint {
+            let ep_clean = direct_ep.trim_end_matches('/');
+            if self
+                .upload_blob_chunks_to_base_url(ep_clean, chunks, true)
+                .await
+                .is_ok()
+                && self
+                    .post_frame_single_url(
+                        &format!("{ep_clean}/fsmp/v1/direct-frame"),
+                        frame,
+                        fallback_frame_without_pass,
+                    )
+                    .await
+                    .is_ok()
+            {
+                return Ok("direct-p2p".to_string());
+            }
+            warn!("Direct P2P delivery to {ep_clean} unavailable; falling back to single relay");
+        }
+
+        let mut ordered = live_relays;
+        ordered.extend(other_relays);
+        let mut last_err = String::from("no relays available");
+        for relay in ordered {
+            if let Err(e) = self.upload_blob_chunks_to_base_url(&relay, chunks, false).await {
+                last_err = e;
+                continue;
+            }
+            match self
+                .post_frame_single_url(
+                    &format!("{relay}/api/v1/relay/frame"),
+                    frame,
+                    fallback_frame_without_pass,
+                )
+                .await
+            {
+                Ok((_st, body_text)) => {
+                    let parsed = serde_json::from_str::<serde_json::Value>(&body_text).ok();
+                    let transport = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("delivery"))
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("parked-offline")
+                        .to_string();
+                    return Ok(transport);
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     pub async fn post_frame(&self, frame: &[u8; FRAME_SIZE]) -> Result<(), String> {
         let relays = self.active_relays().await;
         let mut successes = 0usize;
@@ -912,7 +1807,7 @@ impl AppState {
                 "Your message to {raw_recipient} was NOT sent because its attachments total {actual_mib:.1} MiB, which exceeds the {max_mib:.1} MiB FSMP protocol limit.\n\nPlease delete or shrink the queued message in your email client's Outbox."
             ),
             sent_at_utc: Utc::now().to_rfc3339(),
-            auth_mode: AuthMode::SignedPecGrade,
+            auth_mode: AuthMode::SignedNonRepudiable,
             compliance_audited: false,
             compliance_notice: None,
             folder: Folder::Inbox,
@@ -921,6 +1816,11 @@ impl AppState {
             labels: BTreeSet::new(),
             legacy_downgraded: false,
             shredded: false,
+            content_digest_hex: None,
+            request_delivery_receipt: false,
+            delivery_receipt: None,
+            trusted_pass: true,
+            delivery_transport: None,
             attachments: Vec::new(),
         };
         let _ = self
@@ -935,6 +1835,26 @@ impl AppState {
         body_markdown: &str,
         outgoing_attachments: Vec<OutgoingAttachment>,
         auth_mode: AuthMode,
+    ) -> Result<StoredMessage, String> {
+        self.send_message_with_options(
+            raw_recipient,
+            subject,
+            body_markdown,
+            outgoing_attachments,
+            auth_mode,
+            false,
+        )
+        .await
+    }
+
+    pub async fn send_message_with_options(
+        &self,
+        raw_recipient: &str,
+        subject: &str,
+        body_markdown: &str,
+        outgoing_attachments: Vec<OutgoingAttachment>,
+        auth_mode: AuthMode,
+        request_delivery_receipt: bool,
     ) -> Result<StoredMessage, String> {
         if let Some(err) = self.identity_error.read().await.clone() {
             return Err(format!("IDENTITY_REJECTED: {err}"));
@@ -987,6 +1907,11 @@ impl AppState {
                     labels: BTreeSet::new(),
                     legacy_downgraded: true,
                     shredded: false,
+                    content_digest_hex: None,
+                    request_delivery_receipt: false,
+                    delivery_receipt: None,
+                    trusted_pass: true,
+                    delivery_transport: None,
                     attachments: Vec::new(),
                 };
                 self.apply_and_broadcast_mutation(CrdtMutation::RecordMessage {
@@ -996,48 +1921,90 @@ impl AppState {
                 Ok(stored)
             }
             RouteTarget::Native(target_addr) => {
+                let target_canonical = target_addr.canonical();
+                let already_trusted = self
+                    .crdt
+                    .read()
+                    .await
+                    .trusted_contacts
+                    .contains(&target_canonical);
+                if !already_trusted {
+                    let _ = self
+                        .apply_and_broadcast_mutation(CrdtMutation::TrustContact {
+                            address: target_canonical.clone(),
+                        })
+                        .await;
+                }
+
                 let (claim, policy) = self.resolve_k_anon(&target_addr).await?;
-                let x_pk: [u8; 32] = hex::decode(&claim.x25519_pk_hex)
+                let static_x_pk: [u8; 32] = hex::decode(&claim.x25519_pk_hex)
                     .map_err(|e| e.to_string())?
                     .try_into()
                     .map_err(|_| "invalid x25519 pk len".to_string())?;
-                let ml_pk = hex::decode(&claim.mlkem768_pk_hex).map_err(|e| e.to_string())?;
+                let static_ml_pk = hex::decode(&claim.mlkem768_pk_hex).map_err(|e| e.to_string())?;
+                let (x_pk, ml_pk) = self
+                    .fetch_verified_recipient_prekey(&claim)
+                    .await
+                    .unwrap_or((static_x_pk, static_ml_pk));
                 let dest_mailbox_tag: [u8; 32] = hex::decode(&claim.mailbox_tag_hex)
                     .map_err(|e| e.to_string())?
                     .try_into()
                     .map_err(|_| "invalid mailbox tag len".to_string())?;
 
-                // Pre-register a single-use Blind Contact Pass across active relays
+                // Pre-register a signed, single-use Blind Contact Pass for replies
                 let mut reply_pass = [0u8; 32];
                 rand::thread_rng().fill_bytes(&mut reply_pass);
                 let reply_commit = hex::encode(blake3::hash(&reply_pass).as_bytes());
+                {
+                    self.issued_pass_commitments
+                        .write()
+                        .await
+                        .insert(reply_commit.clone());
+                    self.persist_state().await;
+                }
+                let self_tag_hex = hex::encode(self.mailbox_tag);
+                let pass_scope = hex::encode(blake3::hash(reply_commit.as_bytes()).as_bytes());
                 let relays = self.active_relays().await;
                 let pass_body = serde_json::json!({
-                    "mailboxTagHex": hex::encode(self.mailbox_tag),
+                    "mailboxTagHex": self_tag_hex,
                     "commitmentsHex": [reply_commit],
                 });
                 for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
+                    let hdrs = Self::relay_auth_headers(
+                        &self.master_sk,
+                        "passes_register",
+                        &self_tag_hex,
+                        &pass_scope,
+                    );
                     let _ = self
                         .http
                         .post(format!("{relay}/api/v1/passes/register"))
+                        .header(hdrs[0].0, &hdrs[0].1)
+                        .header(hdrs[1].0, &hdrs[1].1)
+                        .header(hdrs[2].0, &hdrs[2].1)
                         .json(&pass_body)
                         .send()
                         .await;
                 }
 
-                // Encrypt real attachments into PADMÉ 256 KiB blind blob chunks
+                // Encrypt attachments locally first (deferring upload so Direct P2P skips public relays)
                 let mut wire_attachments = Vec::with_capacity(outgoing_attachments.len());
                 let mut stored_attachments = Vec::with_capacity(outgoing_attachments.len());
+                let mut all_chunks: Vec<([u8; 32], Vec<u8>)> = Vec::new();
                 for att in outgoing_attachments {
+                    let pt_digest = blake3_hash(&att.data);
                     let (k_blob, chunks) =
                         fsmp_wire::encrypt_blob_chunks(&att.data).map_err(|e| e.to_string())?;
                     self.save_local_attachment(&k_blob, &att.data)?;
-                    let locators = self.upload_blob_chunks_parallel(chunks).await?;
+                    let locators: Vec<String> =
+                        chunks.iter().map(|(loc, _)| hex::encode(loc)).collect();
+                    all_chunks.extend(chunks);
                     wire_attachments.push(fsmp_wire::AttachmentPointer {
                         filename: att.filename.clone(),
                         mime_type: att.mime_type.clone(),
                         real_size: att.data.len() as u64,
                         k_blob,
+                        plaintext_blake3: pt_digest,
                         locators: locators.clone(),
                     });
                     stored_attachments.push(StoredAttachmentMeta {
@@ -1045,9 +2012,33 @@ impl AppState {
                         mime_type: att.mime_type,
                         real_size: att.data.len() as u64,
                         k_blob,
+                        plaintext_blake3: pt_digest,
                         locators,
                     });
                 }
+
+                let (escrow_owned, compliance_audited, compliance_notice) = match &policy {
+                    EnterprisePolicy::ModelAPureZk => (None, false, None),
+                    EnterprisePolicy::ModelBThresholdEscrow {
+                        threshold,
+                        total,
+                        escrow_x25519_pk_hex,
+                        escrow_mlkem768_pk_hex,
+                    } => {
+                        let esc_x: [u8; 32] = hex::decode(escrow_x25519_pk_hex)
+                            .map_err(|e| format!("invalid escrow x25519 pk: {e}"))?
+                            .try_into()
+                            .map_err(|_| "invalid escrow x25519 pk len".to_string())?;
+                        let esc_ml = hex::decode(escrow_mlkem768_pk_hex)
+                            .map_err(|e| format!("invalid escrow mlkem ek: {e}"))?;
+                        (
+                            Some((esc_x, esc_ml)),
+                            true,
+                            Some(format!("Enterprise Model B Escrow ({threshold}-of-{total})")),
+                        )
+                    }
+                };
+                let escrow_ref = escrow_owned.as_ref().map(|(x, m)| (x, m.as_slice()));
 
                 let mut env_content = EnvelopeContent {
                     msg_id: msg_id.clone(),
@@ -1056,102 +2047,123 @@ impl AppState {
                     sent_at_utc: now_str.clone(),
                     sender_address: self.config.address.canonical(),
                     sender_ed25519_pk: self.master_sk.verifying_key().to_bytes(),
-                    recipient_address: target_addr.canonical(),
+                    sender_x25519_pk: self.xwing_kp.x25519_pk,
+                    recipient_address: target_canonical.clone(),
                     subject: subject.to_string(),
                     body_markdown: body_markdown.to_string(),
                     reply_pass_token: Some(reply_pass),
                     attachments: wire_attachments,
-                    compliance_audited: false,
-                    compliance_notice: None,
-                };
-
-                let mut sealed = seal_envelope(
-                    env_content.clone(),
-                    auth_mode,
-                    &self.master_sk,
-                    &x_pk,
-                    &ml_pk,
-                    &policy,
-                )
-                .map_err(|e| e.to_string())?;
-
-                // Offload oversized body text and/or large multi-chunk attachment manifests into PADMÉ blobs
-                if sealed.len() > MAX_INLINE_CIPHERTEXT {
-                    let manifest = OverflowManifest {
-                        body_markdown: env_content.body_markdown.clone(),
-                        attachments: env_content.attachments.clone(),
-                    };
-                    let manifest_bytes =
-                        serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
-                    let (k_blob, chunks) =
-                        fsmp_wire::encrypt_blob_chunks(&manifest_bytes).map_err(|e| e.to_string())?;
-                    let locators = self.upload_blob_chunks_parallel(chunks).await?;
-                    env_content.body_markdown = String::new();
-                    env_content.attachments = vec![fsmp_wire::AttachmentPointer {
-                        filename: "__fsmp_manifest__.json".to_string(),
-                        mime_type: SENTINEL_MANIFEST_MIME.to_string(),
-                        real_size: manifest_bytes.len() as u64,
-                        k_blob,
-                        locators,
-                    }];
-                    sealed = seal_envelope(
-                        env_content.clone(),
-                        auth_mode,
-                        &self.master_sk,
-                        &x_pk,
-                        &ml_pk,
-                        &policy,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-
-                let frame_kind = if env_content.attachments.is_empty() {
-                    FrameKind::MailEnvelope
-                } else {
-                    FrameKind::BlobManifest
+                    request_delivery_receipt,
+                    delivery_receipt: None,
+                    identity_attestation: None,
+                    compliance_audited,
+                    compliance_notice,
                 };
 
                 let maybe_pass = {
                     let mut passes = self.contact_passes.write().await;
                     passes
-                        .get_mut(&target_addr.canonical())
+                        .get_mut(&target_canonical)
                         .and_then(|q| if q.is_empty() { None } else { Some(q.remove(0)) })
                 };
-
                 let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 14) as u16;
-                let frame = pack_fixed_frame(
-                    frame_kind,
-                    &dest_mailbox_tag,
-                    coarse_ttl_day,
-                    maybe_pass,
-                    &sealed,
-                    self.config.stamp_pow_bits,
-                )
-                .map_err(|e| e.to_string())?;
+                let mut final_kind = FrameKind::MailDirect;
 
-                if let Err(e) = self.post_frame(&frame).await {
-                    if maybe_pass.is_some() && e.contains("402") {
-                        warn!("Blind contact pass rejected with 402; retrying with micro-PoW stamp");
-                        let fallback = pack_fixed_frame(
-                            frame_kind,
-                            &dest_mailbox_tag,
+                let frame = match seal_envelope_with_kind(
+                    FrameKind::MailDirect,
+                    env_content.clone(),
+                    auth_mode,
+                    &self.master_sk,
+                    &self.xwing_kp.x25519_sk,
+                    &x_pk,
+                    &ml_pk,
+                    escrow_ref,
+                    dest_mailbox_tag,
+                    maybe_pass,
+                    coarse_ttl_day,
+                    self.config.stamp_pow_bits,
+                ) {
+                    Ok(frame) => frame,
+                    Err(WireError::EnvelopeTooLarge(_)) => {
+                        final_kind = FrameKind::BlobManifest;
+                        let manifest = OverflowManifest {
+                            body_markdown: env_content.body_markdown.clone(),
+                            attachments: env_content.attachments.clone(),
+                        };
+                        let manifest_bytes =
+                            serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+                        let manifest_digest = blake3_hash(&manifest_bytes);
+                        let (k_blob, m_chunks) =
+                            fsmp_wire::encrypt_blob_chunks(&manifest_bytes)
+                                .map_err(|e| e.to_string())?;
+                        let locators: Vec<String> =
+                            m_chunks.iter().map(|(loc, _)| hex::encode(loc)).collect();
+                        all_chunks.extend(m_chunks);
+                        env_content.body_markdown = String::new();
+                        env_content.attachments = vec![fsmp_wire::AttachmentPointer {
+                            filename: "__fsmp_manifest__.json".to_string(),
+                            mime_type: SENTINEL_MANIFEST_MIME.to_string(),
+                            real_size: manifest_bytes.len() as u64,
+                            k_blob,
+                            plaintext_blake3: manifest_digest,
+                            locators,
+                        }];
+                        seal_envelope_with_kind(
+                            FrameKind::BlobManifest,
+                            env_content.clone(),
+                            auth_mode,
+                            &self.master_sk,
+                            &self.xwing_kp.x25519_sk,
+                            &x_pk,
+                            &ml_pk,
+                            escrow_ref,
+                            dest_mailbox_tag,
+                            maybe_pass,
                             coarse_ttl_day,
-                            None,
-                            &sealed,
                             self.config.stamp_pow_bits,
                         )
-                        .map_err(|err| err.to_string())?;
-                        self.post_frame(&fallback).await?;
-                    } else {
-                        return Err(e);
+                        .map_err(|e| e.to_string())?
                     }
-                }
+                    Err(e) => return Err(e.to_string()),
+                };
+
+                let fallback_frame = if maybe_pass.is_some() {
+                    Some(
+                        seal_envelope_with_kind(
+                            final_kind,
+                            env_content.clone(),
+                            auth_mode,
+                            &self.master_sk,
+                            &self.xwing_kp.x25519_sk,
+                            &x_pk,
+                            &ml_pk,
+                            escrow_ref,
+                            dest_mailbox_tag,
+                            None,
+                            coarse_ttl_day,
+                            self.config.stamp_pow_bits,
+                        )
+                        .map_err(|err| err.to_string())?,
+                    )
+                } else {
+                    None
+                };
+
+                let content_digest_hex = hex::encode(compute_content_digest(&env_content));
+                let delivery_transport = self
+                    .deliver_payload(
+                        &dest_mailbox_tag,
+                        &frame,
+                        &all_chunks,
+                        fallback_frame.as_ref(),
+                    )
+                    .await?;
 
                 let stored = StoredMessage {
                     msg_id,
                     thread_id,
                     from: self.config.address.canonical(),
-                    to: target_addr.canonical(),
+                    to: target_canonical,
                     subject: subject.to_string(),
                     body_markdown: body_markdown.to_string(),
                     sent_at_utc: now_str,
@@ -1164,6 +2176,11 @@ impl AppState {
                     labels: BTreeSet::new(),
                     legacy_downgraded: false,
                     shredded: false,
+                    content_digest_hex: Some(content_digest_hex),
+                    request_delivery_receipt,
+                    delivery_receipt: None,
+                    trusted_pass: true,
+                    delivery_transport: Some(delivery_transport),
                     attachments: stored_attachments,
                 };
                 self.apply_and_broadcast_mutation(CrdtMutation::RecordMessage {
@@ -1186,7 +2203,7 @@ impl AppState {
 
         let mut op_cbor = Vec::new();
         ciborium::ser::into_writer(&op, &mut op_cbor).map_err(|e| e.to_string())?;
-        let frame_payload = if op_cbor.len() <= MAX_INLINE_CIPHERTEXT {
+        let frame_payload = if op_cbor.len() <= CRDT_MAX_CBOR {
             op_cbor
         } else {
             let (k_blob, chunks) =
@@ -1201,14 +2218,14 @@ impl AppState {
             ciborium::ser::into_writer(&ptr, &mut ptr_cbor).map_err(|e| e.to_string())?;
             ptr_cbor
         };
-        if frame_payload.len() <= MAX_INLINE_CIPHERTEXT {
+        if frame_payload.len() <= CRDT_MAX_CBOR {
             let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 14) as u16;
-            let frame = pack_fixed_frame(
-                FrameKind::CrdtSync,
-                &self.crdt_sync_tag,
-                coarse_ttl_day,
-                None,
+            let frame = pack_crdt_frame(
+                self.crdt_sync_tag,
+                &self.sync_key,
                 &frame_payload,
+                None,
+                coarse_ttl_day,
                 self.config.stamp_pow_bits,
             )
             .map_err(|e| e.to_string())?;
@@ -1222,6 +2239,495 @@ impl AppState {
         self.poll_crdt_queue().await;
     }
 
+    async fn collect_decryption_candidates(&self) -> (Vec<XWingKeyPair>, Vec<(u32, bool)>) {
+        let mut seen_ids = HashSet::new();
+        let mut kps = Vec::new();
+        let mut meta = Vec::new();
+        let consumed: HashSet<u32> = {
+            let crdt = self.crdt.read().await;
+            crdt.consumed_prekey_ids.clone()
+        };
+        {
+            let vault = self.prekeys.read().await;
+            for s in &vault.signed_prekeys {
+                if !consumed.contains(&s.prekey_id) && seen_ids.insert(s.prekey_id) {
+                    if let Ok(kp) = s.to_xwing_kp() {
+                        kps.push(kp);
+                        meta.push((s.prekey_id, false));
+                    }
+                }
+            }
+            for o in &vault.one_time_prekeys {
+                if !consumed.contains(&o.prekey_id) && seen_ids.insert(o.prekey_id) {
+                    if let Ok(kp) = o.to_xwing_kp() {
+                        kps.push(kp);
+                        meta.push((o.prekey_id, true));
+                    }
+                }
+            }
+        }
+        {
+            let crdt = self.crdt.read().await;
+            for pk in crdt.active_prekeys.values() {
+                if crdt.consumed_prekey_ids.contains(&pk.prekey_id) || !seen_ids.insert(pk.prekey_id) {
+                    continue;
+                }
+                if let Ok(kp) = xwing_from_seed96(pk.x25519_sk, pk.ml_d, pk.ml_z) {
+                    kps.push(kp);
+                    meta.push((pk.prekey_id, pk.kind == "one-time"));
+                }
+            }
+        }
+        (kps, meta)
+    }
+
+    pub async fn ingest_inbound_mail_frame(
+        &self,
+        frame_arr: &[u8; FRAME_SIZE],
+        lane_is_priority: bool,
+        delivery_transport: &str,
+    ) -> Result<IngestOutcome, String> {
+        let mut attempt_res = {
+            let (prekey_kps, prekey_meta) = self.collect_decryption_candidates().await;
+            let mut key_refs: Vec<&XWingKeyPair> = Vec::with_capacity(1 + prekey_kps.len());
+            key_refs.push(&self.xwing_kp);
+            for kp in &prekey_kps {
+                key_refs.push(kp);
+            }
+            open_asymmetric_frame_any_key(frame_arr, &key_refs)
+                .map(|(opened, matched_idx)| {
+                    let matched_info = if matched_idx > 0 {
+                        Some(prekey_meta[matched_idx - 1])
+                    } else {
+                        None
+                    };
+                    (opened, matched_info)
+                })
+        };
+
+        if matches!(attempt_res, Err(WireError::Aead | WireError::Kem(_))) {
+            // Pull sibling devices' synced prekeys from CRDT before declaring undecryptable
+            self.poll_crdt_queue().await;
+            let (prekey_kps, prekey_meta) = self.collect_decryption_candidates().await;
+            let mut key_refs: Vec<&XWingKeyPair> = Vec::with_capacity(1 + prekey_kps.len());
+            key_refs.push(&self.xwing_kp);
+            for kp in &prekey_kps {
+                key_refs.push(kp);
+            }
+            attempt_res = open_asymmetric_frame_any_key(frame_arr, &key_refs)
+                .map(|(opened, matched_idx)| {
+                    let matched_info = if matched_idx > 0 {
+                        Some(prekey_meta[matched_idx - 1])
+                    } else {
+                        None
+                    };
+                    (opened, matched_info)
+                });
+        }
+
+        let (opened, matched_prekey) = match attempt_res {
+            Ok(pair) => pair,
+            Err(
+                WireError::AuthenticationFailed(_)
+                | WireError::Cbor(_)
+                | WireError::UnknownFrameKind(_),
+            ) => return Ok(IngestOutcome::HandledNoOp),
+            Err(_) => return Ok(IngestOutcome::Undecryptable),
+        };
+
+        if let Some((matched_id, is_otk)) = matched_prekey {
+            if is_otk {
+                {
+                    let mut vault = self.prekeys.write().await;
+                    vault.one_time_prekeys.retain(|p| p.prekey_id != matched_id);
+                    self.persist_prekeys_vault(&vault);
+                }
+                let _ = self
+                    .apply_and_broadcast_mutation(CrdtMutation::ConsumeOneTimePrekey {
+                        prekey_id: matched_id,
+                    })
+                    .await;
+            }
+        }
+        if opened.kind == FrameKind::CoverTraffic {
+            return Ok(IngestOutcome::HandledNoOp);
+        }
+        if !matches!(
+            opened.kind,
+            FrameKind::MailDirect | FrameKind::BlobManifest | FrameKind::DeliveryReceipt
+        ) || !opened.auth_verified
+        {
+            return Ok(IngestOutcome::HandledNoOp);
+        }
+        let Some(authed) = opened.envelope else {
+            return Ok(IngestOutcome::HandledNoOp);
+        };
+
+        // Mandatory mutual Sender <-> Merkle Ledger Anti-Spoofing check (Ed25519 + X25519)
+        let Ok(sender_addr) = FsmpAddress::parse(&authed.content.sender_address) else {
+            warn!(
+                "SECURITY: Dropped envelope with invalid sender address {}",
+                authed.content.sender_address
+            );
+            return Ok(IngestOutcome::HandledNoOp);
+        };
+        let sender_ed_hex = hex::encode(authed.content.sender_ed25519_pk);
+        let sender_x_hex = hex::encode(authed.content.sender_x25519_pk);
+        let resolved_claim = {
+            let cached = self
+                .verified_claims
+                .read()
+                .await
+                .get(&sender_addr.canonical())
+                .cloned();
+            match cached {
+                Some(c)
+                    if c.claim.ed25519_pk_hex.eq_ignore_ascii_case(&sender_ed_hex)
+                        && c.claim.x25519_pk_hex.eq_ignore_ascii_case(&sender_x_hex) =>
+                {
+                    Some(c.claim)
+                }
+                _ => self
+                    .resolve_k_anon(&sender_addr)
+                    .await
+                    .ok()
+                    .map(|(cl, _)| cl),
+            }
+        };
+        let sender_claim = match resolved_claim {
+            Some(cl)
+                if verify_sender_claim_binding(
+                    &authed.content,
+                    &cl.address,
+                    &cl.ed25519_pk_hex,
+                    &cl.x25519_pk_hex,
+                )
+                .is_ok() =>
+            {
+                if matches!(sender_addr, FsmpAddress::Organizational { .. })
+                    && (cl.org_root_pk_hex.is_none() || cl.org_cert_sig_hex.is_none())
+                {
+                    None
+                } else {
+                    Some(cl)
+                }
+            }
+            _ => None,
+        };
+        let Some(sender_claim) = sender_claim else {
+            warn!(
+                "SECURITY: Dropped spoofed envelope claiming sender {} with unverified key {}",
+                authed.content.sender_address,
+                &sender_ed_hex[..16.min(sender_ed_hex.len())]
+            );
+            return Ok(IngestOutcome::HandledNoOp);
+        };
+
+        if opened.kind == FrameKind::DeliveryReceipt {
+            if let Some(receipt) = authed.content.delivery_receipt {
+                if receipt.recipient_address == sender_addr.canonical()
+                    && receipt.recipient_ed25519_pk == authed.content.sender_ed25519_pk
+                {
+                    let _ = self
+                        .apply_and_broadcast_mutation(CrdtMutation::RecordDeliveryReceipt {
+                            msg_id: receipt.msg_id.clone(),
+                            receipt,
+                        })
+                        .await;
+                    return Ok(IngestOutcome::IngestedNew);
+                }
+            }
+            return Ok(IngestOutcome::HandledNoOp);
+        }
+
+        // Anti-Spam Screening: same-org, trusted allowlist, or registered Blind Contact Pass -> Inbox
+        let is_same_org = match (&self.config.address, &sender_addr) {
+            (
+                FsmpAddress::Organizational { org: my_org, .. },
+                FsmpAddress::Organizational { org: sender_org, .. },
+            ) => my_org == sender_org,
+            _ => false,
+        };
+        let is_trusted = self
+            .crdt
+            .read()
+            .await
+            .trusted_contacts
+            .contains(&sender_addr.canonical());
+        let trusted_pass = lane_is_priority || is_trusted || is_same_org;
+        let policy = self.inbound_policy.read().await.clone();
+        let dest_folder = match policy.as_str() {
+            "open-pow" => Folder::Inbox,
+            "strict-allowlist" => {
+                if !trusted_pass {
+                    warn!(
+                        "ANTI-SPAM: Dropped untrusted PoW message from {} under strict-allowlist",
+                        sender_addr
+                    );
+                    return Ok(IngestOutcome::HandledNoOp);
+                }
+                Folder::Inbox
+            }
+            _ => {
+                if trusted_pass {
+                    Folder::Inbox
+                } else {
+                    Folder::Requests
+                }
+            }
+        };
+
+        let msg_content_digest_hex = hex::encode(compute_content_digest(&authed.content));
+        let mut body_text = authed.content.body_markdown.clone();
+        let mut raw_pointers = authed.content.attachments.clone();
+        if let Some(manifest_idx) = raw_pointers
+            .iter()
+            .position(|a| a.mime_type == SENTINEL_MANIFEST_MIME)
+        {
+            let mp = raw_pointers.remove(manifest_idx);
+            if let Ok(chunks) = self.fetch_blob_chunks_any_relay(&mp.locators).await {
+                if let Ok(plain) = fsmp_wire::decrypt_blob_chunks(&mp.k_blob, &chunks) {
+                    let digest_ok = mp.plaintext_blake3 == [0u8; 32]
+                        || blake3_hash(&plain) == mp.plaintext_blake3;
+                    if digest_ok {
+                        if let Ok(manifest) = serde_json::from_slice::<OverflowManifest>(&plain) {
+                            body_text = manifest.body_markdown;
+                            raw_pointers = manifest.attachments;
+                        }
+                    } else {
+                        warn!("SECURITY: Dropped overflow manifest with BLAKE3 digest mismatch");
+                    }
+                }
+            }
+        }
+
+        let mut stored_attachments = Vec::new();
+        for att in &raw_pointers {
+            let is_sentinel_body = att.mime_type == SENTINEL_BODY_MIME
+                || (body_text.is_empty()
+                    && att.filename == "body.md"
+                    && att.mime_type == "text/markdown");
+
+            if is_sentinel_body {
+                if let Ok(chunks) = self.fetch_blob_chunks_any_relay(&att.locators).await {
+                    if let Ok(plain) = fsmp_wire::decrypt_blob_chunks(&att.k_blob, &chunks) {
+                        body_text = String::from_utf8_lossy(&plain).to_string();
+                    }
+                }
+            } else {
+                let meta = StoredAttachmentMeta {
+                    filename: att.filename.clone(),
+                    mime_type: att.mime_type.clone(),
+                    real_size: att.real_size,
+                    k_blob: att.k_blob,
+                    plaintext_blake3: att.plaintext_blake3,
+                    locators: att.locators.clone(),
+                };
+                if meta.real_size <= 20 * 1024 * 1024 {
+                    if let Err(e) = self.load_attachment_bytes(&meta).await {
+                        warn!("Failed pre-fetching attachment {}: {e}", meta.filename);
+                    }
+                }
+                stored_attachments.push(meta);
+            }
+        }
+
+        // Deduplicate both multi-relay fan-out copies and CRDT multi-device sync
+        let already_known = {
+            let crdt = self.crdt.read().await;
+            crdt.messages.contains_key(&authed.content.msg_id)
+                || crdt.shredded_ids.contains(&authed.content.msg_id)
+        };
+        if already_known {
+            return Ok(IngestOutcome::HandledNoOp);
+        }
+
+        if let Some(pass) = authed.content.reply_pass_token {
+            let mut map = self.contact_passes.write().await;
+            map.entry(authed.content.sender_address.clone())
+                .or_default()
+                .push(pass);
+        }
+        let wants_receipt = authed.content.request_delivery_receipt && dest_folder == Folder::Inbox;
+        let inbound_msg_id = authed.content.msg_id.clone();
+        let inbound_thread_id = authed.content.thread_id.clone();
+        let stored = StoredMessage {
+            msg_id: authed.content.msg_id,
+            thread_id: authed.content.thread_id,
+            from: authed.content.sender_address.clone(),
+            to: authed.content.recipient_address.clone(),
+            subject: authed.content.subject,
+            body_markdown: body_text,
+            sent_at_utc: authed.content.sent_at_utc,
+            auth_mode: authed.auth_mode,
+            compliance_audited: authed.content.compliance_audited,
+            compliance_notice: authed.content.compliance_notice,
+            folder: dest_folder,
+            read: false,
+            starred: false,
+            labels: BTreeSet::new(),
+            legacy_downgraded: false,
+            shredded: false,
+            content_digest_hex: Some(msg_content_digest_hex.clone()),
+            request_delivery_receipt: authed.content.request_delivery_receipt,
+            delivery_receipt: None,
+            trusted_pass,
+            delivery_transport: Some(delivery_transport.to_string()),
+            attachments: stored_attachments,
+        };
+        let _ = self
+            .apply_and_broadcast_mutation(CrdtMutation::RecordMessage { msg: stored })
+            .await;
+
+        if wants_receipt {
+            let delivered_at = Utc::now().to_rfc3339();
+            let receipt = sign_delivery_receipt(
+                &inbound_msg_id,
+                &msg_content_digest_hex,
+                &self.config.address.canonical(),
+                &self.master_sk,
+                &delivered_at,
+            );
+            if let (Ok(dest_x), Ok(dest_ml), Ok(dest_tag)) = (
+                hex::decode(&sender_claim.x25519_pk_hex)
+                    .and_then(|v| v.try_into().map_err(|_| hex::FromHexError::InvalidStringLength)),
+                hex::decode(&sender_claim.mlkem768_pk_hex),
+                hex::decode(&sender_claim.mailbox_tag_hex)
+                    .and_then(|v| v.try_into().map_err(|_| hex::FromHexError::InvalidStringLength)),
+            ) {
+                let rcpt_content = EnvelopeContent {
+                    msg_id: format!("rcpt-{}", Uuid::new_v4()),
+                    thread_id: inbound_thread_id,
+                    in_reply_to: Some(inbound_msg_id.clone()),
+                    sent_at_utc: delivered_at,
+                    sender_address: self.config.address.canonical(),
+                    sender_ed25519_pk: self.master_sk.verifying_key().to_bytes(),
+                    sender_x25519_pk: self.xwing_kp.x25519_pk,
+                    recipient_address: sender_addr.canonical(),
+                    subject: format!("Delivery Receipt: {inbound_msg_id}"),
+                    body_markdown: String::new(),
+                    reply_pass_token: None,
+                    attachments: Vec::new(),
+                    request_delivery_receipt: false,
+                    delivery_receipt: Some(receipt),
+                    identity_attestation: None,
+                    compliance_audited: false,
+                    compliance_notice: None,
+                };
+                let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 7) as u16;
+                if let Ok(rcpt_frame) = seal_envelope_with_kind(
+                    FrameKind::DeliveryReceipt,
+                    rcpt_content,
+                    AuthMode::SignedNonRepudiable,
+                    &self.master_sk,
+                    &self.xwing_kp.x25519_sk,
+                    &dest_x,
+                    &dest_ml,
+                    None,
+                    dest_tag,
+                    authed.content.reply_pass_token,
+                    coarse_ttl_day,
+                    self.config.stamp_pow_bits,
+                ) {
+                    let _ = self
+                        .deliver_payload(&dest_tag, &rcpt_frame, &[], None)
+                        .await;
+                }
+            }
+        }
+        Ok(IngestOutcome::IngestedNew)
+    }
+
+    pub async fn run_live_cut_through_once(&self) {
+        let relays = self.active_relays().await;
+        let Some(relay) = relays.first().cloned() else {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            return;
+        };
+        let tag_hex = hex::encode(self.mailbox_tag);
+        let hdrs = Self::relay_auth_headers(&self.master_sk, "relay_live", &tag_hex, "live");
+        let url = format!("{relay}/api/v1/relay/live/{tag_hex}?timeoutMs=15000");
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .header(hdrs[0].0, &hdrs[0].1)
+            .header(hdrs[1].0, &hdrs[1].1)
+            .header(hdrs[2].0, &hdrs[2].1)
+            .send()
+            .await
+        else {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            return;
+        };
+        if !resp.status().is_success() {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            return;
+        }
+        let Ok(pull) = resp.json::<RelayPullResponse>().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            return;
+        };
+        if pull.frames.is_empty() {
+            return;
+        }
+        let is_live = pull.mode.as_deref() == Some("live");
+        let transport_label = if is_live {
+            "live-cut-through"
+        } else {
+            "parked-offline"
+        };
+        let mut ack_seqs = Vec::new();
+        let mut ack_tokens = Vec::new();
+        let mut updated = false;
+
+        for f in pull.frames {
+            let Ok(raw_vec) = B64.decode(&f.data_base64) else {
+                continue;
+            };
+            let Ok(frame_arr): Result<[u8; FRAME_SIZE], _> = raw_vec.try_into() else {
+                continue;
+            };
+            let lane_is_priority = f.lane.as_deref() == Some("priority");
+            match self
+                .ingest_inbound_mail_frame(&frame_arr, lane_is_priority, transport_label)
+                .await
+            {
+                Ok(IngestOutcome::IngestedNew) => {
+                    updated = true;
+                    if let Some(s) = f.seq {
+                        ack_seqs.push(s);
+                    }
+                    if let Some(tok) = f.live_token {
+                        ack_tokens.push(tok);
+                    }
+                }
+                Ok(IngestOutcome::HandledNoOp) => {
+                    if let Some(s) = f.seq {
+                        ack_seqs.push(s);
+                    }
+                    if let Some(tok) = f.live_token {
+                        ack_tokens.push(tok);
+                    }
+                }
+                Ok(IngestOutcome::Undecryptable) | Err(_) => {
+                    // Preserve frame on relay for sibling device holding matching prekey
+                }
+            }
+        }
+        self.ack_relay_mail(&relay, &ack_seqs, &ack_tokens).await;
+        if let Some(max_seq) = ack_seqs.iter().max().copied() {
+            let mut cursors = self.mail_cursors.write().await;
+            let cur = cursors.get(&relay).copied().unwrap_or(0);
+            if max_seq > cur {
+                cursors.insert(relay, max_seq);
+                updated = true;
+            }
+        }
+        if updated {
+            self.persist_state().await;
+        }
+    }
+
     async fn poll_mail_queue(&self) {
         let relays = self.active_relays().await;
         let tag_hex = hex::encode(self.mailbox_tag);
@@ -1232,168 +2738,97 @@ impl AppState {
                 let r = self.mail_cursors.read().await;
                 r.get(&relay).copied().unwrap_or(0)
             };
+            let scope = after.to_string();
+            let hdrs = Self::relay_auth_headers(&self.master_sk, "relay_pull", &tag_hex, &scope);
             let url = format!("{relay}/api/v1/relay/pull/{tag_hex}?after={after}");
-            let Ok(resp) = self.http.get(&url).send().await else {
+            let Ok(resp) = self
+                .http
+                .get(&url)
+                .header(hdrs[0].0, &hdrs[0].1)
+                .header(hdrs[1].0, &hdrs[1].1)
+                .header(hdrs[2].0, &hdrs[2].1)
+                .send()
+                .await
+            else {
                 continue;
             };
             let Ok(pull) = resp.json::<RelayPullResponse>().await else {
                 continue;
             };
 
+            let mut ack_seqs = Vec::new();
+            let mut max_contiguous_cursor = after;
+            let mut blocked = false;
             for f in pull.frames {
-                let Ok(raw) = B64.decode(&f.data_base64) else {
-                    continue;
-                };
-                let Ok((kind, _, payload)) = unpack_fixed_frame(&raw) else {
-                    continue;
-                };
-                if !matches!(kind, FrameKind::MailEnvelope | FrameKind::BlobManifest) {
-                    continue;
-                }
-                let Ok((authed, _)) = open_envelope(&payload, &self.xwing_kp) else {
-                    continue;
-                };
-
-                // Mandatory mutual Sender <-> Merkle Ledger Anti-Spoofing check
-                let Ok(sender_addr) = FsmpAddress::parse(&authed.content.sender_address) else {
-                    warn!(
-                        "SECURITY: Dropped envelope with invalid sender address {}",
-                        authed.content.sender_address
-                    );
-                    continue;
-                };
-                let sender_pk_hex = hex::encode(authed.content.sender_ed25519_pk);
-                let resolved_claim = {
-                    let cached = self
-                        .verified_claims
-                        .read()
-                        .await
-                        .get(&sender_addr.canonical())
-                        .cloned();
-                    match cached {
-                        Some(c) if c.claim.ed25519_pk_hex.eq_ignore_ascii_case(&sender_pk_hex) => {
-                            Some(c.claim)
-                        }
-                        _ => self
-                            .resolve_k_anon(&sender_addr)
-                            .await
-                            .ok()
-                            .map(|(cl, _)| cl),
-                    }
-                };
-                let sender_verified = match resolved_claim {
-                    Some(cl) if cl.ed25519_pk_hex.eq_ignore_ascii_case(&sender_pk_hex) => {
-                        if matches!(sender_addr, FsmpAddress::Organizational { .. }) {
-                            cl.org_root_pk_hex.is_some() && cl.org_cert_sig_hex.is_some()
-                        } else {
-                            true
+                let Ok(raw_vec) = B64.decode(&f.data_base64) else {
+                    if let Some(s) = f.seq {
+                        ack_seqs.push(s);
+                        if !blocked {
+                            max_contiguous_cursor = s;
                         }
                     }
-                    _ => false,
-                };
-                if !sender_verified {
-                    warn!(
-                        "SECURITY: Dropped spoofed envelope claiming sender {} with unverified key {}",
-                        authed.content.sender_address,
-                        &sender_pk_hex[..16.min(sender_pk_hex.len())]
-                    );
                     continue;
-                }
-
-                let mut body_text = authed.content.body_markdown.clone();
-                let mut raw_pointers = authed.content.attachments.clone();
-                if let Some(manifest_idx) = raw_pointers
-                    .iter()
-                    .position(|a| a.mime_type == SENTINEL_MANIFEST_MIME)
+                };
+                let Ok(frame_arr): Result<[u8; FRAME_SIZE], _> = raw_vec.try_into() else {
+                    if let Some(s) = f.seq {
+                        ack_seqs.push(s);
+                        if !blocked {
+                            max_contiguous_cursor = s;
+                        }
+                    }
+                    continue;
+                };
+                let lane_is_priority = f.lane.as_deref() == Some("priority");
+                match self
+                    .ingest_inbound_mail_frame(&frame_arr, lane_is_priority, "parked-offline")
+                    .await
                 {
-                    let mp = raw_pointers.remove(manifest_idx);
-                    if let Ok(chunks) = self.fetch_blob_chunks_any_relay(&mp.locators).await {
-                        if let Ok(plain) = fsmp_wire::decrypt_blob_chunks(&mp.k_blob, &chunks) {
-                            if let Ok(manifest) = serde_json::from_slice::<OverflowManifest>(&plain)
-                            {
-                                body_text = manifest.body_markdown;
-                                raw_pointers = manifest.attachments;
+                    Ok(IngestOutcome::IngestedNew) => {
+                        updated = true;
+                        if let Some(s) = f.seq {
+                            ack_seqs.push(s);
+                            self.undecryptable_polls.write().await.remove(&(relay.clone(), s));
+                            if !blocked {
+                                max_contiguous_cursor = s;
                             }
                         }
                     }
-                }
-
-                let mut stored_attachments = Vec::new();
-                for att in &raw_pointers {
-                    let is_sentinel_body = att.mime_type == SENTINEL_BODY_MIME
-                        || (body_text.is_empty()
-                            && att.filename == "body.md"
-                            && att.mime_type == "text/markdown");
-
-                    if is_sentinel_body {
-                        if let Ok(chunks) = self.fetch_blob_chunks_any_relay(&att.locators).await {
-                            if let Ok(plain) = fsmp_wire::decrypt_blob_chunks(&att.k_blob, &chunks) {
-                                body_text = String::from_utf8_lossy(&plain).to_string();
+                    Ok(IngestOutcome::HandledNoOp) => {
+                        if let Some(s) = f.seq {
+                            ack_seqs.push(s);
+                            self.undecryptable_polls.write().await.remove(&(relay.clone(), s));
+                            if !blocked {
+                                max_contiguous_cursor = s;
                             }
                         }
-                    } else {
-                        let meta = StoredAttachmentMeta {
-                            filename: att.filename.clone(),
-                            mime_type: att.mime_type.clone(),
-                            real_size: att.real_size,
-                            k_blob: att.k_blob,
-                            locators: att.locators.clone(),
-                        };
-                        // Proactively cache decrypted attachments locally up to 20 MiB
-                        if meta.real_size <= 20 * 1024 * 1024 {
-                            if let Err(e) = self.load_attachment_bytes(&meta).await {
-                                warn!("Failed pre-fetching attachment {}: {e}", meta.filename);
+                    }
+                    Ok(IngestOutcome::Undecryptable) | Err(_) => {
+                        if let Some(s) = f.seq {
+                            let mut polls = self.undecryptable_polls.write().await;
+                            let count = polls.entry((relay.clone(), s)).or_insert(0);
+                            *count = count.saturating_add(1);
+                            if *count >= 3 {
+                                polls.remove(&(relay.clone(), s));
+                                ack_seqs.push(s);
+                                if !blocked {
+                                    max_contiguous_cursor = s;
+                                }
+                            } else {
+                                blocked = true;
                             }
                         }
-                        stored_attachments.push(meta);
                     }
-                }
-
-                // Deduplicate both multi-relay fan-out copies and CRDT multi-device sync
-                let already_known = {
-                    let crdt = self.crdt.read().await;
-                    crdt.messages.contains_key(&authed.content.msg_id)
-                        || crdt.shredded_ids.contains(&authed.content.msg_id)
-                };
-
-                if !already_known {
-                    if let Some(pass) = authed.content.reply_pass_token {
-                        let mut map = self.contact_passes.write().await;
-                        map.entry(authed.content.sender_address.clone())
-                            .or_default()
-                            .push(pass);
-                    }
-                    let stored = StoredMessage {
-                        msg_id: authed.content.msg_id,
-                        thread_id: authed.content.thread_id,
-                        from: authed.content.sender_address,
-                        to: authed.content.recipient_address,
-                        subject: authed.content.subject,
-                        body_markdown: body_text,
-                        sent_at_utc: authed.content.sent_at_utc,
-                        auth_mode: authed.auth_mode,
-                        compliance_audited: authed.content.compliance_audited,
-                        compliance_notice: authed.content.compliance_notice,
-                        folder: Folder::Inbox,
-                        read: false,
-                        starred: false,
-                        labels: BTreeSet::new(),
-                        legacy_downgraded: false,
-                        shredded: false,
-                        attachments: stored_attachments,
-                    };
-                    let _ = self
-                        .apply_and_broadcast_mutation(CrdtMutation::RecordMessage { msg: stored })
-                        .await;
-                    updated = true;
                 }
             }
 
-            if pull.next_cursor > after {
+            if !ack_seqs.is_empty() {
+                self.ack_relay_mail(&relay, &ack_seqs, &[]).await;
+            }
+            if max_contiguous_cursor > after {
                 self.mail_cursors
                     .write()
                     .await
-                    .insert(relay, pull.next_cursor);
+                    .insert(relay, max_contiguous_cursor);
                 updated = true;
             }
         }
@@ -1414,8 +2849,18 @@ impl AppState {
                 let r = self.crdt_cursors.read().await;
                 r.get(&relay).copied().unwrap_or(0)
             };
+            let scope = after.to_string();
+            let hdrs = Self::relay_auth_headers(&self.crdt_auth_sk, "relay_pull", &tag_hex, &scope);
             let url = format!("{relay}/api/v1/relay/pull/{tag_hex}?after={after}");
-            let Ok(resp) = self.http.get(&url).send().await else {
+            let Ok(resp) = self
+                .http
+                .get(&url)
+                .header(hdrs[0].0, &hdrs[0].1)
+                .header(hdrs[1].0, &hdrs[1].1)
+                .header(hdrs[2].0, &hdrs[2].1)
+                .send()
+                .await
+            else {
                 continue;
             };
             let Ok(pull) = resp.json::<RelayPullResponse>().await else {
@@ -1423,15 +2868,15 @@ impl AppState {
             };
 
             for f in pull.frames {
-                let Ok(raw) = B64.decode(&f.data_base64) else {
+                let Ok(raw_vec) = B64.decode(&f.data_base64) else {
                     continue;
                 };
-                let Ok((kind, _, payload)) = unpack_fixed_frame(&raw) else {
+                let Ok(frame_arr): Result<[u8; FRAME_SIZE], _> = raw_vec.try_into() else {
                     continue;
                 };
-                if kind != FrameKind::CrdtSync {
+                let Ok((_, payload)) = unpack_crdt_frame(&frame_arr, &self.sync_key) else {
                     continue;
-                }
+                };
                 let op = match ciborium::de::from_reader::<EncryptedCrdtOp, _>(payload.as_slice()) {
                     Ok(op) => op,
                     Err(_) => {
@@ -1481,16 +2926,13 @@ impl AppState {
 
     pub async fn send_cover_traffic_once(&self) {
         let mut dummy_tag = [0u8; 32];
-        let mut dummy_payload = vec![0u8; 64];
         rand::rngs::OsRng.fill_bytes(&mut dummy_tag);
-        rand::rngs::OsRng.fill_bytes(&mut dummy_payload);
         let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 1) as u16;
-        if let Ok(frame) = pack_fixed_frame(
-            FrameKind::CoverTraffic,
-            &dummy_tag,
+        if let Ok(frame) = pack_cover_frame(
+            dummy_tag,
+            &self.xwing_kp.x25519_pk,
+            &self.xwing_kp.mlkem_ek,
             coarse_ttl_day,
-            None,
-            &dummy_payload,
             self.config.stamp_pow_bits,
         ) {
             let _ = self.post_frame(&frame).await;

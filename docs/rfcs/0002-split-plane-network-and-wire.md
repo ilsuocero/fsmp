@@ -1,54 +1,54 @@
-# RFC-0002: Split-Plane Network, `FSMP01` 4096-Byte Wire Format & Anti-Spam
+# RFC-0002: `FSMP02` Wire Format, IETF `X-Wing` + PQXDH, Authenticated Relays & Blobs
 
-- **Status:** Draft `v0.1`
+- **Status:** Draft `v0.7.0`
 - **License:** CC0 1.0 Universal (Public Domain)
 
-## 1. Split-Plane Network Model
+## 1. Delivery Architecture (`v0.7.0`)
 
-1. **Discovery Plane:** `libp2p` Kademlia DHT / Ledger Seed nodes queried by **`16-bit` prefix buckets** (`GET /api/v1/ledger/bucket/:prefix4hex` where `prefix4hex` is the first 2 bytes of `BLAKE3(canonical_address)`). Clients download the entire bucket and filter locally (`k`-anonymity against curious directory nodes).
-2. **Transport Plane (`MixTransport`):** Pluggable Sphinx mixnet layer supporting both the public **Nym Mixnet** and **Sovereign Sphinx Mixnodes**, carrying fixed `4096`-byte `FSMP01` frames and Poisson cover traffic (`frame_kind = 0xFF`).
-3. **Blind Blob Plane:** Attachments and long payloads are padded via `PADMÉ` and split into uniform **`262,144`-byte (`256 KiB`)** `XChaCha20-Poly1305` chunks (`24B` nonce + `262104B` padded data + `16B` MAC), stored content-addressed by `BLAKE3(chunk)`. A single message's raw binary attachments MUST NOT exceed **`25 MiB` (`26,214,400` bytes = `100` chunks of `256 KiB`, ~`35 MiB` Base64 MIME stream)** to protect blind Zero-Knowledge relays from ring-buffer exhaustion.
+1. **Discovery & Prekey Plane:** `16-bit` prefix bucket lookups + RFC 6962 Key Transparency verification + PQXDH signed rotating & one-time prekey bundles (`POST /api/v1/prekeys/publish`, `GET /api/v1/prekeys/fetch/:tag`).
+2. **Direct-First & Live Cut-Through Plane:** Senders inspect peer presence and prefer:
+   - **Direct P2P HTTP Ingress (`:7790`)** when the recipient advertises a reachable `directEndpoint`,
+   - **Zero-Disk Live Cut-Through (`/api/v1/relay/live/:tag`)** when an active authenticated recipient long-poll connection is open on the relay,
+   - **Single-Relay Offline Parking + Delete-on-ACK** (`SQLite WAL` queue deleted immediately upon `POST /api/v1/relay/ack` after real decryption).
+3. **Blind Blob Plane:** Attachments are padded via `PADMÉ` and split into uniform **`262,144`-byte (`256 KiB`)** `XChaCha20-Poly1305` chunks bound with per-chunk 22-byte AAD (`"FSMP-BLOB-CHUNK-v2" || u32_be chunk_index`), stored content-addressed by `BLAKE3(chunk)`. Raw binary attachments per message MUST NOT exceed **`25 MiB` (`26,214,400` bytes)**.
 
-## 2. Exact `4096`-Byte `FSMP01` Wire Frame
+## 2. Exact `4096`-Byte `FSMP02` Wire Frame
 
 Relays MUST reject any frame whose byte length is not strictly `4096`:
 
 | Offset | Size | Field | Description |
 | :--- | :--- | :--- | :--- |
-| `0` | `6 B` | `magic` | ASCII `"FSMP01"` |
-| `6` | `1 B` | `frame_kind` | `0x01` Mail, `0x02` Blob Manifest, `0x03` SURB Ack, `0x04` CRDT Op, `0xFF` Cover Traffic |
-| `7` | `32 B` | `blinded_mailbox_tag` | Opaque routing queue tag |
-| `39` | `2 B` | `coarse_ttl_day` | Big-endian `u16` UTC day bucket (quantized to 24h windows) |
-| `41` | `8 B` | `anti_spam_pow_nonce` | Big-endian `u64` PoW nonce |
-| `49` | `32 B` | `blind_contact_pass` | Single-use Blind Pass token or `0x00 * 32` when using Micro-PoW |
-| `81` | `4015 B` | `sealed_payload` | `u16_be inner_len` + `X-Wing` / `XChaCha20-Poly1305` payload + CSPRNG random padding |
+| `0` | `6 B` | `magic` | ASCII `"FSMP02"` *(covered by 40B AEAD AAD)* |
+| `6` | `32 B` | `blinded_mailbox_tag` | Opaque routing tag or CSPRNG decoy tag for cover traffic *(AAD)* |
+| `38` | `2 B` | `coarse_ttl_day` | Big-endian `u16` UTC day bucket *(AAD)* |
+| `40` | `8 B` | `anti_spam_pow_nonce` | Big-endian `u64` `FSMP-STAMP-v1` PoW nonce |
+| `48` | `32 B` | `blind_contact_pass` | Single-use Blind Pass token or `0x00 * 32` when using Micro-PoW |
+| `80` | `4016 B` | `sealed_region` | Asymmetric/PQXDH or Symmetric CRDT encrypted block |
 
-## 3. Zero-Knowledge Anti-Spam Admission
+`FrameKind` (`0x01` MailDirect, `0x02` BlobManifest, `0x03` DeliveryReceipt, `0x04` CrdtDelta, `0xFF` CoverTraffic) and `u16_be inner_len` live strictly inside encrypted AEAD plaintext (`plaintext[0]` and `plaintext[1..3]`), never in the cleartext header. Cover traffic (`0xFF`) is sealed to an ephemeral decoy `X-Wing` key under a random decoy tag and is computationally indistinguishable from real correspondence.
 
-A relay MUST accept a `4096`-byte frame if and only if at least one of the following holds:
-1. **Micro-PoW Stamp:** `BLAKE3("FSMP-STAMP-v1" || frame[6..49] || BLAKE3(frame[81..4096]))` has at least `stamp_pow_bits` leading zero bits (`12` in testnets, `18` in production).
-2. **Single-Use Blind Contact Pass:** `blind_contact_pass != 0x00*32` and `BLAKE3(blind_contact_pass)` matches an unspent commitment previously registered for `blinded_mailbox_tag`. Upon acceptance, the commitment is permanently burned in the nullifier set.
+## 3. IETF `X-Wing` & PQXDH Key Encapsulation
 
-Cover traffic (`0xFF`) passes the exact same admission check and is discarded silently by the relay so passive observers cannot distinguish cover traffic from real correspondence.
-
-## 4. Layer 2 Sealed-Sender & Post-Quantum Hybrid `X-Wing`
-
-The `sealed_payload` encapsulates an ephemeral `X-Wing` ciphertext (`32 B` `X25519` ephemeral pk + `1088 B` `ML-KEM-768` ciphertext) deriving a 32-byte key via:
+Asymmetric `FSMP02` frames use IETF CFRG **`X-Wing` (`X25519 + ML-KEM-768`)** with `SHA3-256` and the 6-byte domain label `\.//^\`:
 
 ```text
-shared_key = BLAKE3("FSMP-XWING-v1" || x25519_ss || mlkem768_ss || ephem_x25519_pk || mlkem_ct)
+ss_xwing = SHA3_256(mlkem768_ss || x25519_ss || ephem_x25519_pk || recipient_x25519_pk || "\.//^\")
 ```
 
-Inside the `SealedLayer2` compact binary layout:
-- `[0]`: `flags` (`0x00` = Model A standard, `0x01` = includes 1192-byte Model B escrow wrap)
-- `[1..33]`: `ephem_x25519_pk` (`32 B`)
-- `[33..1121]`: `mlkem_ct` (`1088 B`, FIPS 203 ML-KEM-768)
-- `[1121..1145]`: `encrypted_content_key_nonce` (`24 B`)
-- `[1145..1193]`: `encrypted_content_key` (`48 B`, `XChaCha20-Poly1305` wrapping the 32-byte `content_key`)
-- `[1193..1217]`: `content_nonce` (`24 B`)
-- `[1217..1219]`: `ciphertext_len` (`u16` big-endian)
-- `[1219..1219+ct_len]`: `ciphertext` (UTF-8 JSON `AuthenticatedEnvelope`)
+All-zero `X25519` contributory shared secrets MUST be rejected. For forward secrecy, senders prefer fetching a single-use PQXDH one-time prekey (or signed rotating prekey fallback) via `GET /api/v1/prekeys/fetch/:tag`, embedding a 4-byte blinded hint `BLAKE3("FSMP02-PKHINT-v1" || recipient_x25519_pk || ephem_x25519_pk)[0..4]` inside `key_nonce[0..4]` (`[1200..1204]`) so recipients locate the matching prekey in `O(1)` time and erase one-time prekey secrets immediately after decryption.
 
-Inside the `XChaCha20-Poly1305` JSON payload, the sender computes `digest = BLAKE3("FSMP-SIG-v1|" || msg_id || "|" || thread_id || "|" || sent_at_utc || "|" || sender_address || "|" || sender_ed25519_pk_hex || "|" || recipient_address || "|" || BLAKE3_hex(subject) || "|" || BLAKE3_hex(body_markdown) || "|" || ("1" | "0"))` and chooses:
-- `SignedPecGrade` (default): `Ed25519` signature over `digest` (non-repudiable).
-- `DeniableConfidential` (opt-in): `BLAKE3` keyed MAC using `shared_key` over `digest` (authentic to recipient, non-transferable to third parties).
+## 4. Authenticated Relays (`FSMP-RELAY-AUTH-v2`), Anti-Spam & `Requests` Triage
+
+- **Queue Ownership Auth:** `POST /api/v1/passes/register`, `POST /api/v1/prekeys/publish`, `POST /api/v1/presence/heartbeat`, `GET /api/v1/relay/pull/:tag`, `GET /api/v1/relay/live/:tag`, `POST /api/v1/relay/ack`, and WebSocket `subscribe` MUST present a valid `Ed25519` signature over `"FSMP-RELAY-AUTH-v2|{action}|{tag}|{ts_ms}|{scope}"` within the replay window.
+- **Lane Isolation:** Relays separate `priority` frames (admitted with registered single-use Blind Passes) from `pow` cold-contact frames (`BLAKE3("FSMP-STAMP-v1" || frame[0..48] || BLAKE3(frame[80..4096]))`). Unknown senders are quarantined on the recipient client under `Folder::Requests`.
+
+## 5. Layer 2 Content Digest, Auth Modes & Delivery Receipts
+
+Senders compute canonical length-prefixed `FSMP-ENVELOPE-DIGEST-v2` covering metadata, body, `attachments` (including `k_blob` and `plaintext_blake3`), optional `delivery_receipt`, optional `identity_attestation`, and compliance flags:
+- `SignedNonRepudiable` (default; with silent legacy auth-mode wire compatibility): `64`-byte `Ed25519` signature over `digest`.
+- `DeniableConfidential` (opt-in): `32`-byte keyed `BLAKE3` MAC (`FSMP-DENIABLE-2DH-v2`) mixing `(ephem_x25519 * recv_x25519)` and `(sender_x25519 * recv_x25519)`, verified alongside `verify_sender_claim_binding`.
+- `SignedDeliveryReceipt`: When requested, signed solely by the recipient bridge upon real AEAD decryption.
+
+## 6. Future Extensions
+- Pluggable multi-hop **Sphinx / Nym mixnet** routing and randomized batch mixing delays.
+- Post-quantum `ML-DSA` hybrid relay & envelope signatures.

@@ -1,11 +1,11 @@
-# RFC-0001: Self-Sovereign Addressing & Zero-Coin PoW Name Ledger
+# RFC-0001: Self-Sovereign Addressing, PoW Name Ledger & Key Transparency
 
-- **Status:** Draft `v0.1`
+- **Status:** Draft `v0.7.0`
 - **License:** CC0 1.0 Universal (Public Domain)
 
 ## 1. Address Grammar
 
-FSMP eliminates DNS registrars and central Certificate Authorities by binding human-readable handles directly to cryptographic identities:
+FSMP eliminates mandatory DNS landlords and central Certificate Authorities by binding human-readable handles directly to cryptographic keys:
 
 ```abnf
 fsmp-address   = personal-addr / org-addr
@@ -17,24 +17,26 @@ mnemonic-tag   = 4ALPHA 2DIGIT
 
 Examples:
 - `p:alice`
-- `p:caio#vela42`
+- `p:caio#stel42`
 - `o:bob@acme`
 - `o:legal@acme`
 
-Canonical normalization lowercases all ASCII characters and trims surrounding whitespace before hashing or ledger lookup.
+Canonical normalization trims surrounding whitespace and lowercases all ASCII characters before hashing or ledger lookup.
 
-### 1.1 Mnemonic Key Tags
-When two individuals share a desired alias, the client deterministically derives a pronounceable tag from `BLAKE3("FSMP-TAG-v1" || ed25519_pk)` (64 four-letter syllables + two decimal digits `00..99`), producing short memorable tags such as `#vela42` without exposing raw 52-character fingerprints to end users.
+### 1.1 Deterministic 4-Char Mnemonic Key Tags
+When an alias collides (`409 Conflict`), clients derive a deterministic pronounceable tag from `BLAKE3("FSMP-TAG-v1" || ed25519_pk)` using uniform 4-letter syllables + two decimal digits `00..99` (e.g., `#stel42`), keeping full abnf alignment (`4ALPHA 2DIGIT`).
+
+### 1.2 Unicode Confusable Skeleton Guard
+Ledger nodes compute deterministic ASCII/confusable skeletons (`confusableAddressSkeleton`, `confusableOrgSkeleton`) for every handle and organization. Claims whose skeleton collides with a different active registration are rejected (`409 Conflict`).
 
 ## 2. Legacy Client Compatibility Mapping (`.fsmp`)
-Because legacy MUAs (Thunderbird Desktop & Thunderbird/K-9 Android) enforce `local@domain.tld` syntax in recipient fields, local loopback bridges translate cleanly:
+Because legacy MUAs enforce `local@domain.tld` syntax, local loopback bridges translate:
 - `<alias>@p.fsmp` (and `<alias>.<tag>@p.fsmp`) ↔ `p:<alias>` (or `p:<alias>#<tag>`)
 - `<handle>@<org>.o.fsmp` ↔ `o:<handle>@<org>`
-- Any standard ICANN domain (e.g., `.com`, `.it`, `.org`) → routed to the **Legacy SMTP Bridge** (`RFC-0005`).
 
 ## 3. Zero-Coin Proof-of-Work `NameClaim`
 
-To prevent Sybil name-squatting without cryptocurrencies or fees, claiming or updating an address requires solving a `BLAKE3` Proof-of-Work over the canonical UTF-8 payload:
+To deter Sybil squatting without tokens or fees, registering or updating a claim requires a `BLAKE3` Proof-of-Work over the canonical UTF-8 payload:
 
 ```text
 FSMP-CLAIM-v1|<canonical_address>|<ed25519_pk_hex>|<x25519_pk_hex>|<mlkem768_pk_hex>|<mailbox_tag_hex>|<policy_tag>|<epoch>|<pow_nonce>
@@ -44,8 +46,13 @@ FSMP-CLAIM-v1|<canonical_address>|<ed25519_pk_hex>|<x25519_pk_hex>|<mlkem768_pk_
 2. `claim_hash` MUST contain at least `difficulty_bits` leading zero bits (`14` in fast testnets, `18–22` in production).
 3. The claimant signs the 32-byte `claim_hash` with their master `Ed25519` private key (`sig_hex`).
 
-## 4. Merkle Tree Ledger & Heartbeat Expiry
+## 4. Binary Merkle Ledger, Dual-Tier DNS & RFC 6962 Key Transparency
 
-- Ledger nodes sort active entries by `BLAKE3(canonical_address)` and compute a deterministic binary Merkle tree.
-- Lookup responses return the `NameClaim` plus an `InclusionProof` (`siblings: [{ side: "left" | "right", hash_hex }]`) verified locally by light clients against the current `merkle_root`.
-- **Anti-Squatting Expiry:** Claims require a signed zero-PoW or low-PoW **Heartbeat** (`POST /api/v1/ledger/heartbeat`) at least once every `365` days. Unrenewed claims expire after **`730` days (2 years)**, returning unused names to the commons.
+- **Merkle Tree (`NameLedger`):** Active entries are sorted by `BLAKE3(canonical_address)` into a binary Merkle tree. Lookups (single or `16-bit` `k`-anonymous prefix buckets via `GET /api/v1/ledger/bucket/:prefix4hex`) return compact `InclusionProof` structures verified locally against `merkle_root`.
+- **Dual-Tier Organization Anchoring (`o:`):** Organizations default to `"sovereign-pow"`, and may optionally verify domain ownership via HTTPS `https://<domain>/.well-known/fsmp-org.json` + DNS TXT `_fsmp-org.<domain>` signed with `FSMP-ORG-DNS-v1` (`POST /api/v1/ledger/org-verify-dns`) to earn `anchorTier: "dns-verified"`.
+- **Append-Only Key Transparency (`kt_log`):** Every `org_claim`, `claim`, `org_revoke`, and `org_dns_verify` appends an RFC 6962 leaf to `kt_log`. Relays expose `GET /api/v1/kt/sth`, `GET /api/v1/kt/consistency`, and `GET /api/v1/kt/entries`. Clients pin each relay's latest `(treeSize, rootHex)` Signed Tree Head (`STH`) and verify logarithmic consistency proofs across updates.
+- **Anti-Squatting Expiry:** Unrenewed claims expire after `730` days; signed Heartbeats (`POST /api/v1/ledger/heartbeat`) renew expiration.
+
+## 5. Future Extensions
+- Multi-relay witness co-signing / gossip notarization of Key Transparency `STH` checkpoints.
+- Hybrid `Ed25519` + `ML-DSA` claim signatures.

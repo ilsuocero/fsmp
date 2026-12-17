@@ -47,9 +47,9 @@
   </div>
   <div id="hdrIdentity" class="sub">Native ARM64 Rust Daemon (IMAP/SMTP Local Loopback)</div>
   <div class="badges">
-    <span class="pill ok">FLAG_SECURE</span>
-    <span class="pill ok">X-Wing PQ-Hybrid</span>
-    <span class="pill ok">CRDT Multi-Device</span>
+    <span class="pill ok">v0.7.0 • FSMP02</span>
+    <span class="pill ok">X-Wing PQXDH</span>
+    <span class="pill ok">Multi-Account</span>
   </div>
 </header>
 
@@ -97,12 +97,35 @@
     <div id="tab-bridge" class="tab-panel">
       <div class="card">
         <h3>Thunderbird for Android Setup</h3>
-        <div class="sub">Run Thunderbird (or K-9 Mail) against this device's encrypted loopback bridge on <code>127.0.0.1</code>:</div>
-        <button type="button" onclick="exportK9s()">Export Thunderbird Config (.k9s)</button>
+        <div class="sub">Run Thunderbird (or K-9 Mail) against this device's authenticated multi-account loopback bridge on <code>127.0.0.1</code>:</div>
+        <button type="button" onclick="exportK9s()">Export All Active Mailboxes (.k9s)</button>
         <div class="sub" style="margin-top:8px;line-height:1.5">
-          1. Tap <b>Export Thunderbird Config (.k9s)</b> above (saved to <b>Downloads</b>).<br/>
+          1. Tap <b>Export All Active Mailboxes (.k9s)</b> above (saved to <b>Downloads</b>).<br/>
           2. Open <b>Thunderbird</b> &rarr; <b>Settings</b> &rarr; <b>Import settings</b> &rarr; select the <code>.k9s</code> file.<br/>
           3. Send to <code>alice@p.fsmp</code> or <code>bob@acme.o.fsmp</code>!
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Active Mailboxes (p: &amp; o:)</h3>
+        <div class="sub">Run personal (<code>p:</code>) and organizational (<code>o:</code>) accounts concurrently on <code>127.0.0.1:1143</code> / <code>:1025</code>.</div>
+        <div id="accountsList" style="margin-top:8px">Loading active accounts...</div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn-sm" type="button" onclick="pickFileFor('add-import')">+ Add .fsmpid</button>
+          <button class="btn-sm" type="button" onclick="pickFileFor('add-invite')">+ Add .fsmp-invite</button>
+          <button class="btn-sm" type="button" onclick="toggleAddManualBox()">+ Add Manual p:/o:</button>
+        </div>
+        <div id="addManualBox" style="display:none;margin-top:10px;border-top:1px solid var(--border);padding-top:10px">
+          <label>Secondary Address (p: or o:)</label>
+          <input id="secAddress" placeholder="e.g. o:info@acme or p:work" />
+          <label>Master / Mailbox Seed (64 hex — leave blank to generate fresh)</label>
+          <input id="secSeed" placeholder="64 hex chars (optional)" />
+          <label>Org Delegation Cert (only for <code>o:user@org</code>)</label>
+          <input id="secOrgCert" placeholder="orgRootPkHex:cert2:..." />
+          <div class="row">
+            <button class="btn-sm" type="button" onclick="addSecondaryManual()">Add Account to Bridge</button>
+            <button class="btn-sm" type="button" onclick="toggleAddManualBox(false)">Cancel</button>
+          </div>
         </div>
       </div>
 
@@ -169,18 +192,22 @@
     </div>
 
     <div id="tab-recovery" class="tab-panel" style="display:none">
+      <div class="card">
+        <h3>Unified 3-of-5 Shamir Recovery Kit (.fsmp-share)</h3>
+        <div class="sub">Export 5 individual <code>.fsmp-share</code> files (<code>fsmp-shamir-share-v2</code>) for your active <code>p:</code> or <code>o:</code> mailbox. Store across separate offline USB sticks or trusted custodians—any <strong>3 of 5</strong> recover your account.</div>
+        <button type="button" onclick="shamirSplit()">Export 5 Unified .fsmp-share Files (Downloads)</button>
+        <pre id="shamirOut" style="margin-top:8px">Tap above to generate your 3-of-5 .fsmp-share kit.</pre>
+      </div>
       <div id="personalUsbRecCard" class="card">
-        <h3>Personal Emergency USB Key (5 Questions, 3-of-5)</h3>
-        <div class="sub">Write 5 free-form personal questions for a single offline USB stick. Any <strong>3 of 5</strong> answers unlock recovery without needing your passphrase (spacing, hyphens &amp; accents are normalized).</div>
+        <h3>Legacy 5-Question USB Vault (.fsmp-usb-recovery)</h3>
+        <div class="sub">Backward-compatible 5-question USB vault for <code>p:</code> recovery. Prefer the unified <code>3-of-5 .fsmp-share</code> kit above for new backups.</div>
         <div id="andUsbQaRows"></div>
-        <button type="button" onclick="exportPersonalUsbKey()">Save .fsmp-usb-recovery to Downloads (Copy to USB)</button>
+        <button class="secondary" type="button" onclick="exportPersonalUsbKey()">Save Legacy .fsmp-usb-recovery to Downloads</button>
         <button class="secondary" type="button" onclick="pickFileFor('usb-recovery')">Restore p: Account from .fsmp-usb-recovery</button>
       </div>
       <div id="orgRecNoticeCard" class="card" style="display:none">
         <h3>Organization Recovery Standard</h3>
-        <div class="sub">Organizational (<code>o:</code>) root authority recovery uses the <strong>3-of-5 Multi-USB Shamir Kit</strong> (5 separate <code>.fsmp-share</code> files) directly on your relay's <code>/org</code> Admin Portal — never single-user personal questions.</div>
-        <button class="secondary" type="button" onclick="shamirSplit()">Self-Test Local Device Seed Shares</button>
-        <pre id="shamirOut" style="margin-top:8px">Organizational mailbox active.</pre>
+        <div class="sub">Organizational (<code>o:</code>) root authority recovery also uses the <strong>3-of-5 Multi-USB Shamir Kit</strong> (5 separate <code>.fsmp-share</code> files) directly on your relay's <code>/org</code> Admin Portal.</div>
       </div>
     </div>
 
@@ -231,7 +258,18 @@
 let lastShares = [];
 let activeTab = 'bridge';
 let pendingCertObj = null;
+let pendingCertMode = 'primary';
 let pendingUsbVault = null;
+const revealedPasswords = new Set();
+
+function escHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 const EYE_OPEN_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
 const EYE_OFF_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
@@ -347,19 +385,71 @@ function openAutostart() {
 }
 
 function shamirSplit() {
-  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/shamir/split', JSON.stringify({ threshold: 3, total: 5 })));
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/recovery/shamir-kit', JSON.stringify({ threshold: 3, total: 5 })));
   if (r.error) return setBanner(r.error, true);
+  if (r.status >= 400) return setBanner(r.body || 'Shamir kit export failed', true);
   const body = JSON.parse(r.body);
-  lastShares = body.shares || [];
-  const addr = document.getElementById('cfgAddress').value || 'fsmp';
-  const safeName = addr.replace(/[^a-zA-Z0-9._-]/g, '_') + '.shamir-shares.json';
-  FsmpBridgeCtl.saveTextToDownloads(safeName, JSON.stringify(lastShares, null, 2));
-  setBanner('Saved Downloads/' + safeName);
+  const files = body.files || [];
+  lastShares = files.map((f) => f.shareFile);
+  for (const f of files) {
+    FsmpBridgeCtl.saveTextToDownloads(f.fileName, JSON.stringify(f.shareFile, null, 2));
+  }
+  setBanner(`Saved ${files.length} unified .fsmp-share files to Downloads (3-of-5 recovery kit)!`);
   document.getElementById('shamirOut').textContent = JSON.stringify(
-    lastShares.map((s) => ({ index: s.index, threshold: s.threshold, total: s.total, bytes: s.data.length })),
+    files.map((f) => ({ fileName: f.fileName, scope: f.shareFile.scope, target: f.shareFile.target, shareIndex: f.shareFile.shareIndex })),
     null,
     2,
   );
+}
+
+function toggleAddManualBox(forceShow) {
+  const box = document.getElementById('addManualBox');
+  if (!box) return;
+  const show = typeof forceShow === 'boolean' ? forceShow : (box.style.display === 'none');
+  box.style.display = show ? 'block' : 'none';
+}
+
+function addSecondaryManual() {
+  const address = (document.getElementById('secAddress')?.value || '').trim().toLowerCase();
+  const seedHex = (document.getElementById('secSeed')?.value || '').trim().toLowerCase();
+  const orgCert = (document.getElementById('secOrgCert')?.value || '').trim().toLowerCase();
+  if (!address.startsWith('p:') && !address.startsWith('o:')) {
+    return setBanner('Secondary address must start with p: or o:', true);
+  }
+  const payload = { address };
+  if (seedHex) payload.seedHex = seedHex;
+  if (orgCert) payload.orgCert = orgCert;
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/accounts', JSON.stringify(payload)));
+  if (r.error) return setBanner(r.error, true);
+  const body = JSON.parse(r.body || '{}');
+  if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Failed to add account', true);
+  document.getElementById('secAddress').value = '';
+  document.getElementById('secSeed').value = '';
+  document.getElementById('secOrgCert').value = '';
+  toggleAddManualBox(false);
+  setBanner(`Added active mailbox ${body.address} (${body.bridgeEmail})!`);
+  refreshState();
+}
+
+function exportAccountK9s(addr) {
+  const res = JSON.parse(FsmpBridgeCtl.exportThunderbirdK9sForAccount(addr));
+  if (res.error) return setBanner('Export error: ' + res.error, true);
+  setBanner(`Saved Downloads/${res.fileName} for ${addr}`);
+}
+
+function removeSecondaryAccount(addr) {
+  const r = JSON.parse(FsmpBridgeCtl.daemonRequest('DELETE', '/api/accounts/' + encodeURIComponent(addr), ''));
+  if (r.error) return setBanner(r.error, true);
+  const body = JSON.parse(r.body || '{}');
+  if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Failed to remove account', true);
+  setBanner(`Removed secondary mailbox ${addr}`);
+  refreshState();
+}
+
+function toggleAccPw(idx) {
+  if (revealedPasswords.has(idx)) revealedPasswords.delete(idx);
+  else revealedPasswords.add(idx);
+  refreshState();
 }
 
 function suggestPersonalTag(prefix) {
@@ -423,12 +513,22 @@ function closeUnlockModal() {
   document.getElementById('certDecryptPane').style.display = 'none';
   document.getElementById('usbUnlockPane').style.display = 'none';
   pendingCertObj = null;
+  pendingCertMode = 'primary';
   pendingUsbVault = null;
 }
 
 window.onNativeFilePicked = function(purpose, text) {
   try {
     const obj = JSON.parse(text);
+    if (purpose === 'add-invite') {
+      const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/accounts', JSON.stringify({ inviteFile: obj })));
+      if (r.error) return setBanner(r.error, true);
+      const body = JSON.parse(r.body || '{}');
+      if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Invite activation failed', true);
+      setBanner('Added corporate mailbox ' + body.address + ' to bridge!');
+      refreshState();
+      return;
+    }
     if (purpose === 'invite') {
       const redeemed = FsmpCert.redeemCollaboratorInvite(obj);
       const res = JSON.parse(FsmpBridgeCtl.saveAndStart(redeemed.address, redeemed.seedHex, redeemed.relayUrl, '', redeemed.fsmpOrgCert));
@@ -461,10 +561,11 @@ window.onNativeFilePicked = function(purpose, text) {
       return;
     }
     pendingCertObj = obj;
+    pendingCertMode = purpose === 'add-import' ? 'add' : 'primary';
     document.getElementById('modalUnlockCard').style.display = 'block';
     document.getElementById('usbUnlockPane').style.display = 'none';
     document.getElementById('certDecryptPane').style.display = 'block';
-    document.getElementById('certDecryptHint').textContent = 'Enter passphrase for ' + (obj.hint || 'this .fsmpid certificate') + ':';
+    document.getElementById('certDecryptHint').textContent = (pendingCertMode === 'add' ? '[Secondary Account] ' : '') + 'Enter passphrase for ' + (obj.hint || 'this .fsmpid certificate') + ':';
     document.getElementById('impCertPass').value = '';
     refreshEyeIcons();
   } catch (e) {
@@ -477,6 +578,19 @@ function confirmDecryptCert() {
     if (!pendingCertObj) return;
     const pass = document.getElementById('impCertPass').value;
     if (!pass) return setBanner('Enter certificate passphrase', true);
+    if (pendingCertMode === 'add') {
+      const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/accounts', JSON.stringify({
+        certEnvelope: pendingCertObj,
+        certPassphrase: pass,
+      })));
+      if (r.error) return setBanner(r.error, true);
+      const body = JSON.parse(r.body || '{}');
+      if (r.status >= 400 || body.error) return setBanner(body.error || r.body || 'Add account decrypt error', true);
+      closeUnlockModal();
+      setBanner('Added secondary mailbox ' + body.address + ' to bridge!');
+      refreshState();
+      return;
+    }
     const dec = FsmpCert.decryptSovereignCert(pendingCertObj, pass);
     if (!dec.seedHex || !dec.address) throw new Error('Not a valid .fsmpid mailbox certificate');
     const relays = (dec.relayUrls && dec.relayUrls.length) ? dec.relayUrls.join(',') : 'https://fsmp.narrasite.com';
@@ -606,6 +720,28 @@ function applyState(st) {
     document.getElementById('cfgLanIp').value = st.lanIp || '';
     document.getElementById('cfgSeed').value = st.seedHex || '';
     document.getElementById('cfgOrgCert').value = st.orgCert || '';
+  }
+  const accListEl = document.getElementById('accountsList');
+  if (accListEl && Array.isArray(st.accounts)) {
+    accListEl.innerHTML = st.accounts.map((acc, idx) => {
+      const pw = revealedPasswords.has(idx) ? escHtml(acc.localPassword || '') : '••••••••••••';
+      const errBadge = acc.identityError ? `<div style="color:var(--danger);font-size:11px;margin-top:4px">${escHtml(acc.identityError)}</div>` : '';
+      const primBadge = acc.isPrimary ? '<span class="pill ok" style="margin-left:6px">PRIMARY</span>' : '';
+      const removeBtn = !acc.isPrimary
+        ? `<button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="removeSecondaryAccount(this.dataset.addr)">Remove</button>`
+        : '';
+      return `<div class="qa-box">
+        <div style="font-size:13px;font-weight:700">${escHtml(acc.address)} ${primBadge}</div>
+        <div class="sub">Bridge: <code>${escHtml(acc.bridgeEmail)}</code> • Messages: <code>${Number(acc.messageCount || 0)}</code></div>
+        <div class="sub" style="margin-top:4px">Password: <code>${pw}</code></div>
+        ${errBadge}
+        <div class="row" style="margin-top:6px">
+          <button class="btn-sm" type="button" onclick="toggleAccPw(${idx})">${revealedPasswords.has(idx) ? 'Hide Pass' : 'Show Pass'}</button>
+          <button class="btn-sm" type="button" data-addr="${escHtml(acc.address)}" onclick="exportAccountK9s(this.dataset.addr)">Export .k9s</button>
+          ${removeBtn}
+        </div>
+      </div>`;
+    }).join('') || '<div class="sub">No active accounts reported.</div>';
   }
   document.getElementById('logsOut').textContent = (st.logs || []).join('\n') || '(no logs yet)';
   const isPersonal = String(st.address || '').startsWith('p:');

@@ -188,6 +188,8 @@ export const ORG_PORTAL_HTML = `<!doctype html>
     </div>
     <div class="row" style="margin-top:10px">
       <div><button class="secondary" type="button" onclick="checkLedgerStatus()">Verify Handle Status on Ledger</button></div>
+      <div><button class="secondary" type="button" onclick="verifyDomainDns()">Verify DNS / .well-known Domain Anchor</button></div>
+      <div><button class="secondary" style="border-color:var(--danger);color:var(--danger)" type="button" onclick="revokeMailbox()">Revoke / Rotate Mailbox on Ledger</button></div>
     </div>
     <pre id="provisionOut" style="margin-top:12px">Waiting for action...</pre>
   </section>
@@ -505,6 +507,48 @@ async function checkLedgerStatus() {
     document.getElementById('provisionOut').textContent = \`GET /api/v1/ledger/resolve/\${addr} -> \${res.status}\\n\${txt}\`;
   } catch (e) {
     setBanner('Lookup error: ' + e.message, true);
+  }
+}
+
+async function verifyDomainDns() {
+  try {
+    if (!unlockedVault) throw new Error('Unlock .fsmp-org first');
+    const res = await fetch('/api/v1/ledger/org-verify-dns', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ org: unlockedVault.org }),
+    });
+    const txt = await res.text();
+    document.getElementById('provisionOut').textContent = \`POST /api/v1/ledger/org-verify-dns -> \${res.status}\\n\${txt}\`;
+    if (res.ok) setBanner(\`Verified DNS / .well-known domain anchor for #\${unlockedVault.org}!\`);
+    else setBanner('DNS anchor check returned ' + res.status, true);
+  } catch (e) {
+    setBanner('DNS verify error: ' + e.message, true);
+  }
+}
+
+async function revokeMailbox() {
+  try {
+    if (!unlockedVault) throw new Error('Unlock .fsmp-org first');
+    const handle = FsmpCert.normalizeOrgLabel(document.getElementById('pHandle').value);
+    const curEpoch = Math.max(1, Number(document.getElementById('pEpoch').value) || 1);
+    const minValidEpoch = Math.max(2, curEpoch + 1);
+    const rev = FsmpCert.signOrgMailboxRevocation(unlockedVault, handle, { minValidEpoch });
+    const res = await fetch('/api/v1/ledger/org-revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(rev),
+    });
+    const txt = await res.text();
+    document.getElementById('provisionOut').textContent = \`POST /api/v1/ledger/org-revoke -> \${res.status}\\n\${txt}\`;
+    if (res.ok) {
+      document.getElementById('pEpoch').value = String(minValidEpoch);
+      setBanner(\`Revoked \${rev.address} below epoch \${minValidEpoch}.\`);
+    } else {
+      setBanner('Revocation failed: ' + txt, true);
+    }
+  } catch (e) {
+    setBanner('Revocation error: ' + e.message, true);
   }
 }
 

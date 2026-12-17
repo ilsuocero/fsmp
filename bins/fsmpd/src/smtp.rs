@@ -1,3 +1,4 @@
+use crate::registry::AccountRegistry;
 use crate::state::{AppState, OutgoingAttachment};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -9,50 +10,57 @@ use tracing::{info, warn};
 
 const MAX_SMTP_DATA_BUFFER_BYTES: usize = 268_435_456; // 256 MiB outer RAM safety guard
 
-pub async fn run_smtp_server(state: Arc<AppState>) {
-    let listener = match TcpListener::bind(&state.config.smtp_addr).await {
+pub async fn run_smtp_server(registry: Arc<AccountRegistry>) {
+    let listener = match TcpListener::bind(&registry.smtp_addr).await {
         Ok(l) => l,
         Err(e) => {
-            warn!("SMTP loopback bind failed on {}: {e}", state.config.smtp_addr);
+            warn!("SMTP loopback bind failed on {}: {e}", registry.smtp_addr);
             return;
         }
     };
-    info!("SMTP loopback bridge listening on {}", state.config.smtp_addr);
+    info!("SMTP multi-account loopback bridge listening on {}", registry.smtp_addr);
 
     loop {
         if let Ok((stream, _)) = listener.accept().await {
-            let st = state.clone();
+            let reg = registry.clone();
             tokio::spawn(async move {
-                handle_smtp_conn(stream, st).await;
+                handle_smtp_conn(stream, reg).await;
             });
         }
     }
 }
 
-fn check_smtp_plain_auth(expected: Option<&str>, b64_line: &[u8]) -> bool {
-    let Some(exp) = expected else {
-        return true;
-    };
+fn decode_smtp_plain_credentials(b64_line: &[u8]) -> Option<(String, String)> {
     let s = String::from_utf8_lossy(b64_line);
-    let Ok(bytes) = B64.decode(s.trim()) else {
-        return false;
-    };
-    let supplied = String::from_utf8_lossy(bytes.split(|&b| b == 0).last().unwrap_or(&[]));
-    supplied == exp
+    let bytes = B64.decode(s.trim()).ok()?;
+    let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    if parts.len() >= 3 {
+        let authzid = String::from_utf8_lossy(parts[0]).to_string();
+        let authcid = String::from_utf8_lossy(parts[1]).to_string();
+        let pass = String::from_utf8_lossy(parts[2]).to_string();
+        let user = if !authcid.trim().is_empty() {
+            authcid
+        } else {
+            authzid
+        };
+        Some((user, pass))
+    } else if parts.len() == 2 {
+        Some((
+            String::from_utf8_lossy(parts[0]).to_string(),
+            String::from_utf8_lossy(parts[1]).to_string(),
+        ))
+    } else {
+        None
+    }
 }
 
-fn check_smtp_login_pass(expected: Option<&str>, b64_line: &[u8]) -> bool {
-    let Some(exp) = expected else {
-        return true;
-    };
+fn decode_smtp_b64_utf8(b64_line: &[u8]) -> Option<String> {
     let s = String::from_utf8_lossy(b64_line);
-    let Ok(bytes) = B64.decode(s.trim()) else {
-        return false;
-    };
-    String::from_utf8_lossy(&bytes) == exp
+    let bytes = B64.decode(s.trim()).ok()?;
+    Some(String::from_utf8_lossy(&bytes).to_string())
 }
 
-async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
+async fn handle_smtp_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
 
@@ -64,13 +72,15 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
-    let mut authed = state.config.local_password.is_none();
+    let mut authed_state: Option<Arc<AppState>> = None;
     let mut recipients: Vec<String> = Vec::new();
     let mut in_data = false;
     let mut data_buf: Vec<u8> = Vec::new();
     let mut data_overflow_bytes: usize = 0;
     let mut auth_login_step = 0u8;
+    let mut pending_login_user: Option<String> = None;
     let mut auth_plain_step = false;
+    let mut failed_attempts: u8 = 0;
     let mut raw_line: Vec<u8> = Vec::with_capacity(1024);
 
     loop {
@@ -90,33 +100,55 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
 
         if auth_plain_step {
             auth_plain_step = false;
-            if check_smtp_plain_auth(state.config.local_password.as_deref(), trimmed_bytes) {
-                authed = true;
+            let matched = match decode_smtp_plain_credentials(trimmed_bytes) {
+                Some((u, p)) => registry.authenticate_mua(&u, &p).await,
+                None => None,
+            };
+            if let Some(st) = matched {
+                authed_state = Some(st);
+                failed_attempts = 0;
                 let _ = writer
                     .write_all(b"235 2.7.0 Authentication successful\r\n")
                     .await;
             } else {
+                failed_attempts = failed_attempts.saturating_add(1);
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 let _ = writer
                     .write_all(b"535 5.7.8 Authentication credentials invalid\r\n")
                     .await;
+                if failed_attempts >= 3 {
+                    break;
+                }
             }
             continue;
         }
         if auth_login_step == 1 {
+            pending_login_user = decode_smtp_b64_utf8(trimmed_bytes);
             auth_login_step = 2;
             let _ = writer.write_all(b"334 UGFzc3dvcmQ6\r\n").await;
             continue;
         } else if auth_login_step == 2 {
             auth_login_step = 0;
-            if check_smtp_login_pass(state.config.local_password.as_deref(), trimmed_bytes) {
-                authed = true;
+            let user = pending_login_user.take().unwrap_or_default();
+            let matched = match decode_smtp_b64_utf8(trimmed_bytes) {
+                Some(pass) => registry.authenticate_mua(&user, &pass).await,
+                None => None,
+            };
+            if let Some(st) = matched {
+                authed_state = Some(st);
+                failed_attempts = 0;
                 let _ = writer
                     .write_all(b"235 2.7.0 Authentication successful\r\n")
                     .await;
             } else {
+                failed_attempts = failed_attempts.saturating_add(1);
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 let _ = writer
                     .write_all(b"535 5.7.8 Authentication credentials invalid\r\n")
                     .await;
+                if failed_attempts >= 3 {
+                    break;
+                }
             }
             continue;
         }
@@ -124,6 +156,13 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
         if in_data {
             if trimmed_bytes == b"." {
                 in_data = false;
+                let Some(state) = authed_state.as_ref() else {
+                    data_buf.clear();
+                    data_overflow_bytes = 0;
+                    recipients.clear();
+                    let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
+                    continue;
+                };
                 if data_overflow_bytes > 0 {
                     let total = data_buf.len().saturating_add(data_overflow_bytes);
                     let mib = (total as f64) / 1_048_576.0;
@@ -155,7 +194,7 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
                             &subject,
                             &body,
                             attachments.clone(),
-                            AuthMode::SignedPecGrade,
+                            AuthMode::SignedNonRepudiable,
                         )
                         .await
                     {
@@ -224,9 +263,11 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
         } else if upper.starts_with("AUTH LOGIN") {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 3 {
+                pending_login_user = decode_smtp_b64_utf8(parts[2].as_bytes());
                 auth_login_step = 2;
                 let _ = writer.write_all(b"334 UGFzc3dvcmQ6\r\n").await;
             } else {
+                pending_login_user = None;
                 auth_login_step = 1;
                 let _ = writer.write_all(b"334 VXNlcm5hbWU6\r\n").await;
             }
@@ -235,25 +276,48 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
             let _ = writer.write_all(b"334 \r\n").await;
         } else if upper.starts_with("AUTH PLAIN ") {
             let b64_arg = line[11..].trim();
-            if check_smtp_plain_auth(state.config.local_password.as_deref(), b64_arg.as_bytes()) {
-                authed = true;
+            let matched = match decode_smtp_plain_credentials(b64_arg.as_bytes()) {
+                Some((u, p)) => registry.authenticate_mua(&u, &p).await,
+                None => None,
+            };
+            if let Some(st) = matched {
+                authed_state = Some(st);
+                failed_attempts = 0;
                 let _ = writer
                     .write_all(b"235 2.7.0 Authentication successful\r\n")
                     .await;
             } else {
+                failed_attempts = failed_attempts.saturating_add(1);
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 let _ = writer
                     .write_all(b"535 5.7.8 Authentication credentials invalid\r\n")
                     .await;
+                if failed_attempts >= 3 {
+                    break;
+                }
             }
         } else if upper.starts_with("MAIL FROM:") {
-            if !authed {
+            let Some(state) = authed_state.as_ref() else {
                 let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
+                continue;
+            };
+            let raw_sender = extract_angle_or_token_addr(line[10..].trim());
+            if !raw_sender.is_empty()
+                && !AccountRegistry::address_matches_account(
+                    &raw_sender,
+                    &state.config.address,
+                    &state.mnemonic_tag,
+                )
+            {
+                let _ = writer
+                    .write_all(b"550 5.7.1 Sender address rejected: not owned by authenticated account\r\n")
+                    .await;
             } else {
                 recipients.clear();
                 let _ = writer.write_all(b"250 2.1.0 Ok\r\n").await;
             }
         } else if upper.starts_with("RCPT TO:") {
-            if !authed {
+            if authed_state.is_none() {
                 let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
             } else {
                 let raw = line[8..].trim();
@@ -264,7 +328,7 @@ async fn handle_smtp_conn(stream: TcpStream, state: Arc<AppState>) {
                 let _ = writer.write_all(b"250 2.1.5 Ok\r\n").await;
             }
         } else if upper == "DATA" {
-            if !authed {
+            if authed_state.is_none() {
                 let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
             } else if recipients.is_empty() {
                 let _ = writer.write_all(b"503 5.5.1 Need RCPT TO before DATA\r\n").await;

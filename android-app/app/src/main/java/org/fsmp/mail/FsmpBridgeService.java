@@ -21,6 +21,7 @@ import java.io.InputStreamReader;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
@@ -115,11 +116,18 @@ public class FsmpBridgeService extends Service {
         String lanIp = prefs.getString("lanIp", "192.168.11.59");
         String orgCert = prefs.getString("orgCert", "");
         String localPass = prefs.getString("localPass", "");
+        String adminToken = ensureAdminToken(prefs);
 
         if (!configured || address.isEmpty() || seedHex.isEmpty()) {
             shouldRun = false;
             stopSelf();
             return START_NOT_STICKY;
+        }
+
+        if (localPass.isEmpty()) {
+            // Preserve seamless upgrade for profiles created before localPass existed
+            localPass = "fsmp";
+            prefs.edit().putString("localPass", localPass).apply();
         }
 
         shouldRun = true;
@@ -132,13 +140,27 @@ public class FsmpBridgeService extends Service {
             startForeground(NOTIF_ID, notif);
         }
 
-        String cfgSig = address + "|" + seedHex + "|" + relayUrl + "|" + lanIp + "|" + orgCert + "|" + localPass;
+        String cfgSig = address + "|" + seedHex + "|" + relayUrl + "|" + lanIp + "|" + orgCert + "|" + localPass + "|" + adminToken;
         if (ACTION_ENSURE_RUNNING.equals(action) && isDaemonAlive() && cfgSig.equals(activeConfigSignature)) {
             return START_STICKY;
         }
 
-        restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, localPass, cfgSig);
+        restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, localPass, adminToken, cfgSig);
         return START_STICKY;
+    }
+
+    public static String ensureAdminToken(SharedPreferences prefs) {
+        String existing = prefs.getString("adminToken", "");
+        if (existing != null && existing.trim().length() >= 32) {
+            return existing.trim();
+        }
+        byte[] rnd = new byte[32];
+        new SecureRandom().nextBytes(rnd);
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : rnd) sb.append(String.format("%02x", b));
+        String tok = sb.toString();
+        prefs.edit().putString("adminToken", tok).apply();
+        return tok;
     }
 
     @Override
@@ -212,6 +234,7 @@ public class FsmpBridgeService extends Service {
             String lanIp,
             String orgCert,
             String localPass,
+            String adminToken,
             String cfgSig
     ) {
         stopDaemon();
@@ -268,6 +291,11 @@ public class FsmpBridgeService extends Service {
             } else {
                 env.remove("FSMP_LOCAL_PASSWORD");
             }
+            if (adminToken != null && !adminToken.trim().isEmpty()) {
+                env.put("FSMP_ADMIN_TOKEN", adminToken.trim());
+            } else {
+                env.remove("FSMP_ADMIN_TOKEN");
+            }
 
             appendLog("[bridge] Starting native ARM64 fsmpd for " + address + " -> " + relayUrl);
             final Process p = pb.start();
@@ -299,7 +327,7 @@ public class FsmpBridgeService extends Service {
                         appendLog("[watchdog] Native fsmpd exited unexpectedly (code " + exitCode + "); respawning in 2s...");
                         Thread.sleep(2000L);
                         if (shouldRun && myGen == daemonGeneration) {
-                            restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, localPass, cfgSig);
+                            restartDaemon(address, seedHex, relayUrl, lanIp, orgCert, localPass, adminToken, cfgSig);
                         }
                     }
                 } catch (InterruptedException ignored) {

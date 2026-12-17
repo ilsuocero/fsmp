@@ -11,6 +11,7 @@ services:
       FSMP_POW_BITS: "14"
       FSMP_STAMP_BITS: "12"
       FSMP_DATA_DIR: "/data"
+      FSMP_ALLOW_PRIVATE_PEERS: "1"
     ports:
       - "127.0.0.1:7700:7700"
     volumes:
@@ -33,6 +34,8 @@ services:
       FSMP_IMAP_ADDR: "0.0.0.0:1143"
       FSMP_SMTP_ADDR: "0.0.0.0:1025"
       FSMP_COVER_SECS: "45"
+      FSMP_LOCAL_PASSWORD: "lab-local-pass-alice-128bit"
+      FSMP_ADMIN_TOKEN: "lab-admin-token-alice-0123456789abcdef"
     ports:
       - "127.0.0.1:7780:7780"
       - "127.0.0.1:1143:1143"
@@ -57,6 +60,8 @@ services:
       FSMP_IMAP_ADDR: "0.0.0.0:1143"
       FSMP_SMTP_ADDR: "0.0.0.0:1025"
       FSMP_COVER_SECS: "45"
+      FSMP_LOCAL_PASSWORD: "lab-local-pass-alice-128bit"
+      FSMP_ADMIN_TOKEN: "lab-admin-token-alice-0123456789abcdef"
     ports:
       - "127.0.0.1:7781:7780"
     volumes:
@@ -81,8 +86,13 @@ services:
       FSMP_IMAP_ADDR: "0.0.0.0:1143"
       FSMP_SMTP_ADDR: "0.0.0.0:1025"
       FSMP_COVER_SECS: "45"
+      FSMP_LOCAL_PASSWORD: "lab-local-pass-bob-128bit"
+      FSMP_ADMIN_TOKEN: "lab-admin-token-bob-0123456789abcdef"
+      FSMP_P2P_ADDR: "0.0.0.0:7790"
+      FSMP_DIRECT_ENDPOINT: "http://fsmp-bob-acme:7790"
     ports:
       - "127.0.0.1:7782:7780"
+      - "127.0.0.1:7792:7790"
       - "127.0.0.1:2143:1143"
       - "127.0.0.1:2025:1025"
     volumes:
