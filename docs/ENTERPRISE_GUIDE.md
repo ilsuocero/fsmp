@@ -22,15 +22,20 @@ Unlike legacy Exchange, Postfix, or Dovecot servers, an FSMP enterprise relay **
 
 ## 2. Step 1 — Deploy or Scale Your Enterprise ZK-Relay
 
-`server-node` requires **Node.js >= 22.5.0** (for built-in `node:sqlite` WAL storage). Follow [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md) to deploy behind Nginx + Let's Encrypt TLS (`access_log off`).
+`server-node` requires **Node.js `>= 22.5.0`** (for built-in `node:sqlite` WAL storage). Follow [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md) to deploy behind **Nginx or Apache 2.4 (`2.4.41+`) + Let's Encrypt TLS** while satisfying all **6 mandatory (`MUST`) reverse-proxy and federation invariants** (strict matching `443` SSL cert, preserved Certbot `443` blocks on config updates, loopback `X-Real-IP` anti-spoofing overwrite with `FSMP_TRUST_PROXY=1`, `/ws` WebSocket upgrade + `>= 90s` proxy timeout, zero-logging `access_log off` / `CustomLog /dev/null`, and disabled body rewriters with `1–2 MiB` body caps).
 
-| Environment Variable | Default | Recommended Enterprise (`16 GiB`) | Purpose |
+| Environment Variable | Default | Recommended Production / Enterprise | Purpose |
 | :--- | :--- | :--- | :--- |
+| `FSMP_SELF_URL` | *(empty)* | **`https://fsmp.<domain>`** | Canonical HTTPS base URL advertised to federation peers |
+| `FSMP_PEERS` | *(empty)* | **`https://<peer1>,https://<peer2>`** | Comma-separated trusted peer relay URLs for bidirectional gossip |
 | `FSMP_MAX_BLOBS` | `8192` (`2 GiB`) | **`65536`** (`16 GiB`) | Uniform `256 KiB` attachment chunk quota (with per-uploader caps) |
 | `FSMP_MAX_FRAMES_PER_MAILBOX` | `2000` | **`10000`** | Max `priority` encrypted `4096 B` frames per mailbox |
+| `FSMP_MAX_TOTAL_FRAMES` | *(unlimited/config)* | **`50000`** | Global frame cap (`pow`-lane eviction protects `priority` mail first) |
 | `FSMP_MAX_POW_FRAMES_PER_MAILBOX` | `256` | `256`–`512` | Isolated `pow` lane cap protecting against cold-contact flooding |
 | `FSMP_BLOB_TTL_DAYS` | `14` | `14`–`30` | Maximum encrypted chunk TTL (clamped to `30` days) |
-| `FSMP_POW_BITS` / `FSMP_STAMP_BITS` | `14` / `12` | `14` / `12` | Claim ledger & anti-spam PoW difficulty (`OrgRootClaim` uses `FSMP_POW_BITS + 2`) |
+| `FSMP_POW_BITS` / `FSMP_STAMP_BITS` | `14` / `12` | **`14` / `14`** *(internet-facing)* | Claim ledger & anti-spam PoW difficulty (`OrgRootClaim` uses `FSMP_POW_BITS + 2`) |
+| `FSMP_RATE_LIMIT_10S` / `FSMP_WRITE_RATE_LIMIT_10S` | `240` / `80` | **`200` / `50`** | Per-IP 10-second read and write sliding-window rate limits |
+| `FSMP_MAX_STREAMS_PER_IP` | `24` | **`24`** | Concurrent WebSocket (`/ws`) + long-poll waiter cap per IP key |
 
 ---
 
