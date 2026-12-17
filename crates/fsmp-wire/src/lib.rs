@@ -807,6 +807,8 @@ pub struct OrgInviteFile {
     pub grant_sig_hex: String,
 }
 
+pub const MIN_CERT_PASSPHRASE_CHARS: usize = 16;
+
 pub fn derive_cert_key_blake3(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"FSMP-CERT-KDF-v1|");
@@ -830,10 +832,10 @@ pub fn encrypt_sovereign_cert<T: Serialize>(
     passphrase: &str,
     payload: &T,
 ) -> Result<SovereignCertEnvelope, WireError> {
-    if passphrase.is_empty() {
-        return Err(WireError::AuthenticationFailed(
-            "certificate passphrase cannot be empty".to_string(),
-        ));
+    if passphrase.chars().count() < MIN_CERT_PASSPHRASE_CHARS {
+        return Err(WireError::AuthenticationFailed(format!(
+            "certificate passphrase must be at least {MIN_CERT_PASSPHRASE_CHARS} characters"
+        )));
     }
     let json = serde_json::to_vec(payload).map_err(|e| WireError::Cbor(e.to_string()))?;
     let mut salt = [0u8; 16];
@@ -1003,17 +1005,23 @@ mod tests {
             claim_epoch: 1,
             fsmp_org_cert: None,
         };
-        let env =
-            encrypt_sovereign_cert("personal-or-mailbox", "p:mario.rossi", "super-segreto", &payload)
-                .unwrap();
-        let decoded: MailboxCertPayload = decrypt_sovereign_cert(&env, "super-segreto").unwrap();
+        assert!(encrypt_sovereign_cert("personal-or-mailbox", "p:mario.rossi", "too-short-12ch", &payload).is_err());
+        let env = encrypt_sovereign_cert(
+            "personal-or-mailbox",
+            "p:mario.rossi",
+            "luna-bosco-fiume-sole-2026",
+            &payload,
+        )
+        .unwrap();
+        let decoded: MailboxCertPayload =
+            decrypt_sovereign_cert(&env, "luna-bosco-fiume-sole-2026").unwrap();
         assert_eq!(decoded.address, "p:mario.rossi");
         assert_eq!(decoded.seed_hex, "11".repeat(32));
-        assert!(decrypt_sovereign_cert::<MailboxCertPayload>(&env, "wrong-pass").is_err());
+        assert!(decrypt_sovereign_cert::<MailboxCertPayload>(&env, "wrong-pass-at-least-16").is_err());
 
         let org_sk = SigningKey::from_bytes(&[31u8; 32]);
         let inv_sk = SigningKey::from_bytes(&[32u8; 32]);
-        let addr = FsmpAddress::parse("o:ticket@narrasite").unwrap();
+        let addr = FsmpAddress::parse("o:ticket@acme-corp").unwrap();
         let inv_pk_hex = hex::encode(inv_sk.verifying_key().to_bytes());
         let (root_pk_hex, grant_sig_hex) = fsmp_identity::issue_org_invite_grant(
             &org_sk,
@@ -1025,7 +1033,7 @@ mod tests {
         .unwrap();
         let invite = OrgInviteFile {
             format: "fsmp-org-invite-v1".to_string(),
-            org: "narrasite".to_string(),
+            org: "acme-corp".to_string(),
             address: addr.canonical(),
             relay_url: "https://fsmp.narrasite.com".to_string(),
             policy_tag: "model-a".to_string(),
@@ -1037,7 +1045,7 @@ mod tests {
         };
         let m_seed = [33u8; 32];
         let (out_addr, fsmp_org_cert) = redeem_org_invite_file(&invite, &m_seed).unwrap();
-        assert_eq!(out_addr.canonical(), "o:ticket@narrasite");
+        assert_eq!(out_addr.canonical(), "o:ticket@acme-corp");
         let (_, sig_part) = fsmp_org_cert.split_once(':').unwrap();
         let mut h = blake3::Hasher::new();
         h.update(b"FSMP-MASTER-SK-v1");

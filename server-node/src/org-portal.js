@@ -53,15 +53,15 @@ export const ORG_PORTAL_HTML = `<!doctype html>
   <section class="card">
     <h2>1. Found New Organization (#org)</h2>
     <div class="sub">Claims your <code>#org</code> namespace on the PoW Merkle Ledger, generates an offline Shamir <code>3-of-5</code> backup, and downloads an encrypted <code>.fsmp-org</code> root vault.</div>
-    <label>Organization Name (e.g. narrasite)</label>
-    <input id="fOrg" placeholder="narrasite" />
+    <label>Organization Name (e.g. acme-corp)</label>
+    <input id="fOrg" placeholder="acme-corp" />
     <label>Default Policy</label>
     <select id="fPolicy">
       <option value="model-a">Model A — Pure Zero-Knowledge (Default)</option>
       <option value="model-b">Model B — Transparent Legal Escrow</option>
     </select>
-    <label>Master Passphrase (encrypts .fsmp-org)</label>
-    <input id="fPass" type="password" placeholder="Strong passphrase (min 8 chars)" />
+    <label>Master Passphrase (encrypts .fsmp-org — min 16 chars)</label>
+    <input id="fPass" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars, e.g. 4 words)" />
     <button id="btnFound" type="button" onclick="foundOrg()">Mine PoW &amp; Found Organization</button>
     <pre id="foundOut" style="display:none;margin-top:10px"></pre>
   </section>
@@ -77,8 +77,8 @@ export const ORG_PORTAL_HTML = `<!doctype html>
     <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
     <label>House-Fire Recovery: Paste JSON array of 3 Shamir shares + Org Name</label>
     <div class="row">
-      <div><input id="rOrg" placeholder="Organization name" /></div>
-      <div><input id="rPass" type="password" placeholder="New .fsmp-org passphrase" /></div>
+      <div><input id="rOrg" placeholder="Organization (e.g. acme-corp)" /></div>
+      <div><input id="rPass" type="password" minlength="16" placeholder="New .fsmp-org passphrase (min 16 chars)" /></div>
     </div>
     <textarea id="rShares" rows="3" placeholder='[ {"index":1, ...}, {"index":3, ...}, {"index":5, ...} ]'></textarea>
     <button class="secondary" type="button" onclick="recoverOrg()">Reconstruct Root Authority from 3 Shares</button>
@@ -89,8 +89,8 @@ export const ORG_PORTAL_HTML = `<!doctype html>
     <div class="sub" id="activeOrgMeta">-</div>
     <div class="row">
       <div>
-        <label>Mailbox Handle (e.g. roberto.mantega, info, support)</label>
-        <input id="pHandle" placeholder="roberto.mantega" />
+        <label>Mailbox Handle (e.g. alice.smith, info, support)</label>
+        <input id="pHandle" placeholder="alice.smith" />
       </div>
       <div>
         <label>Mailbox Policy</label>
@@ -113,8 +113,8 @@ export const ORG_PORTAL_HTML = `<!doctype html>
       <div style="border:1px solid var(--border);border-radius:10px;padding:12px">
         <strong style="color:var(--accent);font-size:13px">Mode B — Pre-Configured Role Mailbox (.fsmpid)</strong>
         <div class="sub" style="margin-top:4px">Ready-to-run encrypted certificate (ideal for <code>info@</code>, <code>support@</code>, or dedicated Desktop/Docker bridges).</div>
-        <label>Department Certificate Passphrase</label>
-        <input id="pCertPass" type="password" placeholder="Passphrase for .fsmpid (min 6 chars)" />
+        <label>Department Certificate Passphrase (min 16 chars)</label>
+        <input id="pCertPass" type="password" minlength="16" placeholder="Strong passphrase for .fsmpid (min 16 chars)" />
         <label>IMAP/SMTP Loopback Port Offset (optional: 0=1143/1025, 1=2143/2025, 2=3143/3025)</label>
         <input id="pPortOffset" type="number" value="2" min="0" max="50" />
         <button class="secondary" type="button" onclick="createPreconfigured()">Issue &amp; Download .fsmpid + Docker Config</button>
@@ -161,7 +161,7 @@ async function foundOrg() {
     const org = FsmpCert.normalizeOrgLabel(document.getElementById('fOrg').value);
     const pol = document.getElementById('fPolicy').value;
     const pass = document.getElementById('fPass').value;
-    if (pass.length < 6) throw new Error('Passphrase must be at least 6 characters');
+    if ([...pass].length < 16) throw new Error('Master passphrase must be at least 16 characters');
 
     setBanner(\`Mining \${relayPowBits + 2}-bit PoW for #\${org} in browser...\`);
     await new Promise((r) => setTimeout(r, 30));
@@ -213,7 +213,7 @@ async function recoverOrg() {
   try {
     const org = FsmpCert.normalizeOrgLabel(document.getElementById('rOrg').value);
     const pass = document.getElementById('rPass').value;
-    if (pass.length < 6) throw new Error('New passphrase must be at least 6 characters');
+    if ([...pass].length < 16) throw new Error('New passphrase must be at least 16 characters');
     const shares = JSON.parse(document.getElementById('rShares').value);
     const seedHex = FsmpCert.recoverShamirSeedHex(shares);
     const res = await fetch('/api/v1/ledger/org/' + encodeURIComponent(org));
@@ -270,7 +270,7 @@ function createPreconfigured() {
     const policyMode = document.getElementById('pPolicy').value;
     const claimEpoch = Number(document.getElementById('pEpoch').value) || 1;
     const pass = document.getElementById('pCertPass').value;
-    if (pass.length < 6) throw new Error('Department passphrase must be >= 6 chars');
+    if ([...pass].length < 16) throw new Error('Department passphrase must be at least 16 characters');
 
     const offset = Number(document.getElementById('pPortOffset').value) || 0;
     const imapPort = 1143 + offset * 1000;

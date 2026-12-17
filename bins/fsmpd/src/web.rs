@@ -374,7 +374,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     <div class="card">
       <h2>Export Encrypted .fsmpid Certificate</h2>
       <p style="font-size:12px;color:var(--muted);margin-top:0">Back up this identity (<code>p:</code> or <code>o:</code>) encrypted with XChaCha20-Poly1305 for multi-device pairing or fire recovery.</p>
-      <input id="certPassInput" type="password" placeholder="Passphrase (min 6 chars)" />
+      <input id="certPassInput" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars, e.g. 4 words)" />
       <button class="secondary" onclick="exportFsmpId()">Download Encrypted .fsmpid</button>
       <div id="certStatus" style="font-size:12px;margin-top:6px;color:var(--muted)"></div>
     </div>
@@ -495,7 +495,7 @@ async function recoverShamir() {
 async function exportFsmpId() {
   const pass = document.getElementById('certPassInput').value.trim();
   const st = document.getElementById('certStatus');
-  if (pass.length < 4) { st.textContent = 'Enter a passphrase (>= 4 chars).'; return; }
+  if ([...pass].length < 16) { st.textContent = 'Enter a strong passphrase (>= 16 chars, e.g. 4 words).'; return; }
   const res = await fetch('/api/cert/export', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ passphrase: pass })

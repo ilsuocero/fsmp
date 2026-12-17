@@ -25,7 +25,7 @@ flowchart TD
    - The library generates a local CSPRNG `256`-bit Master Seed (`64` hex chars), derives `Ed25519` (`FSMP-MASTER-SK-v1`), `X-Wing` (`X25519 + ML-KEM-768`), and `CRDT` sync keys, plus a random loopback password (`FSMP_LOCAL_PASSWORD`).
    - It checks the PoW Merkle Ledger: if `p:mario.rossi` is already claimed (`409`), the UI offers the deterministic memorable suffix derived from the user's public key (e.g. `p:mario.rossi#vela42` → bridge email `mario.rossi.vela42@p.fsmp`).
 2. **Mandatory Encrypted Identity Certificate (`.fsmpid`):**
-   - Immediately after registration, the user supplies a protection passphrase.
+   - Immediately after registration, the user supplies a protection passphrase (minimum **16 characters** — `MIN_CERT_PASSPHRASE_CHARS = 16`, e.g., a 4-word passphrase — to resist AI-assisted cracking and Post-Quantum Grover search on offline cloud backups).
    - The library writes `<alias>.fsmpid` (`fsmp-encrypted-cert-v1`), encrypting the JSON seed bundle with **`blake3-iter-65536`** (`FSMP-CERT-KDF-v1`) + **`XChaCha20-Poly1305`**.
 3. **Second Device Pairing & Live Sync:**
    - On Desktop (or another device), choose **Import `.fsmpid` Certificate**, enter the passphrase, and the second device generates its own device key and converges via encrypted `CRDT` operations (`FrameKind::CrdtSync`).
@@ -64,7 +64,7 @@ sequenceDiagram
 ### Step-by-Step Lifecycle
 
 1. **Phase 0 — Founding the Organization (`#<org>`):**
-   - Admin opens `https://<relay>/org`, enters `<org>` and a Master Passphrase.
+   - Admin opens `https://<relay>/org`, enters `<org>` and a Master Passphrase (minimum **16 characters**, e.g., 4 words).
    - Browser generates `K_org_root`, mines `OrgRootClaim` (`FSMP_POW_BITS + 2`), registers it on `POST /api/v1/ledger/org-claim`, and exports `<org>.fsmp-org` + `3-of-5` Shamir root shares.
 2. **Actor 1 — Creating Mailboxes from `/org`:**
    - Admin unlocks `<org>.fsmp-org` (or reconstructs it via 3 Shamir shares) in browser memory and chooses a handle + policy (`model-a` Zero-Knowledge or `model-b` 2-of-3 legal escrow):

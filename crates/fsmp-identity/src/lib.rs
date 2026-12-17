@@ -785,11 +785,11 @@ mod tests {
     fn mines_and_verifies_org_root_and_delegation_cert() {
         let org_sk = SigningKey::from_bytes(&[9u8; 32]);
         let org_claim =
-            OrgRootClaim::mine_and_sign("narrasite", &org_sk, "model-a", 1, 10).unwrap();
+            OrgRootClaim::mine_and_sign("acme-corp", &org_sk, "model-a", 1, 10).unwrap();
         assert!(org_claim.verify(10).is_ok());
 
         let emp_sk = SigningKey::from_bytes(&[11u8; 32]);
-        let emp_addr = FsmpAddress::parse("o:info@narrasite").unwrap();
+        let emp_addr = FsmpAddress::parse("o:info@acme-corp").unwrap();
         let emp_pk_hex = hex::encode(emp_sk.verifying_key().to_bytes());
         let (root_pk_hex, cert_sig_hex) =
             sign_org_delegation_cert(&org_sk, &emp_addr, &emp_pk_hex, "model-a").unwrap();
@@ -819,7 +819,7 @@ mod tests {
         let invite_sk = SigningKey::from_bytes(&[22u8; 32]);
         let emp_sk = SigningKey::from_bytes(&[23u8; 32]);
 
-        let addr = FsmpAddress::parse("o:laura@narrasite").unwrap();
+        let addr = FsmpAddress::parse("o:laura@acme-corp").unwrap();
         let invite_pk_hex = hex::encode(invite_sk.verifying_key().to_bytes());
         let emp_pk_hex = hex::encode(emp_sk.verifying_key().to_bytes());
         let expires_ms = 2_000_000_000_000u64;
@@ -845,7 +845,7 @@ mod tests {
         assert!(claim.verify(10).is_ok());
 
         let mut spoofed = claim;
-        spoofed.address = "o:admin@narrasite".to_string();
+        spoofed.address = "o:admin@acme-corp".to_string();
         assert!(spoofed.verify(10).is_err());
     }
 }

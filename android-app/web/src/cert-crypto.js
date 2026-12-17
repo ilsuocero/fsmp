@@ -17,6 +17,8 @@ import {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export const MIN_CERT_PASSPHRASE_CHARS = 16;
+
 export function deriveCertKey(passphrase, saltBytes) {
   if (typeof passphrase !== 'string' || passphrase.length === 0) {
     throw new Error('Certificate passphrase cannot be empty');
@@ -36,6 +38,9 @@ export function deriveCertKey(passphrase, saltBytes) {
 }
 
 export function encryptSovereignCert(certKind, hint, passphrase, payload) {
+  if (typeof passphrase !== 'string' || [...passphrase].length < MIN_CERT_PASSPHRASE_CHARS) {
+    throw new Error(`Certificate passphrase must be at least ${MIN_CERT_PASSPHRASE_CHARS} characters`);
+  }
   const salt = randomBytes(16);
   const nonce = randomBytes(24);
   const key = deriveCertKey(passphrase, salt);

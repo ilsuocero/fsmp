@@ -280,8 +280,8 @@ function suggestPersonalTag(prefix) {
 }
 
 function exportIdentityCert() {
-  const pass = prompt('Enter a strong passphrase (>= 6 chars) to encrypt your .fsmpid backup:');
-  if (!pass || pass.length < 6) return setBanner('Passphrase cancelled or too short', true);
+  const pass = prompt('Enter a strong passphrase (>= 16 chars, e.g. 4 words) to encrypt your .fsmpid backup:');
+  if (!pass || [...pass].length < 16) return setBanner('Passphrase cancelled or shorter than 16 characters', true);
   const r = JSON.parse(FsmpBridgeCtl.daemonRequest('POST', '/api/cert/export', JSON.stringify({ passphrase: pass })));
   if (r.error) return setBanner(r.error, true);
   const body = JSON.parse(r.body);
