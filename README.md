@@ -55,7 +55,7 @@ Every feature listed in our architecture and [Threat Model](docs/SECURITY_AND_TH
 | `org` bounded delegations (`cert2:` / `invite2:`), `FSMP-ORG-REVOKE-v1`, opt-in Model B escrow | **Implemented** | [bins/fsmpd/src/bin/fsmp-org.rs](bins/fsmpd/src/bin/fsmp-org.rs), [server-node/src/org-portal.js](server-node/src/org-portal.js) |
 | `Argon2id` `.fsmpid`/`.fsmp-vault`/`.fsmp-org` + unified `3-of-5` `.fsmp-share` recovery + Android Keystore wrapping | **Implemented** | [crates/fsmp-recovery](crates/fsmp-recovery/src/lib.rs), [MainActivity.java](android-app/app/src/main/java/org/fsmp/mail/MainActivity.java) |
 | Cross-language Rust ↔ JS canonical test vectors & 4 `cargo-fuzz` harness targets | **Implemented** | [tests/vectors/fsmp-v0.9-vectors.json](tests/vectors/fsmp-v0.9-vectors.json), [fuzz/](fuzz/Cargo.toml) |
-| Android APK signing with offline release key & F-Droid reproducible metadata | **Partial** | Build script, checksums, and F-Droid recipe ready ([android-app/fdroid/](android-app/fdroid/org.fsmp.mail.yml)); public offline release key fingerprint & F-Droid inclusion pending release cut |
+| Android APK signing with offline release key & F-Droid reproducible metadata | **Implemented / Partial** | Signed `FSMP-Mail-v0.9.0.apk` (RSA-4096, v2+v3) & published cert SHA-256 (`82dbe880...5bdab968`) below; upstream F-Droid inclusion pending release tag submission ([android-app/fdroid/](android-app/fdroid/org.fsmp.mail.yml)) |
 | External independent KT witness cosigning (Sigsum-style) | **Future Roadmap** | Relays & clients cross-check HRW mirrors today; independent witness cosigning planned in M2 |
 | Hybrid `Ed25519 + ML-DSA-65` signatures & `FROST` threshold `K_domain` signing | **Future Roadmap** | Signatures currently use classical strict `Ed25519`; see [ROADMAP.md](ROADMAP.md) |
 | Multi-hop `Sphinx / Nym` mixnet routing, `OpenMLS` groups, `libp2p` DHT, `Loro/Peritext`, external SMTP/DKIM bridge | **Future Roadmap** | Explicit non-goals for `v0.9.0`; documented in [ROADMAP.md](ROADMAP.md) & RFCs |
@@ -110,7 +110,11 @@ Never install unverified binaries or bypass Android security warnings. Verify re
   ```bash
   apksigner verify --verbose --print-certs FSMP-Mail-v0.9.0.apk
   ```
-  Compare the printed certificate `SHA-256 digest` against the fingerprint published in the corresponding signed release tag on [GitHub Releases](https://github.com/ilsuocero/fsmp/releases). *(Note: running `./android-app/build-apk.sh` locally without `FSMP_RELEASE_KEYSTORE` creates a local development keystore strictly for personal testing; official release builds require `FSMP_RELEASE_MODE=1` and an offline release keystore.)*
+  Compare the printed values against the official release signing certificate (`CN=FSMP Mail Release, O=FSMP Open Standard, C=IT`, RSA-4096, APK Signature Scheme v2 + v3):
+  - **Signer #1 certificate SHA-256 digest:** `82dbe88016d5c95a258ab038944b60027a0daa8d4a00009fdfb4f0c35bdab968`
+  - **Signer #1 public key SHA-256 digest:** `e7859c0f9cc1a67f773c7593790a0d0124c8b41eb765408ade1badf6bf636f6f`
+
+  *(Note: running `./android-app/build-apk.sh` locally without `FSMP_RELEASE_KEYSTORE` creates a local development keystore strictly for personal testing; official release builds require `FSMP_RELEASE_MODE=1` and the offline release keystore.)*
 - **F-Droid / Reproducible Packaging:** Reproducible recipe and Fastlane metadata live in [android-app/fdroid/org.fsmp.mail.yml](android-app/fdroid/org.fsmp.mail.yml) and [fastlane/metadata/android/en-US/](fastlane/metadata/android/en-US/short_description.txt).
 - **Generate Checksums:** Maintainers run [`scripts/release-checksums.sh`](scripts/release-checksums.sh) on built `dist/` bundles.
 
@@ -124,6 +128,7 @@ Never install unverified binaries or bypass Android security warnings. Verify re
 | [docs/SECURITY_AND_THREAT_MODEL.md](docs/SECURITY_AND_THREAT_MODEL.md) | Threat model, honest anti-spam & KT bounds, and eIDAS/PEC legal comparison |
 | [docs/SECURITY_INVARIANTS.md](docs/SECURITY_INVARIANTS.md) | Numbered security invariants mapped directly to Rust, Node, Web & Lab tests |
 | [docs/adr/0001-cryptographic-domains-and-fsmp-addressing.md](docs/adr/0001-cryptographic-domains-and-fsmp-addressing.md) | ADR-0001: Rationale for `.fsmp` cryptographic & DNS-anchored domains |
+| [docs/adr/0002-strict-open-vs-dns-org-domains-and-mandatory-cds-setup.md](docs/adr/0002-strict-open-vs-dns-org-domains-and-mandatory-cds-setup.md) | ADR-0002: Strict `open` vs DNS `org` classes, mandatory `/setup`, and anti-phishing badges |
 | [docs/rfcs/0001–0005](docs/rfcs/0001-addressing-and-pow-ledger.md) | Formal `CC0-1.0` specifications & [canonical v0.9.0 test vectors](tests/vectors/fsmp-v0.9-vectors.json) |
 | [docs/MAILBOX_WORKFLOWS.md](docs/MAILBOX_WORKFLOWS.md) | Personal open-domain onboarding, `.fsmp-vault`, QR pairing, `AddressRedirect`, Shamir `3-of-5` |
 | [docs/ENTERPRISE_GUIDE.md](docs/ENTERPRISE_GUIDE.md) | Org DNS domain setup (`acme.example.fsmp` / `company.it.fsmp`), DMZ/Intranet firewalls, `cert2:`/`invite2:`, revocation, Model B |
