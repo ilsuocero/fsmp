@@ -100,17 +100,53 @@ fn main() {
     );
 
     let parsed_url: tauri::Url = http_url.parse().expect("Invalid local FSMP URL");
+    let allowed_url = parsed_url.clone();
 
     tauri::Builder::default()
         .setup(move |app| {
+            let nav_base = allowed_url.clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url.clone()))
                 .title("FSMP Mail")
                 .inner_size(1180.0, 820.0)
                 .min_inner_size(380.0, 600.0)
                 .initialization_script(&init_script)
+                .on_navigation(move |nav_url| is_allowed_webview_navigation(nav_url, &nav_base))
                 .build()?;
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("Failed running FSMP Mail Desktop");
+}
+
+fn is_allowed_webview_navigation(nav_url: &tauri::Url, allowed_url: &tauri::Url) -> bool {
+    nav_url.as_str() == "about:blank"
+        || (nav_url.scheme() == allowed_url.scheme()
+            && nav_url.host_str() == allowed_url.host_str()
+            && nav_url.port_or_known_default() == allowed_url.port_or_known_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_webview_blocks_external_navigation() {
+        let local: tauri::Url = "http://127.0.0.1:7780/".parse().unwrap();
+        assert!(is_allowed_webview_navigation(
+            &"http://127.0.0.1:7780/index.html".parse().unwrap(),
+            &local
+        ));
+        assert!(is_allowed_webview_navigation(
+            &"about:blank".parse().unwrap(),
+            &local
+        ));
+        assert!(!is_allowed_webview_navigation(
+            &"https://evil.example/phish".parse().unwrap(),
+            &local
+        ));
+        assert!(!is_allowed_webview_navigation(
+            &"http://127.0.0.1:9999/".parse().unwrap(),
+            &local
+        ));
+    }
 }

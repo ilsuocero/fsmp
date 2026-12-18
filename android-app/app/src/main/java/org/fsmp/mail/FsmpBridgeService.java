@@ -13,6 +13,9 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.SystemClock;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
 import android.util.Log;
 
 import java.io.BufferedReader;
@@ -20,6 +23,7 @@ import java.io.File;
 import java.io.InputStreamReader;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -28,6 +32,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
 public class FsmpBridgeService extends Service {
     public static final String ACTION_START_OR_RESTART = "org.fsmp.mail.START_OR_RESTART";
     public static final String ACTION_ENSURE_RUNNING = "org.fsmp.mail.ENSURE_RUNNING";
@@ -35,6 +44,8 @@ public class FsmpBridgeService extends Service {
     public static final String PREFS_NAME = "fsmp_bridge";
 
     private static final String LOG_TAG = "FSMPBridge";
+    private static final String KEYSTORE_ALIAS = "FSMP_PREFS_AES_KEY_V1";
+    private static final String ENC_PREFIX = "enc:v1:";
     private static final String CHANNEL_ID = "fsmp_bridge_channel";
     private static final int NOTIF_ID = 101;
     private static final String ALERT_CHANNEL_ID = "fsmp_alert_channel";
@@ -111,19 +122,19 @@ public class FsmpBridgeService extends Service {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         boolean configured = prefs.getBoolean("configured", false);
         String address = prefs.getString("address", "");
-        String seedHex = prefs.getString("seedHex", "");
+        String seedHex = getSecretPref(prefs, "seedHex", "");
         String relayUrl = prefs.getString("relayUrl", "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com");
         String lanIp = prefs.getString("lanIp", "");
         String orgCert = prefs.getString("orgCert", "");
-        String localPass = prefs.getString("localPass", "");
+        boolean hasLegacySeedOnly = prefs.contains("seedHex") && !prefs.contains("localPass");
+        String localPass = getSecretPref(prefs, "localPass", "");
         String adminToken = ensureAdminToken(prefs);
         ensureDataDirName(prefs, address, seedHex);
         int coverSecs = prefs.getInt("coverSecs", 300);
 
         if (configured && localPass.isEmpty()) {
-            // Preserve seamless upgrade for profiles created before localPass existed
-            localPass = "fsmp";
-            prefs.edit().putString("localPass", localPass).apply();
+            localPass = hasLegacySeedOnly ? "fsmp" : generateRandomHex(16);
+            putSecretPref(prefs, "localPass", localPass);
         }
 
         shouldRun = true;
@@ -147,17 +158,89 @@ public class FsmpBridgeService extends Service {
         return START_STICKY;
     }
 
+    private static SecretKey getOrCreatePrefsKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias(KEYSTORE_ALIAS)) {
+            return (SecretKey) ks.getKey(KEYSTORE_ALIAS, null);
+        }
+        KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        kg.init(new KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build());
+        return kg.generateKey();
+    }
+
+    public static synchronized void putSecretPref(SharedPreferences prefs, String key, String plaintext) {
+        if (plaintext == null || plaintext.isEmpty()) {
+            prefs.edit().remove(key).apply();
+            return;
+        }
+        try {
+            SecretKey sk = getOrCreatePrefsKey();
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, sk);
+            byte[] iv = cipher.getIV();
+            byte[] ct = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
+            String encoded = ENC_PREFIX
+                    + Base64.encodeToString(iv, Base64.NO_WRAP)
+                    + ":"
+                    + Base64.encodeToString(ct, Base64.NO_WRAP);
+            prefs.edit().putString(key, encoded).apply();
+        } catch (Exception e) {
+            appendLog("[error] Keystore encryption failed for " + key + ": " + e.getMessage());
+            throw new IllegalStateException("AndroidKeyStore unavailable for secret storage", e);
+        }
+    }
+
+    public static synchronized String getSecretPref(SharedPreferences prefs, String key, String defaultVal) {
+        String raw = prefs.getString(key, null);
+        if (raw == null || raw.isEmpty()) {
+            return defaultVal;
+        }
+        if (raw.startsWith(ENC_PREFIX)) {
+            try {
+                String rest = raw.substring(ENC_PREFIX.length());
+                int colon = rest.indexOf(':');
+                if (colon <= 0) return defaultVal;
+                byte[] iv = Base64.decode(rest.substring(0, colon), Base64.DEFAULT);
+                byte[] ct = Base64.decode(rest.substring(colon + 1), Base64.DEFAULT);
+                SecretKey sk = getOrCreatePrefsKey();
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, sk, new GCMParameterSpec(128, iv));
+                return new String(cipher.doFinal(ct), StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                appendLog("[error] Keystore decryption failed for " + key + ": " + e.getMessage());
+                return defaultVal;
+            }
+        }
+        // Transparent migration of legacy plaintext entry into AndroidKeyStore AES-GCM
+        try {
+            putSecretPref(prefs, key, raw);
+        } catch (Exception ignored) {
+        }
+        return raw;
+    }
+
+    public static String generateRandomHex(int numBytes) {
+        byte[] rnd = new byte[numBytes];
+        new SecureRandom().nextBytes(rnd);
+        StringBuilder sb = new StringBuilder(numBytes * 2);
+        for (byte b : rnd) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
     public static String ensureAdminToken(SharedPreferences prefs) {
-        String existing = prefs.getString("adminToken", "");
+        String existing = getSecretPref(prefs, "adminToken", "");
         if (existing != null && existing.trim().length() >= 32) {
             return existing.trim();
         }
-        byte[] rnd = new byte[32];
-        new SecureRandom().nextBytes(rnd);
-        StringBuilder sb = new StringBuilder(64);
-        for (byte b : rnd) sb.append(String.format("%02x", b));
-        String tok = sb.toString();
-        prefs.edit().putString("adminToken", tok).apply();
+        String tok = generateRandomHex(32);
+        putSecretPref(prefs, "adminToken", tok);
         return tok;
     }
 

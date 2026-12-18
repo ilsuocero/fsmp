@@ -25,6 +25,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -57,6 +58,10 @@ public class MainActivity extends Activity {
     private String pendingCloudContent = "";
     private String pendingCloudFileName = "";
 
+    private static String jsonError(String msg) {
+        return "{\"error\":" + JSONObject.quote(msg != null ? msg : "Unknown error") + "}";
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -84,9 +89,37 @@ public class MainActivity extends Activity {
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
-        ws.setAllowFileAccess(true);
+        ws.setAllowFileAccess(false);
+        ws.setAllowContentAccess(false);
+        ws.setAllowFileAccessFromFileURLs(false);
+        ws.setAllowUniversalAccessFromFileURLs(false);
         ws.setMediaPlaybackRequiresUserGesture(false);
-        webView.setWebViewClient(new WebViewClient());
+        webView.setWebViewClient(new WebViewClient() {
+            private boolean isAllowedNavigation(Uri u) {
+                if (u == null) return false;
+                String scheme = u.getScheme();
+                if ("file".equals(scheme)) {
+                    String path = u.getPath();
+                    return path != null && path.startsWith("/android_asset/") && !path.contains("..");
+                }
+                if ("http".equals(scheme)) {
+                    String host = u.getHost();
+                    int port = u.getPort();
+                    return ("127.0.0.1".equals(host) || "localhost".equals(host)) && port == 7780;
+                }
+                return false;
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return !isAllowedNavigation(request != null ? request.getUrl() : null);
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return !isAllowedNavigation(url != null ? Uri.parse(url) : null);
+            }
+        });
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(
@@ -120,6 +153,17 @@ public class MainActivity extends Activity {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 runOnUiThread(() -> {
+                    Uri origin = request.getOrigin();
+                    boolean trustedOrigin = origin != null && (
+                            "file".equals(origin.getScheme())
+                                    || ("http".equals(origin.getScheme())
+                                    && origin.getPort() == 7780
+                                    && ("127.0.0.1".equals(origin.getHost()) || "localhost".equals(origin.getHost())))
+                    );
+                    if (!trustedOrigin) {
+                        request.deny();
+                        return;
+                    }
                     String[] resources = request.getResources();
                     boolean wantsVideo = false;
                     if (resources != null) {
@@ -130,7 +174,11 @@ public class MainActivity extends Activity {
                             }
                         }
                     }
-                    if (wantsVideo && Build.VERSION.SDK_INT >= 23
+                    if (!wantsVideo) {
+                        request.deny();
+                        return;
+                    }
+                    if (Build.VERSION.SDK_INT >= 23
                             && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                         if (pendingPermissionRequest != null) {
                             pendingPermissionRequest.deny();
@@ -139,7 +187,7 @@ public class MainActivity extends Activity {
                         requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_PERM);
                         return;
                     }
-                    request.grant(resources);
+                    request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
                 });
             }
         });
@@ -296,13 +344,12 @@ public class MainActivity extends Activity {
                 JSONObject out = new JSONObject();
                 out.put("configured", prefs.getBoolean("configured", false));
                 out.put("address", prefs.getString("address", ""));
-                out.put("seedHex", prefs.getString("seedHex", ""));
                 out.put("relayUrl", prefs.getString("relayUrl", "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com"));
                 out.put("lanIp", prefs.getString("lanIp", ""));
                 out.put("orgCert", prefs.getString("orgCert", ""));
                 boolean wasConfigured = prefs.getBoolean("configured", false);
-                String localPass = prefs.getString("localPass", "");
-                if (localPass.isEmpty() && wasConfigured) {
+                String localPass = FsmpBridgeService.getSecretPref(prefs, "localPass", "");
+                if (localPass.isEmpty() && wasConfigured && prefs.contains("seedHex")) {
                     localPass = "fsmp";
                 }
                 out.put("localPass", localPass);
@@ -333,7 +380,7 @@ public class MainActivity extends Activity {
                 }
                 return out.toString();
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                return jsonError(e.getMessage());
             }
         }
 
@@ -362,28 +409,24 @@ public class MainActivity extends Activity {
 
                 SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
                 boolean wasConfigured = prefs.getBoolean("configured", false);
-                String localPass = prefs.getString("localPass", "");
+                String localPass = FsmpBridgeService.getSecretPref(prefs, "localPass", "");
                 if (localPass.isEmpty()) {
-                    if (wasConfigured) {
+                    if (wasConfigured && prefs.contains("seedHex")) {
                         localPass = "fsmp";
                     } else {
-                        byte[] rnd = new byte[6];
-                        new SecureRandom().nextBytes(rnd);
-                        StringBuilder lp = new StringBuilder("fsmp-");
-                        for (byte x : rnd) lp.append(String.format("%02x", x));
-                        localPass = lp.toString();
+                        localPass = FsmpBridgeService.generateRandomHex(16);
                     }
                 }
 
                 prefs.edit()
                         .putBoolean("configured", true)
                         .putString("address", cleanAddr)
-                        .putString("seedHex", cleanSeed)
                         .putString("relayUrl", cleanRelay)
                         .putString("lanIp", lanIp == null ? "" : lanIp.trim())
                         .putString("orgCert", orgCert == null ? "" : orgCert.trim().toLowerCase(Locale.ROOT))
-                        .putString("localPass", localPass)
                         .apply();
+                FsmpBridgeService.putSecretPref(prefs, "seedHex", cleanSeed);
+                FsmpBridgeService.putSecretPref(prefs, "localPass", localPass);
 
                 String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
                 FsmpKeepaliveJobService.schedule(MainActivity.this);
@@ -394,7 +437,7 @@ public class MainActivity extends Activity {
                 }
                 return getStateJson();
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                return jsonError(e.getMessage());
             }
         }
 
@@ -430,7 +473,7 @@ public class MainActivity extends Activity {
                 cm.setPrimaryClip(ClipData.newPlainText(label != null ? label : "FSMP", text != null ? text : ""));
                 return "{\"ok\":true}";
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                return jsonError(e.getMessage());
             }
         }
 
@@ -464,7 +507,7 @@ public class MainActivity extends Activity {
                 }
                 return getStateJson();
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                return jsonError(e.getMessage());
             }
         }
 
@@ -472,10 +515,27 @@ public class MainActivity extends Activity {
         public String daemonRequest(String method, String path, String bodyJson) {
             HttpURLConnection conn = null;
             try {
+                if (path == null || !path.startsWith("/api/")) {
+                    return "{\"error\":\"Invalid daemon API path\"}";
+                }
+                for (int i = 0; i < path.length(); i++) {
+                    char ch = path.charAt(i);
+                    if (ch < 0x20 || ch == 0x7f || Character.isWhitespace(ch)) {
+                        return "{\"error\":\"Invalid control/whitespace character in path\"}";
+                    }
+                }
+                URL u = new URL("http://127.0.0.1:7780" + path);
+                if (!"http".equals(u.getProtocol())
+                        || !"127.0.0.1".equals(u.getHost())
+                        || u.getPort() != 7780
+                        || u.getUserInfo() != null
+                        || !u.getPath().startsWith("/api/")) {
+                    return "{\"error\":\"Blocked non-loopback daemon target\"}";
+                }
                 SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
                 String adminToken = FsmpBridgeService.ensureAdminToken(prefs);
-                URL u = new URL("http://127.0.0.1:7780" + path);
                 conn = (HttpURLConnection) u.openConnection();
+                conn.setInstanceFollowRedirects(false);
                 conn.setRequestMethod(method);
                 conn.setConnectTimeout(3000);
                 conn.setReadTimeout(10000);
@@ -506,7 +566,7 @@ public class MainActivity extends Activity {
                 res.put("body", new String(baos.toByteArray(), StandardCharsets.UTF_8));
                 return res.toString();
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                return jsonError(e.getMessage());
             } finally {
                 if (conn != null) conn.disconnect();
             }
@@ -529,7 +589,7 @@ public class MainActivity extends Activity {
                         JSONObject acc = accounts.getJSONObject(i);
                         String accAddr = acc.optString("address", "");
                         String accBridge = acc.optString("bridgeEmail", toBridgeEmail(accAddr));
-                        String accPass = acc.optString("localPassword", prefs.getString("localPass", "fsmp"));
+                        String accPass = acc.optString("localPassword", FsmpBridgeService.getSecretPref(prefs, "localPass", "fsmp"));
                         if (accAddr.isEmpty()) continue;
                         if (i == 0 || acc.optBoolean("isPrimary", false)) {
                             primaryBridgeEmail = accBridge;
@@ -547,7 +607,7 @@ public class MainActivity extends Activity {
                     if (st != null && st.has("bridgeEmail")) {
                         bridgeEmail = st.getString("bridgeEmail");
                     }
-                    String localPass = prefs.getString("localPass", "fsmp");
+                    String localPass = FsmpBridgeService.getSecretPref(prefs, "localPass", "fsmp");
                     if (localPass.isEmpty()) localPass = "fsmp";
                     primaryBridgeEmail = bridgeEmail;
                     singleAddress = address;
@@ -575,7 +635,7 @@ public class MainActivity extends Activity {
                 out.put("count", exportedCount);
                 return out.toString();
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                return jsonError(e.getMessage());
             }
         }
 
@@ -618,7 +678,7 @@ public class MainActivity extends Activity {
                 out.put("bridgeEmail", accBridge);
                 return out.toString();
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                return jsonError(e.getMessage());
             }
         }
 
@@ -632,7 +692,7 @@ public class MainActivity extends Activity {
                 out.put("fileName", cleanName);
                 return out.toString();
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                return jsonError(e.getMessage());
             }
         }
 
@@ -695,7 +755,7 @@ public class MainActivity extends Activity {
                 out.put("fileName", cleanName);
                 return out.toString();
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                return jsonError(e.getMessage());
             } finally {
                 if (conn != null) conn.disconnect();
             }
@@ -710,7 +770,7 @@ public class MainActivity extends Activity {
                     ed.putString("address", primaryAddress.trim().toLowerCase(Locale.ROOT));
                 }
                 if (seedHex != null && seedHex.trim().matches("^[0-9a-fA-F]{64}$")) {
-                    ed.putString("seedHex", seedHex.trim().toLowerCase(Locale.ROOT));
+                    FsmpBridgeService.putSecretPref(prefs, "seedHex", seedHex.trim().toLowerCase(Locale.ROOT));
                 }
                 if (relayCsv != null && !relayCsv.trim().isEmpty()) {
                     ed.putString("relayUrl", relayCsv.trim());
@@ -722,7 +782,7 @@ public class MainActivity extends Activity {
                 FsmpKeepaliveJobService.schedule(MainActivity.this);
                 return "{\"ok\":true}";
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                return jsonError(e.getMessage());
             }
         }
 

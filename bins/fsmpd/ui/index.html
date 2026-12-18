@@ -973,17 +973,32 @@ async function handlePickedFileText(purpose, textContent) {
       setBanner(`Loaded Shamir share #${idx} (${collectedShamirShares.length}/3 needed)`);
       return;
     }
-    if (obj.format === 'fsmp-personal-usb-recovery-v1' || obj.questions || purpose === 'usb-recovery') {
+    if (obj.format === 'fsmp-personal-usb-recovery-v1' || obj.questions || obj.slots || purpose === 'usb-recovery') {
       pendingUsbVault = obj;
       document.getElementById('certDecryptPane').style.display = 'none';
       document.getElementById('usbUnlockPane').style.display = 'block';
-      document.getElementById('usbUnlockAddr').textContent = `Identity: ${obj.address} (answer any 3 of 5)`;
-      const rows = (obj.shares || []).map((s) => `
-        <div class="qa-box">
-          <div style="font-size:12px;color:var(--accent);margin-bottom:4px">Q#${s.index}: ${escHtml(s.question)}</div>
-          <input id="recUsbA_${s.index}" type="password" placeholder="Optional answer #${s.index}" />
-        </div>`).join('');
-      document.getElementById('usbUnlockRows').innerHTML = rows;
+      document.getElementById('usbUnlockAddr').textContent = `Identity: ${obj.address || ''} (answer any 3 of 5)`;
+      const rowsContainer = document.getElementById('usbUnlockRows');
+      rowsContainer.replaceChildren();
+      const rawSlots = Array.isArray(obj.slots) ? obj.slots : (Array.isArray(obj.shares) ? obj.shares : []);
+      for (const s of rawSlots) {
+        const idxNum = Number(s?.index);
+        if (!Number.isInteger(idxNum) || idxNum < 1 || idxNum > 20) continue;
+        const box = document.createElement('div');
+        box.className = 'qa-box';
+        const lbl = document.createElement('div');
+        lbl.style.fontSize = '12px';
+        lbl.style.color = 'var(--accent)';
+        lbl.style.marginBottom = '4px';
+        lbl.textContent = `Q#${idxNum}: ${String(s?.question ?? '')}`;
+        const inp = document.createElement('input');
+        inp.id = `recUsbA_${idxNum}`;
+        inp.type = 'password';
+        inp.placeholder = `Optional answer #${idxNum}`;
+        box.appendChild(lbl);
+        box.appendChild(inp);
+        rowsContainer.appendChild(box);
+      }
       document.getElementById('modalUnlockCard').style.display = 'block';
       return;
     }
@@ -1040,10 +1055,16 @@ async function confirmDecryptBackup() {
 async function confirmUsbUnlock() {
   if (!pendingUsbVault) return;
   try {
-    const answers = (pendingUsbVault.shares || []).map((s) => ({
-      index: s.index,
-      answer: document.getElementById(`recUsbA_${s.index}`)?.value || '',
-    }));
+    const slots = Array.isArray(pendingUsbVault.slots)
+      ? pendingUsbVault.slots
+      : (Array.isArray(pendingUsbVault.shares) ? pendingUsbVault.shares : []);
+    const answers = slots
+      .map((s) => Number(s?.index))
+      .filter((idx) => Number.isInteger(idx) && idx >= 1 && idx <= 20)
+      .map((idx) => ({
+        index: idx,
+        answer: document.getElementById(`recUsbA_${idx}`)?.value || '',
+      }));
     const rec = FsmpCert.recoverPersonalUsbRecovery(pendingUsbVault, answers);
     const relays = rec.relayUrls?.length ? rec.relayUrls : ['https://fsmp.narrasite.com', 'https://fsmp.costadelgrillo.com'];
     const r = await apiCall('POST', '/api/accounts', {
@@ -1682,9 +1703,11 @@ function initAndUsbQaRows() {
   root.innerHTML = html;
 }
 
-function exportPersonalUsbKey() {
-  if (!IS_ANDROID || !latestAndroidState?.address?.startsWith('p:')) {
-    return setBanner('Legacy USB key uses Android primary p: seed', true);
+async function exportPersonalUsbKey() {
+  const primary = latestAccounts.find((a) => a.isPrimary) || latestAccounts[0];
+  const addr = primary?.address || latestAndroidState?.address || '';
+  if (!addr.startsWith('p:')) {
+    return setBanner('Legacy USB key uses primary p: mailbox', true);
   }
   try {
     const qaList = [];
@@ -1694,14 +1717,10 @@ function exportPersonalUsbKey() {
         answer: document.getElementById('andUsbA' + i).value,
       });
     }
-    const vault = FsmpCert.createPersonalUsbRecovery({
-      address: latestAndroidState.address,
-      seedHex: latestAndroidState.seedHex,
-      relayUrls: (latestAndroidState.relayUrl || 'https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com').split(',').map((s) => s.trim()).filter(Boolean),
-      qaList,
-    });
-    const fn = latestAndroidState.address.replace('p:', '').replace(/[^a-zA-Z0-9._-]/g, '_') + '.fsmp-usb-recovery';
-    saveExportedFile(fn, JSON.stringify(vault, null, 2), 'application/json', false);
+    const r = await apiCall('POST', `/api/recovery/usb-legacy-export?account=${encodeURIComponent(addr)}`, { qaList });
+    if (!r.ok) return setBanner(r.data.error || 'USB recovery export failed', true);
+    const fn = addr.replace('p:', '').replace(/[^a-zA-Z0-9._-]/g, '_') + '.fsmp-usb-recovery';
+    saveExportedFile(fn, JSON.stringify(r.data, null, 2), 'application/json', false);
   } catch (e) {
     setBanner('USB recovery export failed: ' + e.message, true);
   }
