@@ -4,32 +4,35 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ed25519 } from '@noble/curves/ed25519';
 import {
+  blake3,
   buildKtConsistencyProof,
   buildKtInclusionProof,
   bytesToHex,
   computeKtLeafHash,
   computeKtTreeRoot,
-  confusableAddressSkeleton,
-  confusableOrgSkeleton,
+  deriveSovereignDomain,
   hexToBytes,
+  mineAndSignDomainRootClaim,
+  parseDomainName,
+  parseFsmpAddress,
+  signCdsGenesisBind,
   signKtSth,
+  utf8,
 } from './crypto.js';
 
 const MS_PER_DAY = 86_400_000;
 
 /**
- * SQLite WAL-backed Zero-Knowledge Relay Storage.
- * Stores only signed public NameClaims, opaque 4096B frames (queued per-mailbox and per-lane),
- * blinded pass commitments, and 256 KiB blob chunks.
+ * SQLite WAL-backed Split-Plane CDS Directory & Blind Zero-Knowledge Relay Storage (v0.9.0).
  */
 export class RelayStorage {
   constructor(dataDir, options = {}) {
     this.dataDir = path.resolve(dataDir);
     this.blobsDir = path.join(this.dataDir, 'blobs');
     this.framesDir = path.join(this.dataDir, 'frames');
-    this.statePath = path.join(this.dataDir, 'state.json');
     this.dbPath = path.join(this.dataDir, 'relay.sqlite');
     this.ktKeyPath = path.join(this.dataDir, 'relay_kt_key.json');
+    this.cdsKeyPath = path.join(this.dataDir, 'cds_domain_key.json');
 
     this.maxFramesPerMailbox = Number(
       options.maxFramesPerMailbox ?? process.env.FSMP_MAX_FRAMES_PER_MAILBOX ?? 2000,
@@ -66,26 +69,114 @@ export class RelayStorage {
         val TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS orgs (
-        org TEXT PRIMARY KEY,
+      CREATE TABLE IF NOT EXISTS domains (
+        domain TEXT PRIMARY KEY,
+        mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        anchor_tier TEXT NOT NULL,
+        anchor_method TEXT,
+        skeleton_key TEXT NOT NULL,
+        domain_pk_hex TEXT NOT NULL,
+        origin_relay_pk_hex TEXT NOT NULL,
+        origin_subnet TEXT NOT NULL DEFAULT '',
         record_json TEXT NOT NULL,
         claim_hash_hex TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
         updated_at_ms INTEGER NOT NULL,
+        last_origin_seen_ms INTEGER NOT NULL,
         expires_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_domains_mode_status ON domains(mode, status);
+      CREATE INDEX IF NOT EXISTS idx_domains_origin_pk ON domains(origin_relay_pk_hex);
+      CREATE INDEX IF NOT EXISTS idx_domains_origin_subnet ON domains(origin_subnet);
+
+      CREATE TABLE IF NOT EXISTS domain_commits (
+        commit_hex TEXT PRIMARY KEY,
+        created_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS domain_tombstones (
+        domain TEXT PRIMARY KEY,
+        reason TEXT NOT NULL,
+        tombstoned_at_ms INTEGER NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS claims (
         address TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        local_skeleton TEXT NOT NULL,
         mailbox_tag_hex TEXT NOT NULL,
         ed25519_pk_hex TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
         record_json TEXT NOT NULL,
         claim_hash_hex TEXT NOT NULL,
         address_hash_hex TEXT NOT NULL,
         updated_at_ms INTEGER NOT NULL,
         expires_at_ms INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_claims_domain_skel ON claims(domain, local_skeleton);
+      CREATE INDEX IF NOT EXISTS idx_claims_domain_hash ON claims(domain, address_hash_hex);
       CREATE INDEX IF NOT EXISTS idx_claims_tag ON claims(mailbox_tag_hex);
-      CREATE INDEX IF NOT EXISTS idx_claims_addrhash ON claims(address_hash_hex);
+
+      CREATE TABLE IF NOT EXISTS redirects (
+        old_address TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        new_address TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_redirects_domain ON redirects(domain);
+
+      CREATE TABLE IF NOT EXISTS domain_revocations (
+        address TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        min_valid_epoch INTEGER NOT NULL,
+        revoked_pk_hex TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_dom_rev_domain ON domain_revocations(domain);
+
+      CREATE TABLE IF NOT EXISTS consumed_invites (
+        invite_pk_hex TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        address TEXT NOT NULL,
+        consumed_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS revoked_mailbox_keys (
+        ed25519_pk_hex TEXT PRIMARY KEY,
+        address TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        revoked_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS domain_kt_log (
+        domain TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        entry_type TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        pk_hex TEXT NOT NULL,
+        claim_hash_hex TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        timestamp_ms INTEGER NOT NULL,
+        leaf_hash_hex TEXT NOT NULL,
+        PRIMARY KEY (domain, seq)
+      );
+
+      CREATE TABLE IF NOT EXISTS cds_conflicts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conflict_type TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        local_hash_hex TEXT NOT NULL,
+        remote_hash_hex TEXT NOT NULL,
+        peer_url TEXT NOT NULL DEFAULT '',
+        details_json TEXT NOT NULL,
+        detected_at_ms INTEGER NOT NULL,
+        UNIQUE(conflict_type, subject, local_hash_hex, remote_hash_hex)
+      );
+      CREATE INDEX IF NOT EXISTS idx_cds_conflicts_time ON cds_conflicts(detected_at_ms DESC);
 
       CREATE TABLE IF NOT EXISTS frames (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,6 +197,7 @@ export class RelayStorage {
         registered_at_ms INTEGER NOT NULL,
         PRIMARY KEY (mailbox_tag_hex, commitment_hex)
       );
+      CREATE INDEX IF NOT EXISTS idx_passes_evict ON passes(spent DESC, registered_at_ms ASC);
 
       CREATE TABLE IF NOT EXISTS blobs (
         locator_hex TEXT PRIMARY KEY,
@@ -115,28 +207,6 @@ export class RelayStorage {
       );
       CREATE INDEX IF NOT EXISTS idx_blobs_uploader ON blobs(uploader_hash, created_at_ms);
       CREATE INDEX IF NOT EXISTS idx_blobs_created ON blobs(created_at_ms);
-
-      CREATE TABLE IF NOT EXISTS org_revocations (
-        address TEXT PRIMARY KEY,
-        org TEXT NOT NULL,
-        min_valid_epoch INTEGER NOT NULL,
-        revoked_pk_hex TEXT NOT NULL,
-        record_json TEXT NOT NULL,
-        updated_at_ms INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_org_rev_org ON org_revocations(org);
-
-      CREATE TABLE IF NOT EXISTS kt_log (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        entry_type TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        pk_hex TEXT NOT NULL,
-        claim_hash_hex TEXT NOT NULL,
-        epoch INTEGER NOT NULL,
-        timestamp_ms INTEGER NOT NULL,
-        leaf_hash_hex TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_kt_subject ON kt_log(subject, seq);
 
       CREATE TABLE IF NOT EXISTS prekeys (
         mailbox_tag_hex TEXT NOT NULL,
@@ -150,28 +220,6 @@ export class RelayStorage {
         PRIMARY KEY (mailbox_tag_hex, prekey_id)
       );
       CREATE INDEX IF NOT EXISTS idx_prekeys_tag_kind ON prekeys(mailbox_tag_hex, kind, expires_at_ms);
-      CREATE INDEX IF NOT EXISTS idx_passes_evict ON passes(spent DESC, registered_at_ms ASC);
-
-      CREATE TABLE IF NOT EXISTS consumed_invites (
-        invite_pk_hex TEXT PRIMARY KEY,
-        org TEXT NOT NULL,
-        address TEXT NOT NULL,
-        consumed_at_ms INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS revoked_mailbox_keys (
-        ed25519_pk_hex TEXT PRIMARY KEY,
-        address TEXT NOT NULL,
-        org TEXT NOT NULL,
-        revoked_at_ms INTEGER NOT NULL
-      );
-    `);
-
-    this.#ensureColumn('claims', 'skeleton_key', "TEXT NOT NULL DEFAULT ''");
-    this.#ensureColumn('orgs', 'skeleton_key', "TEXT NOT NULL DEFAULT ''");
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_claims_skeleton ON claims(skeleton_key);
-      CREATE INDEX IF NOT EXISTS idx_orgs_skeleton ON orgs(skeleton_key);
     `);
 
     if (!this.db.prepare(`SELECT val FROM meta WHERE key = 'deletedOnAckCount'`).get()) {
@@ -181,16 +229,8 @@ export class RelayStorage {
     }
 
     this.#loadOrCreateKtKey();
-    this.#migrateLegacyStateJson();
-    this.#backfillSkeletons();
-    this.#initKtLogCache();
-  }
-
-  #ensureColumn(table, col, defSql) {
-    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all();
-    if (!cols.some((c) => c.name === col)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${defSql}`);
-    }
+    this.#initKtLogsCache();
+    this.#bootstrapLocalCds(options);
   }
 
   #loadOrCreateKtKey() {
@@ -211,99 +251,116 @@ export class RelayStorage {
     );
     try {
       fs.chmodSync(this.ktKeyPath, 0o600);
-    } catch {
-      // Ignore chmod failure on platforms without POSIX modes
+    } catch {}
+  }
+
+  #bootstrapLocalCds(options = {}) {
+    const rawBase = options.cdsBaseName ?? process.env.FSMP_CDS_BASE ?? '';
+    const base = String(rawBase).trim().toLowerCase();
+    this.localCdsDomain = null;
+    this.localCdsPrivKey = null;
+    this.localCdsPkHex = null;
+    if (!base) return;
+
+    const rawSeedHex = options.cdsSeedHex ?? process.env.FSMP_CDS_SEED_HEX ?? '';
+    if (rawSeedHex && /^[0-9a-f]{64}$/i.test(rawSeedHex.trim())) {
+      this.localCdsPrivKey = blake3(
+        Buffer.concat([Buffer.from('FSMP-DOMAIN-ROOT-SK-v2', 'utf8'), Buffer.from(rawSeedHex.trim(), 'hex')]),
+      );
+    } else if (fs.existsSync(this.cdsKeyPath)) {
+      const parsed = JSON.parse(fs.readFileSync(this.cdsKeyPath, 'utf8'));
+      if (parsed?.domainSkHex && /^[0-9a-f]{64}$/i.test(parsed.domainSkHex)) {
+        this.localCdsPrivKey = hexToBytes(parsed.domainSkHex);
+      }
+    }
+    if (!this.localCdsPrivKey) {
+      this.localCdsPrivKey = new Uint8Array(crypto.randomBytes(32));
+      fs.writeFileSync(
+        this.cdsKeyPath,
+        JSON.stringify({ base, domainSkHex: bytesToHex(this.localCdsPrivKey) }, null, 2),
+        { mode: 0o600 },
+      );
+      try {
+        fs.chmodSync(this.cdsKeyPath, 0o600);
+      } catch {}
+    }
+
+    const pkBytes = ed25519.getPublicKey(this.localCdsPrivKey);
+    this.localCdsPkHex = bytesToHex(pkBytes);
+    this.localCdsDomain = deriveSovereignDomain(base, pkBytes);
+
+    if (!this.getDomain(this.localCdsDomain)) {
+      const powBits = Number(
+        options.domainPowBits ??
+          (options.claimPowBits !== undefined ? Number(options.claimPowBits) + 2 : undefined) ??
+          (Number(process.env.FSMP_POW_BITS ?? 14) + 2),
+      );
+      const now = Date.now();
+      const domainClaim = mineAndSignDomainRootClaim({
+        domain: this.localCdsDomain,
+        domainSk: this.localCdsPrivKey,
+        mode: 'open',
+        defaultPolicyTag: 'model-a',
+        originRelayPkHex: this.ktPkHex,
+        epoch: 1,
+        createdAtMs: now,
+        difficultyBits: powBits,
+      });
+      const claimHashHex = bytesToHex(
+        blake3(
+          utf8(
+            `FSMP-DOMAIN-ROOT-v2|${domainClaim.domain}|${domainClaim.domainPkHex}|${domainClaim.mode}|${domainClaim.defaultPolicyTag}|${domainClaim.originRelayPkHex}|${domainClaim.epoch}|${domainClaim.createdAtMs}|${domainClaim.powNonce}`,
+          ),
+        ),
+      );
+      this.putDomain({
+        domainClaim,
+        claimHashHex,
+        status: 'active',
+        anchorTier: 'sovereign-pow',
+        anchorMethod: null,
+        originSubnet: '',
+        createdAtMs: domainClaim.createdAtMs,
+        updatedAtMs: now,
+        lastOriginSeenMs: now,
+        expiresAtMs: now + 730 * MS_PER_DAY,
+      });
+      this.appendKtEntry('__domains__', {
+        entryType: 'domain_claim',
+        subject: this.localCdsDomain,
+        pkHex: domainClaim.domainPkHex,
+        claimHashHex,
+        epoch: 1,
+        timestampMs: now,
+      });
     }
   }
 
-  #backfillSkeletons() {
-    const claimRows = this.db.prepare(`SELECT address, skeleton_key FROM claims`).all();
-    if (claimRows.length > 0) {
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
-        const upd = this.db.prepare(`UPDATE claims SET skeleton_key = ? WHERE address = ?`);
-        for (const r of claimRows) {
-          try {
-            const nextSkel = confusableAddressSkeleton(r.address);
-            if (nextSkel !== r.skeleton_key) {
-              upd.run(nextSkel, r.address);
-            }
-          } catch {}
-        }
-        this.db.exec('COMMIT');
-      } catch (err) {
-        this.db.exec('ROLLBACK');
-        throw err;
-      }
+  signLocalCdsBind(domain, address, ed25519PkHex) {
+    if (!this.localCdsDomain || !this.localCdsPrivKey || domain !== this.localCdsDomain) {
+      return null;
     }
-    const orgRows = this.db.prepare(`SELECT org, skeleton_key FROM orgs`).all();
-    if (orgRows.length > 0) {
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
-        const upd = this.db.prepare(`UPDATE orgs SET skeleton_key = ? WHERE org = ?`);
-        for (const r of orgRows) {
-          try {
-            const nextSkel = confusableOrgSkeleton(r.org);
-            if (nextSkel !== r.skeleton_key) {
-              upd.run(nextSkel, r.org);
-            }
-          } catch {}
-        }
-        this.db.exec('COMMIT');
-      } catch (err) {
-        this.db.exec('ROLLBACK');
-        throw err;
-      }
-    }
+    return {
+      domainPkHex: this.localCdsPkHex,
+      cdsBindSigHex: signCdsGenesisBind(this.localCdsPrivKey, address, ed25519PkHex),
+    };
   }
 
-  #initKtLogCache() {
-    this.ktEntries = [];
-    this.ktLeaves = [];
-    this.ktLatestBySubject = new Map();
-
+  #initKtLogsCache() {
+    this.ktLogs = new Map();
     const rows = this.db
       .prepare(
-        `SELECT seq, entry_type, subject, pk_hex, claim_hash_hex, epoch, timestamp_ms, leaf_hash_hex
-         FROM kt_log ORDER BY seq ASC`,
+        `SELECT domain, seq, entry_type, subject, pk_hex, claim_hash_hex, epoch, timestamp_ms, leaf_hash_hex
+         FROM domain_kt_log ORDER BY domain ASC, seq ASC`,
       )
       .all();
 
-    if (rows.length === 0) {
-      // Deterministically backfill KT log from pre-existing orgs & claims
-      const preEntries = [];
-      for (const rec of this.getOrgs()) {
-        preEntries.push({
-          entryType: 'org_claim',
-          subject: `org:${rec.orgClaim.org}`,
-          pkHex: rec.orgClaim.orgRootPkHex.toLowerCase(),
-          claimHashHex: rec.claimHashHex.toLowerCase(),
-          epoch: rec.orgClaim.epoch,
-          timestampMs: rec.updatedAtMs || Date.now(),
-        });
+    for (const r of rows) {
+      let bucket = this.ktLogs.get(r.domain);
+      if (!bucket) {
+        bucket = { entries: [], leaves: [], latestBySubject: new Map(), rootHex: null };
+        this.ktLogs.set(r.domain, bucket);
       }
-      for (const rec of this.getClaims()) {
-        preEntries.push({
-          entryType: 'claim',
-          subject: rec.claim.address,
-          pkHex: rec.claim.ed25519PkHex.toLowerCase(),
-          claimHashHex: rec.claimHashHex.toLowerCase(),
-          epoch: rec.claim.epoch,
-          timestampMs: rec.updatedAtMs || Date.now(),
-        });
-      }
-      preEntries.sort(
-        (a, b) => a.timestampMs - b.timestampMs || a.subject.localeCompare(b.subject),
-      );
-      for (const e of preEntries) {
-        this.appendKtEntry(e);
-      }
-      this.cachedKtRootHex = bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, this.ktLeaves.length));
-      return;
-    }
-
-    for (let idx = 0; idx < rows.length; idx++) {
-      const r = rows[idx];
       const entry = {
         entryType: r.entry_type,
         subject: r.subject,
@@ -312,139 +369,258 @@ export class RelayStorage {
         epoch: r.epoch,
         timestampMs: r.timestamp_ms,
       };
-      this.ktEntries.push(entry);
-      this.ktLeaves.push(hexToBytes(r.leaf_hash_hex));
-      this.ktLatestBySubject.set(r.subject, idx);
+      const idx = bucket.entries.length;
+      bucket.entries.push(entry);
+      bucket.leaves.push(hexToBytes(r.leaf_hash_hex));
+      bucket.latestBySubject.set(r.subject, idx);
     }
-    this.cachedKtRootHex = bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, this.ktLeaves.length));
+    for (const bucket of this.ktLogs.values()) {
+      bucket.rootHex = bytesToHex(computeKtTreeRoot(bucket.leaves, 0, bucket.leaves.length));
+    }
   }
 
-  #migrateLegacyStateJson() {
-    const migratedMarker = `${this.statePath}.migrated`;
-    if (!fs.existsSync(this.statePath) || fs.existsSync(migratedMarker)) {
-      return;
+  #getOrCreateKtBucket(domain) {
+    const dom = String(domain || '__domains__').trim().toLowerCase();
+    let bucket = this.ktLogs.get(dom);
+    if (!bucket) {
+      bucket = {
+        entries: [],
+        leaves: [],
+        latestBySubject: new Map(),
+        rootHex: bytesToHex(computeKtTreeRoot([], 0, 0)),
+      };
+      this.ktLogs.set(dom, bucket);
     }
-    const raw = fs.readFileSync(this.statePath, 'utf8');
-    const legacy = JSON.parse(raw);
-    const now = Date.now();
+    return { dom, bucket };
+  }
 
-    const insertOrg = this.db.prepare(
-      `INSERT OR REPLACE INTO orgs (org, record_json, claim_hash_hex, updated_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?)`,
-    );
-    const insertClaim = this.db.prepare(
-      `INSERT OR REPLACE INTO claims (address, mailbox_tag_hex, ed25519_pk_hex, record_json, claim_hash_hex, address_hash_hex, updated_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const insertPass = this.db.prepare(
-      `INSERT OR REPLACE INTO passes (mailbox_tag_hex, commitment_hex, spent, registered_at_ms) VALUES (?, ?, ?, ?)`,
-    );
-    const insertFrame = this.db.prepare(
-      `INSERT OR REPLACE INTO frames (seq, mailbox_tag_hex, lane, frame_kind, coarse_ttl_day, created_at_ms, file) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const insertBlob = this.db.prepare(
-      `INSERT OR IGNORE INTO blobs (locator_hex, uploader_hash, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?)`,
-    );
+  appendKtEntry(domain, entry) {
+    const { dom, bucket } = this.#getOrCreateKtBucket(domain);
+    const normalized = {
+      entryType: entry.entryType,
+      subject: entry.subject,
+      pkHex: String(entry.pkHex || '').toLowerCase(),
+      claimHashHex: String(entry.claimHashHex || '').toLowerCase(),
+      epoch: Number(entry.epoch || 0),
+      timestampMs: Number(entry.timestampMs || Date.now()),
+    };
+    const leafHash = computeKtLeafHash(normalized);
+    const leafHashHex = bytesToHex(leafHash);
+    const seq = bucket.entries.length;
+    this.db
+      .prepare(
+        `INSERT INTO domain_kt_log (domain, seq, entry_type, subject, pk_hex, claim_hash_hex, epoch, timestamp_ms, leaf_hash_hex)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        dom,
+        seq,
+        normalized.entryType,
+        normalized.subject,
+        normalized.pkHex,
+        normalized.claimHashHex,
+        normalized.epoch,
+        normalized.timestampMs,
+        leafHashHex,
+      );
+    bucket.entries.push(normalized);
+    bucket.leaves.push(leafHash);
+    bucket.latestBySubject.set(normalized.subject, seq);
+    bucket.rootHex = bytesToHex(computeKtTreeRoot(bucket.leaves, 0, bucket.leaves.length));
+    return { leafIndex: seq, treeSize: bucket.entries.length, leafHashHex };
+  }
 
+  getKtSth(domain = '__domains__', timestampMs = Date.now()) {
+    const { dom, bucket } = this.#getOrCreateKtBucket(domain);
+    const treeSize = bucket.leaves.length;
+    const rootHex = bucket.rootHex || bytesToHex(computeKtTreeRoot(bucket.leaves, 0, treeSize));
+    return signKtSth(dom, treeSize, rootHex, timestampMs, this.ktPrivKey, this.ktPkHex);
+  }
+
+  getKtInclusionProofForSubject(domain, subject) {
+    const { bucket } = this.#getOrCreateKtBucket(domain);
+    const idx = bucket.latestBySubject.get(subject);
+    if (idx === undefined) return null;
+    return buildKtInclusionProof(idx, bucket.leaves, bucket.entries[idx]);
+  }
+
+  getKtConsistencyProof(domain, fromSize, toSize = null) {
+    const { bucket } = this.#getOrCreateKtBucket(domain);
+    const m = Number(fromSize);
+    const n = toSize !== null && toSize !== undefined ? Number(toSize) : bucket.leaves.length;
+    if (!Number.isInteger(m) || !Number.isInteger(n) || m < 0 || n > bucket.leaves.length || m > n) {
+      throw Object.assign(new Error('Invalid KT consistency range'), { statusCode: 400 });
+    }
+    const fromRootHex = bytesToHex(computeKtTreeRoot(bucket.leaves, 0, m));
+    const toRootHex = bytesToHex(computeKtTreeRoot(bucket.leaves, 0, n));
+    const proof = buildKtConsistencyProof(m, n, bucket.leaves);
+    return { fromSize: m, toSize: n, fromRootHex, toRootHex, proof };
+  }
+
+  getKtEntries(domain, start = 0, limit = 100) {
+    const { bucket } = this.#getOrCreateKtBucket(domain);
+    const s = Math.max(0, Number(start) || 0);
+    const lim = Math.max(1, Math.min(500, Number(limit) || 100));
+    return {
+      treeSize: bucket.leaves.length,
+      entries: bucket.entries.slice(s, s + lim).map((entry, i) => ({
+        index: s + i,
+        leafHashHex: bytesToHex(bucket.leaves[s + i]),
+        entry,
+      })),
+    };
+  }
+
+  // --- Level-1 Domain Registry ---
+  putDomain(rec) {
+    const info = parseDomainName(rec.domainClaim.domain);
+    const row = {
+      ...rec,
+      domainClaim: { ...rec.domainClaim, domain: info.domain },
+      status: rec.status || 'active',
+      anchorTier: rec.anchorTier || (info.kind === 'dns' ? 'dns-verified' : 'sovereign-pow'),
+      anchorMethod: rec.anchorMethod ?? null,
+      originSubnet: rec.originSubnet || '',
+    };
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO domains
+         (domain, mode, status, anchor_tier, anchor_method, skeleton_key, domain_pk_hex, origin_relay_pk_hex, origin_subnet, record_json, claim_hash_hex, created_at_ms, updated_at_ms, last_origin_seen_ms, expires_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        info.domain,
+        row.domainClaim.mode,
+        row.status,
+        row.anchorTier,
+        row.anchorMethod,
+        info.skeleton,
+        row.domainClaim.domainPkHex.toLowerCase(),
+        row.domainClaim.originRelayPkHex.toLowerCase(),
+        row.originSubnet,
+        JSON.stringify(row),
+        row.claimHashHex,
+        row.createdAtMs,
+        row.updatedAtMs,
+        row.lastOriginSeenMs ?? row.updatedAtMs,
+        row.expiresAtMs,
+      );
+    return row;
+  }
+
+  getDomain(domain) {
+    const clean = String(domain || '').trim().toLowerCase().replace(/\.fsmp$/, '');
+    const row = this.db.prepare(`SELECT record_json FROM domains WHERE domain = ?`).get(clean);
+    return row ? JSON.parse(row.record_json) : null;
+  }
+
+  getDomains({ mode = null, status = null } = {}) {
+    let sql = `SELECT record_json FROM domains WHERE 1=1`;
+    const params = [];
+    if (mode) {
+      sql += ` AND mode = ?`;
+      params.push(mode);
+    }
+    if (status) {
+      sql += ` AND status = ?`;
+      params.push(status);
+    }
+    sql += ` ORDER BY domain ASC`;
+    return this.db.prepare(sql).all(...params).map((r) => JSON.parse(r.record_json));
+  }
+
+  countActiveSovereignDomainsByRelay(originRelayPkHex, excludeDomain = '') {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM domains
+         WHERE origin_relay_pk_hex = ? AND domain NOT LIKE '%.%' AND domain != ?`,
+      )
+      .get(originRelayPkHex.toLowerCase(), excludeDomain.toLowerCase());
+    return row?.cnt ?? 0;
+  }
+
+  countActiveSovereignDomainsBySubnet(originSubnet, excludeDomain = '') {
+    if (!originSubnet) return 0;
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM domains
+         WHERE origin_subnet = ? AND domain NOT LIKE '%.%' AND domain != ?`,
+      )
+      .get(originSubnet, excludeDomain.toLowerCase());
+    return row?.cnt ?? 0;
+  }
+
+  isDomainTombstoned(domain) {
+    const clean = String(domain || '').trim().toLowerCase().replace(/\.fsmp$/, '');
+    return !!this.db.prepare(`SELECT 1 FROM domain_tombstones WHERE domain = ?`).get(clean);
+  }
+
+  tombstoneDomain(domain, reason, nowMs = Date.now()) {
+    const clean = String(domain || '').trim().toLowerCase().replace(/\.fsmp$/, '');
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      for (const [org, rec] of Object.entries(legacy.orgs ?? {})) {
-        insertOrg.run(
-          org,
-          JSON.stringify(rec),
-          rec.claimHashHex ?? '',
-          rec.updatedAtMs ?? now,
-          rec.expiresAtMs ?? now + 730 * MS_PER_DAY,
-        );
-      }
-      for (const [addr, rec] of Object.entries(legacy.claims ?? {})) {
-        insertClaim.run(
-          addr,
-          rec.claim?.mailboxTagHex?.toLowerCase() ?? '',
-          rec.claim?.ed25519PkHex?.toLowerCase() ?? '',
-          JSON.stringify(rec),
-          rec.claimHashHex ?? '',
-          rec.addressHashHex ?? '',
-          rec.updatedAtMs ?? now,
-          rec.expiresAtMs ?? now + 730 * MS_PER_DAY,
-        );
-      }
-      for (const [tag, box] of Object.entries(legacy.passes ?? {})) {
-        for (const [commitHex, info] of Object.entries(box ?? {})) {
-          insertPass.run(
-            tag.toLowerCase(),
-            commitHex.toLowerCase(),
-            info?.spent ? 1 : 0,
-            info?.registeredAtMs ?? now,
-          );
-        }
-      }
-      let maxSeq = Number(legacy.nextSeq ?? 1) - 1;
-      for (const [tag, queue] of Object.entries(legacy.mailboxes ?? {})) {
-        for (const entry of queue ?? []) {
-          const seqNum = Number(entry.seq);
-          if (seqNum > maxSeq) maxSeq = seqNum;
-          insertFrame.run(
-            seqNum,
-            tag.toLowerCase(),
-            'priority',
-            Number(entry.frameKind ?? 0),
-            Number(entry.coarseTtlDay ?? Math.floor(now / MS_PER_DAY) + 14),
-            now,
-            entry.file,
-          );
-        }
-      }
-      if (maxSeq > 0) {
-        const seqExists = this.db
-          .prepare(`SELECT seq FROM sqlite_sequence WHERE name = 'frames'`)
-          .get();
-        if (seqExists) {
-          this.db
-            .prepare(`UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'frames'`)
-            .run(maxSeq);
-        } else {
-          this.db
-            .prepare(`INSERT INTO sqlite_sequence (name, seq) VALUES ('frames', ?)`)
-            .run(maxSeq);
-        }
-      }
-      for (const name of fs.readdirSync(this.blobsDir)) {
-        if (!name.endsWith('.bin')) continue;
-        const loc = name.slice(0, -4).toLowerCase();
-        if (!/^[0-9a-f]{64}$/.test(loc)) continue;
-        const st = fs.statSync(path.join(this.blobsDir, name));
-        insertBlob.run(loc, 'legacy', st.mtimeMs, st.mtimeMs + this.blobTtlDays * MS_PER_DAY);
-      }
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO domain_tombstones (domain, reason, tombstoned_at_ms) VALUES (?, ?, ?)`,
+        )
+        .run(clean, reason, nowMs);
+      this.db.prepare(`DELETE FROM domains WHERE domain = ?`).run(clean);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
     }
-
-    fs.renameSync(this.statePath, migratedMarker);
   }
 
-  getClaims() {
-    const rows = this.db.prepare(`SELECT record_json FROM claims`).all();
-    return rows.map((r) => JSON.parse(r.record_json));
+  putDomainCommit(commitHex, nowMs = Date.now()) {
+    this.db
+      .prepare(`INSERT OR IGNORE INTO domain_commits (commit_hex, created_at_ms) VALUES (?, ?)`)
+      .run(commitHex.toLowerCase(), nowMs);
+  }
+
+  hasDomainCommit(commitHex, maxAgeMs = 48 * 3600 * 1000, nowMs = Date.now()) {
+    const row = this.db
+      .prepare(`SELECT created_at_ms FROM domain_commits WHERE commit_hex = ?`)
+      .get(commitHex.toLowerCase());
+    if (!row) return false;
+    return nowMs - row.created_at_ms <= maxAgeMs;
+  }
+
+  countDomainMailboxes(domain) {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM claims WHERE domain = ?`)
+      .get(domain.toLowerCase());
+    return row?.cnt ?? 0;
+  }
+
+  // --- Level-2 Mailbox Claims, Redirects, Revocations & Conflicts ---
+  getClaims(domain = null) {
+    if (domain) {
+      return this.db
+        .prepare(`SELECT record_json FROM claims WHERE domain = ?`)
+        .all(domain.toLowerCase())
+        .map((r) => JSON.parse(r.record_json));
+    }
+    return this.db.prepare(`SELECT record_json FROM claims`).all().map((r) => JSON.parse(r.record_json));
   }
 
   getClaim(address) {
     const row = this.db
       .prepare(`SELECT record_json FROM claims WHERE address = ?`)
-      .get(address);
+      .get(address.toLowerCase());
     return row ? JSON.parse(row.record_json) : null;
   }
 
   getClaimsByMailboxTag(mailboxTagHex, nowMs = Date.now()) {
     const rows = this.db
       .prepare(
-        `SELECT record_json, expires_at_ms FROM claims WHERE mailbox_tag_hex = ? AND expires_at_ms > ?`,
+        `SELECT record_json FROM claims WHERE mailbox_tag_hex = ? AND expires_at_ms > ?`,
       )
       .all(mailboxTagHex.toLowerCase(), nowMs);
     return rows.map((r) => JSON.parse(r.record_json));
   }
 
-  getClaimsByAddressHashPrefix(prefixHex, nowMs = Date.now()) {
+  getClaimsByDomainAndPrefix(domain, prefixHex, nowMs = Date.now()) {
     const prefix = String(prefixHex || '').toLowerCase();
     if (!/^[0-9a-f]{1,8}$/.test(prefix)) return [];
     const lastCharCode = prefix.charCodeAt(prefix.length - 1);
@@ -452,58 +628,27 @@ export class RelayStorage {
     const rows = this.db
       .prepare(
         `SELECT record_json FROM claims
-         WHERE address_hash_hex >= ? AND address_hash_hex < ? AND expires_at_ms > ?`,
+         WHERE domain = ? AND address_hash_hex >= ? AND address_hash_hex < ? AND expires_at_ms > ?`,
       )
-      .all(prefix, upperBound, nowMs);
+      .all(domain.toLowerCase(), prefix, upperBound, nowMs);
     return rows.map((r) => JSON.parse(r.record_json));
   }
 
-  isInviteConsumed(invitePkHex) {
-    const pk = String(invitePkHex || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(pk)) return false;
-    return !!this.db.prepare(`SELECT 1 FROM consumed_invites WHERE invite_pk_hex = ?`).get(pk);
-  }
-
-  markInviteConsumed(invitePkHex, org, address, consumedAtMs = Date.now()) {
-    const pk = String(invitePkHex || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(pk)) return;
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO consumed_invites (invite_pk_hex, org, address, consumed_at_ms)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(pk, org.toLowerCase(), address.toLowerCase(), consumedAtMs);
-  }
-
-  isMailboxKeyRevoked(ed25519PkHex) {
-    const pk = String(ed25519PkHex || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(pk)) return false;
-    return !!this.db.prepare(`SELECT 1 FROM revoked_mailbox_keys WHERE ed25519_pk_hex = ?`).get(pk);
-  }
-
-  markMailboxKeyRevoked(ed25519PkHex, address, org, revokedAtMs = Date.now()) {
-    const pk = String(ed25519PkHex || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(pk)) return;
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO revoked_mailbox_keys (ed25519_pk_hex, address, org, revoked_at_ms)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(pk, address.toLowerCase(), org.toLowerCase(), revokedAtMs);
-  }
-
   putClaim(record) {
-    const skel = confusableAddressSkeleton(record.claim.address);
+    const parsed = parseFsmpAddress(record.claim.address);
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO claims (address, mailbox_tag_hex, ed25519_pk_hex, skeleton_key, record_json, claim_hash_hex, address_hash_hex, updated_at_ms, expires_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO claims
+         (address, domain, local_skeleton, mailbox_tag_hex, ed25519_pk_hex, epoch, record_json, claim_hash_hex, address_hash_hex, updated_at_ms, expires_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        record.claim.address,
+        parsed.canonical,
+        parsed.domain,
+        parsed.localSkeleton,
         record.claim.mailboxTagHex.toLowerCase(),
         record.claim.ed25519PkHex.toLowerCase(),
-        skel,
+        record.claim.epoch,
         JSON.stringify(record),
         record.claimHashHex,
         record.addressHashHex,
@@ -512,117 +657,91 @@ export class RelayStorage {
       );
   }
 
-  findConflictingClaimBySkeleton(skeletonKey, excludeAddress, nowMs = Date.now()) {
+  findConflictingClaimByLocalSkeleton(domain, localSkeleton, excludeAddress, nowMs = Date.now()) {
     const rows = this.db
       .prepare(
-        `SELECT record_json FROM claims WHERE skeleton_key = ? AND address != ? AND expires_at_ms > ?`,
+        `SELECT record_json FROM claims
+         WHERE domain = ? AND local_skeleton = ? AND address != ? AND expires_at_ms > ?`,
       )
-      .all(skeletonKey, excludeAddress, nowMs);
+      .all(domain.toLowerCase(), localSkeleton, excludeAddress.toLowerCase(), nowMs);
     return rows.map((r) => JSON.parse(r.record_json));
   }
 
-  deleteOrgClaimsByOrg(org, rootPkToEvict = null) {
-    const suffix = `@${org.toLowerCase()}`;
-    const suffixLen = suffix.length;
-    const rows = this.db
+  putRedirect(redirect) {
+    this.db
       .prepare(
-        `SELECT address, record_json FROM claims
-         WHERE SUBSTR(address, 1, 2) = 'o:'
-           AND LENGTH(address) > ?
-           AND SUBSTR(address, -?) = ?`,
+        `INSERT OR REPLACE INTO redirects (old_address, domain, new_address, record_json, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?)`,
       )
-      .all(2 + suffixLen, suffixLen, suffix);
-    const evictedClaims = [];
-    const nowMs = Date.now();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const delClaim = this.db.prepare(`DELETE FROM claims WHERE address = ?`);
-      const markRevokedKey = this.db.prepare(
-        `INSERT OR REPLACE INTO revoked_mailbox_keys (ed25519_pk_hex, address, org, revoked_at_ms)
-         VALUES (?, ?, ?, ?)`,
+      .run(
+        redirect.oldAddress,
+        redirect.oldDomain,
+        redirect.newAddress,
+        JSON.stringify(redirect),
+        redirect.timestampMs,
       );
-      const countByTag = this.db.prepare(
-        `SELECT COUNT(*) AS cnt FROM claims WHERE mailbox_tag_hex = ?`,
-      );
-      const delPrekeys = this.db.prepare(`DELETE FROM prekeys WHERE mailbox_tag_hex = ?`);
-      const delPasses = this.db.prepare(`DELETE FROM passes WHERE mailbox_tag_hex = ?`);
-      for (const r of rows) {
-        const rec = JSON.parse(r.record_json);
-        if (!rootPkToEvict || rec.claim.orgRootPkHex === rootPkToEvict) {
-          delClaim.run(r.address);
-          const tagHex = rec.claim.mailboxTagHex.toLowerCase();
-          const pkHex = rec.claim.ed25519PkHex.toLowerCase();
-          markRevokedKey.run(pkHex, r.address.toLowerCase(), org.toLowerCase(), nowMs);
-          evictedClaims.push({
-            address: r.address,
-            mailboxTagHex: tagHex,
-            ed25519PkHex: pkHex,
-          });
-          const { cnt } = countByTag.get(tagHex);
-          if (cnt === 0) {
-            delPrekeys.run(tagHex);
-            delPasses.run(tagHex);
-          }
-        }
-      }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-    return { removed: evictedClaims.length, evictedClaims };
   }
 
-  getOrgs() {
-    const rows = this.db.prepare(`SELECT record_json FROM orgs`).all();
-    return rows.map((r) => JSON.parse(r.record_json));
-  }
-
-  getOrg(org) {
+  getRedirect(oldAddress) {
     const row = this.db
-      .prepare(`SELECT record_json FROM orgs WHERE org = ?`)
-      .get(org);
+      .prepare(`SELECT record_json FROM redirects WHERE old_address = ?`)
+      .get(String(oldAddress || '').trim().toLowerCase());
     return row ? JSON.parse(row.record_json) : null;
   }
 
-  putOrg(record) {
-    const skel = confusableOrgSkeleton(record.orgClaim.org);
+  getRedirects(domain = null) {
+    if (domain) {
+      return this.db
+        .prepare(`SELECT record_json FROM redirects WHERE domain = ?`)
+        .all(domain.toLowerCase())
+        .map((r) => JSON.parse(r.record_json));
+    }
+    return this.db.prepare(`SELECT record_json FROM redirects`).all().map((r) => JSON.parse(r.record_json));
+  }
+
+  isInviteConsumed(invitePkHex) {
+    const pk = String(invitePkHex || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pk)) return false;
+    return !!this.db.prepare(`SELECT 1 FROM consumed_invites WHERE invite_pk_hex = ?`).get(pk);
+  }
+
+  markInviteConsumed(invitePkHex, domain, address, consumedAtMs = Date.now()) {
+    const pk = String(invitePkHex || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pk)) return;
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO orgs (org, skeleton_key, record_json, claim_hash_hex, updated_at_ms, expires_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO consumed_invites (invite_pk_hex, domain, address, consumed_at_ms)
+         VALUES (?, ?, ?, ?)`,
       )
-      .run(
-        record.orgClaim.org,
-        skel,
-        JSON.stringify(record),
-        record.claimHashHex,
-        record.updatedAtMs,
-        record.expiresAtMs,
-      );
+      .run(pk, domain.toLowerCase(), address.toLowerCase(), consumedAtMs);
   }
 
-  findConflictingOrgBySkeleton(skeletonKey, excludeOrg, nowMs = Date.now()) {
-    const rows = this.db
-      .prepare(`SELECT record_json FROM orgs WHERE skeleton_key = ? AND org != ? AND expires_at_ms > ?`)
-      .all(skeletonKey, excludeOrg, nowMs);
-    return rows.map((r) => JSON.parse(r.record_json));
+  isMailboxKeyRevoked(ed25519PkHex) {
+    const pk = String(ed25519PkHex || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pk)) return false;
+    return !!this.db.prepare(`SELECT 1 FROM revoked_mailbox_keys WHERE ed25519_pk_hex = ?`).get(pk);
   }
 
-  getOrgRevocations() {
-    const rows = this.db.prepare(`SELECT record_json FROM org_revocations`).all();
-    return rows.map((r) => JSON.parse(r.record_json));
+  getDomainRevocations(domain = null) {
+    if (domain) {
+      return this.db
+        .prepare(`SELECT record_json FROM domain_revocations WHERE domain = ?`)
+        .all(domain.toLowerCase())
+        .map((r) => JSON.parse(r.record_json));
+    }
+    return this.db.prepare(`SELECT record_json FROM domain_revocations`).all().map((r) => JSON.parse(r.record_json));
   }
 
-  getOrgRevocation(address) {
+  getDomainRevocation(address) {
     const row = this.db
-      .prepare(`SELECT record_json FROM org_revocations WHERE address = ?`)
+      .prepare(`SELECT record_json FROM domain_revocations WHERE address = ?`)
       .get(address.toLowerCase());
     return row ? JSON.parse(row.record_json) : null;
   }
 
-  putOrgRevocation(revRecord) {
+  putDomainRevocation(revRecord) {
     const addr = revRecord.address.toLowerCase();
+    const dom = revRecord.domain.toLowerCase();
     const existingClaim = this.getClaim(addr);
     let evicted = false;
     let evictedClaim = null;
@@ -630,12 +749,12 @@ export class RelayStorage {
     try {
       this.db
         .prepare(
-          `INSERT OR REPLACE INTO org_revocations (address, org, min_valid_epoch, revoked_pk_hex, record_json, updated_at_ms)
+          `INSERT OR REPLACE INTO domain_revocations (address, domain, min_valid_epoch, revoked_pk_hex, record_json, updated_at_ms)
            VALUES (?, ?, ?, ?, ?, ?)`,
         )
         .run(
           addr,
-          revRecord.org.toLowerCase(),
+          dom,
           revRecord.minValidEpoch,
           revRecord.revokedEd25519PkHex || '*',
           JSON.stringify(revRecord),
@@ -644,32 +763,26 @@ export class RelayStorage {
       if (revRecord.revokedEd25519PkHex) {
         this.db
           .prepare(
-            `INSERT OR REPLACE INTO revoked_mailbox_keys (ed25519_pk_hex, address, org, revoked_at_ms)
+            `INSERT OR REPLACE INTO revoked_mailbox_keys (ed25519_pk_hex, address, domain, revoked_at_ms)
              VALUES (?, ?, ?, ?)`,
           )
-          .run(
-            revRecord.revokedEd25519PkHex.toLowerCase(),
-            addr,
-            revRecord.org.toLowerCase(),
-            revRecord.timestampMs,
-          );
+          .run(revRecord.revokedEd25519PkHex.toLowerCase(), addr, dom, revRecord.timestampMs);
       }
       if (existingClaim) {
         const epMatch = existingClaim.claim.epoch < revRecord.minValidEpoch;
         const pkMatch =
           !revRecord.revokedEd25519PkHex ||
-          existingClaim.claim.ed25519PkHex.toLowerCase() ===
-            revRecord.revokedEd25519PkHex.toLowerCase();
+          existingClaim.claim.ed25519PkHex.toLowerCase() === revRecord.revokedEd25519PkHex.toLowerCase();
         if (epMatch || pkMatch) {
           this.db.prepare(`DELETE FROM claims WHERE address = ?`).run(addr);
           const tagHex = existingClaim.claim.mailboxTagHex.toLowerCase();
           const evictedPkHex = existingClaim.claim.ed25519PkHex.toLowerCase();
           this.db
             .prepare(
-              `INSERT OR REPLACE INTO revoked_mailbox_keys (ed25519_pk_hex, address, org, revoked_at_ms)
+              `INSERT OR REPLACE INTO revoked_mailbox_keys (ed25519_pk_hex, address, domain, revoked_at_ms)
                VALUES (?, ?, ?, ?)`,
             )
-            .run(evictedPkHex, addr, revRecord.org.toLowerCase(), revRecord.timestampMs);
+            .run(evictedPkHex, addr, dom, revRecord.timestampMs);
           evicted = true;
           evictedClaim = {
             address: addr,
@@ -693,73 +806,56 @@ export class RelayStorage {
     return { evicted, evictedClaim };
   }
 
-  appendKtEntry(entry) {
-    const normalized = {
-      entryType: entry.entryType,
-      subject: entry.subject,
-      pkHex: String(entry.pkHex || '').toLowerCase(),
-      claimHashHex: String(entry.claimHashHex || '').toLowerCase(),
-      epoch: Number(entry.epoch || 0),
-      timestampMs: Number(entry.timestampMs || Date.now()),
-    };
-    const leafHash = computeKtLeafHash(normalized);
-    const leafHashHex = bytesToHex(leafHash);
+  recordCdsConflict({
+    conflictType,
+    domain,
+    subject,
+    localHashHex,
+    remoteHashHex,
+    peerUrl = '',
+    details = {},
+    detectedAtMs = Date.now(),
+  }) {
     this.db
       .prepare(
-        `INSERT INTO kt_log (entry_type, subject, pk_hex, claim_hash_hex, epoch, timestamp_ms, leaf_hash_hex)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO cds_conflicts
+         (conflict_type, domain, subject, local_hash_hex, remote_hash_hex, peer_url, details_json, detected_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        normalized.entryType,
-        normalized.subject,
-        normalized.pkHex,
-        normalized.claimHashHex,
-        normalized.epoch,
-        normalized.timestampMs,
-        leafHashHex,
+        conflictType,
+        String(domain || '').toLowerCase(),
+        String(subject || '').toLowerCase(),
+        String(localHashHex || '').toLowerCase(),
+        String(remoteHashHex || '').toLowerCase(),
+        String(peerUrl || ''),
+        JSON.stringify(details),
+        detectedAtMs,
       );
-    const idx = this.ktEntries.length;
-    this.ktEntries.push(normalized);
-    this.ktLeaves.push(leafHash);
-    this.ktLatestBySubject.set(normalized.subject, idx);
-    this.cachedKtRootHex = bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, this.ktLeaves.length));
-    return { leafIndex: idx, treeSize: this.ktEntries.length, leafHashHex };
   }
 
-  getKtSth(timestampMs = Date.now()) {
-    const treeSize = this.ktLeaves.length;
-    const rootHex = this.cachedKtRootHex || bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, treeSize));
-    return signKtSth(treeSize, rootHex, timestampMs, this.ktPrivKey, this.ktPkHex);
-  }
-
-  getKtInclusionProofForSubject(subject) {
-    const idx = this.ktLatestBySubject.get(subject);
-    if (idx === undefined) return null;
-    return buildKtInclusionProof(idx, this.ktLeaves, this.ktEntries[idx]);
-  }
-
-  getKtConsistencyProof(fromSize, toSize = this.ktLeaves.length) {
-    const m = Number(fromSize);
-    const n = Number(toSize);
-    if (!Number.isInteger(m) || !Number.isInteger(n) || m < 0 || n > this.ktLeaves.length || m > n) {
-      throw Object.assign(new Error('Invalid KT consistency range'), { statusCode: 400 });
-    }
-    const fromRootHex = bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, m));
-    const toRootHex = bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, n));
-    const proof = buildKtConsistencyProof(m, n, this.ktLeaves);
-    return { fromSize: m, toSize: n, fromRootHex, toRootHex, proof };
-  }
-
-  getKtEntries(start = 0, limit = 100) {
-    const s = Math.max(0, Number(start) || 0);
+  getCdsConflicts(limit = 100) {
     const lim = Math.max(1, Math.min(500, Number(limit) || 100));
-    return this.ktEntries.slice(s, s + lim).map((entry, i) => ({
-      index: s + i,
-      leafHashHex: bytesToHex(this.ktLeaves[s + i]),
-      entry,
-    }));
+    return this.db
+      .prepare(
+        `SELECT id, conflict_type, domain, subject, local_hash_hex, remote_hash_hex, peer_url, details_json, detected_at_ms
+         FROM cds_conflicts ORDER BY detected_at_ms DESC, id DESC LIMIT ?`,
+      )
+      .all(lim)
+      .map((r) => ({
+        id: r.id,
+        conflictType: r.conflict_type,
+        domain: r.domain,
+        subject: r.subject,
+        localHashHex: r.local_hash_hex,
+        remoteHashHex: r.remote_hash_hex,
+        peerUrl: r.peer_url,
+        details: JSON.parse(r.details_json),
+        detectedAtMs: r.detected_at_ms,
+      }));
   }
 
+  // --- Transport Plane: Prekeys, Blind Passes, 4096B Frames & 256 KiB Blobs ---
   publishPrekeys(mailboxTagHex, signedPrekey, oneTimePrekeys = [], nowMs = Date.now()) {
     const tag = mailboxTagHex.toLowerCase();
     const ins = this.db.prepare(
@@ -1176,8 +1272,9 @@ export class RelayStorage {
       const cDel = this.db.prepare(`DELETE FROM claims WHERE expires_at_ms < ?`).run(nowMs);
       expiredClaims += cDel.changes;
 
-      const oDel = this.db.prepare(`DELETE FROM orgs WHERE expires_at_ms < ?`).run(nowMs);
-      expiredClaims += oDel.changes;
+      this.db
+        .prepare(`DELETE FROM domain_commits WHERE created_at_ms < ?`)
+        .run(nowMs - 48 * 3600 * 1000);
 
       const expFrames = this.db
         .prepare(`SELECT seq, file FROM frames WHERE coarse_ttl_day < ?`)
@@ -1227,7 +1324,8 @@ export class RelayStorage {
 
   stats() {
     const claimCount = this.db.prepare(`SELECT COUNT(*) AS c FROM claims`).get().c;
-    const orgCount = this.db.prepare(`SELECT COUNT(*) AS c FROM orgs`).get().c;
+    const domainCount = this.db.prepare(`SELECT COUNT(*) AS c FROM domains`).get().c;
+    const conflictCount = this.db.prepare(`SELECT COUNT(*) AS c FROM cds_conflicts`).get().c;
     const mailboxCount = this.db
       .prepare(`SELECT COUNT(DISTINCT mailbox_tag_hex) AS c FROM frames`)
       .get().c;
@@ -1242,11 +1340,14 @@ export class RelayStorage {
     const ackRow = this.db
       .prepare(`SELECT val FROM meta WHERE key = 'deletedOnAckCount'`)
       .get();
+    const domKt = this.ktLogs.get('__domains__');
     return {
       storageEngine: 'sqlite-wal',
       claimCount,
-      orgCount,
-      ktTreeSize: this.ktLeaves.length,
+      domainCount,
+      conflictCount,
+      localCdsDomain: this.localCdsDomain,
+      ktTreeSize: domKt ? domKt.leaves.length : 0,
       relayKtPkHex: this.ktPkHex,
       mailboxCount,
       totalStoredFrames,
@@ -1264,9 +1365,7 @@ export class RelayStorage {
     if (this.db) {
       try {
         this.db.close();
-      } catch {
-        // Ignore already-closed database
-      }
+      } catch {}
       this.db = null;
     }
   }

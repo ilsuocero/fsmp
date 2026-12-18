@@ -11,22 +11,31 @@ import {
   buildMerkleTree,
   bytesToHex,
   computeBlobStampHash,
+  computeDomainCommitHash,
   computeFrameStampHash,
-  confusableAddressSkeleton,
-  confusableOrgSkeleton,
-  countLeadingZeroBits,
   hasLeadingZeroBits,
   hexToBytes,
+  hrwRankRelays,
+  ipSubnetKey,
   isPrivateOrLoopbackIp,
   normalizeAddress,
-  normalizeOrgName,
+  normalizeDomainName,
+  parseDomainName,
   parseFrameHeader,
+  parseFsmpAddress,
+  verifyAddressRedirect,
+  verifyCdsGenesisBind,
   verifyClaimSignatureAndPow,
+  verifyDomainDnsProof,
+  verifyDomainMailboxRevocation,
+  verifyDomainRootClaim,
   verifyHeartbeatSignature,
-  verifyOrgMailboxRevocation,
-  verifyOrgRootClaim,
+  verifyKtConsistencyProof,
+  verifyKtSth,
+  verifyOrgDelegationCert,
   verifyPrekeyRecord,
   verifyRelayAuthSignature,
+  verifyEd25519Strict,
 } from './crypto.js';
 import { ORG_PORTAL_BUNDLE_JS, ORG_PORTAL_HTML } from './org-portal.js';
 import { RelayStorage } from './storage.js';
@@ -42,6 +51,7 @@ const MAX_PRESENCE_ENTRIES = 16_384;
 const MAX_PREKEY_RATE_ENTRIES = 16_384;
 const OTK_FETCH_WINDOW_MS = 60_000;
 const DEFAULT_MAX_OTK_POPS_PER_WINDOW = 8;
+const DEFAULT_MIRROR_K = 5;
 
 const BASE_SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -83,7 +93,9 @@ function normalizePeerUrl(rawUrl) {
 export function createFsmpRelayServer(options = {}) {
   const dataDir = options.dataDir ?? process.env.FSMP_DATA_DIR ?? './data';
   const claimPowBits = Number(options.claimPowBits ?? process.env.FSMP_POW_BITS ?? 14);
-  const orgPowBits = claimPowBits + 2;
+  const domainPowBits = Number(
+    options.domainPowBits ?? process.env.FSMP_DOMAIN_POW_BITS ?? claimPowBits + 2,
+  );
   const stampPowBits = Number(options.stampPowBits ?? process.env.FSMP_STAMP_BITS ?? 12);
   const selfUrl = normalizePeerUrl(options.selfUrl ?? process.env.FSMP_SELF_URL ?? '') ?? '';
   const rawPeers =
@@ -104,26 +116,33 @@ export function createFsmpRelayServer(options = {}) {
   const allowPrivatePeers = Boolean(
     options.allowPrivatePeers ?? process.env.FSMP_ALLOW_PRIVATE_PEERS === '1',
   );
+  const requireDomainCommit = Boolean(
+    options.requireDomainCommit ?? process.env.FSMP_REQUIRE_DOMAIN_COMMIT === '1',
+  );
+  const domainProbationMs = Number(
+    options.domainProbationMs ??
+      process.env.FSMP_DOMAIN_PROBATION_MS ??
+      (allowPrivatePeers ? 0 : MS_PER_DAY),
+  );
+  const freezeOfflineMs = Number(
+    options.freezeOfflineMs ?? process.env.FSMP_DOMAIN_FREEZE_MS ?? 7 * MS_PER_DAY,
+  );
+  const emptyPruneMs = Number(
+    options.emptyPruneMs ?? process.env.FSMP_DOMAIN_EMPTY_PRUNE_MS ?? 7 * MS_PER_DAY,
+  );
   const maxOtkPopsPerWindow = Number(
     options.maxOtkPopsPerWindow ??
       process.env.FSMP_MAX_OTK_POPS_PER_WINDOW ??
       DEFAULT_MAX_OTK_POPS_PER_WINDOW,
   );
+
   const dnsTxtResolver =
     options.dnsTxtResolver ??
-    (async (domain) => {
-      try {
-        const orgRecs = await dns.promises.resolveTxt(`_fsmp-org.${domain}`);
-        if (Array.isArray(orgRecs) && orgRecs.length > 0) return orgRecs;
-      } catch {
-        // Fallback to legacy _fsmp.<domain> TXT record
-      }
-      return dns.promises.resolveTxt(`_fsmp.${domain}`);
-    });
+    (async (domain) => dns.promises.resolveTxt(`_fsmp.${domain}`));
   const wellKnownFetcher =
     options.wellKnownFetcher ??
     (async (domain) => {
-      const res = await safeFetch(`https://${domain}/.well-known/fsmp-org.json`, {
+      const res = await safeFetch(`https://${domain}/.well-known/fsmp-domain.json`, {
         timeoutMs: 4000,
         maxBytes: 64 * 1024,
       });
@@ -131,43 +150,47 @@ export function createFsmpRelayServer(options = {}) {
       return res.json();
     });
 
-  const storage = new RelayStorage(dataDir, options);
+  const storage = new RelayStorage(dataDir, { ...options, claimPowBits, domainPowBits });
   storage.pruneExpired();
-  let merkleState = buildMerkleTree(storage.getClaims());
 
+  // Per-domain Merkle trees
+  const merkleStates = new Map();
+  function refreshDomainMerkle(domain) {
+    const clean = String(domain || '').trim().toLowerCase();
+    const state = buildMerkleTree(storage.getClaims(clean));
+    merkleStates.set(clean, state);
+    return state;
+  }
+  function getDomainMerkle(domain) {
+    const clean = String(domain || '').trim().toLowerCase();
+    return merkleStates.get(clean) || refreshDomainMerkle(clean);
+  }
+  for (const d of storage.getDomains()) {
+    refreshDomainMerkle(d.domainClaim.domain);
+  }
+
+  // Peer metadata: peerUrl -> { url, relayPkHex, subnetKey, lastSeenMs }
   const knownPeers = new Set();
+  const peerMeta = new Map();
   for (const p of rawPeers) {
     const norm = normalizePeerUrl(p);
     if (norm && norm !== selfUrl && knownPeers.size < MAX_KNOWN_PEERS) {
       knownPeers.add(norm);
+      peerMeta.set(norm, { url: norm, relayPkHex: null, subnetKey: null, lastSeenMs: 0 });
     }
   }
 
-  // Ephemeral per-boot HMAC salt so raw IPs are never stored in memory
   const ephemeralIpSalt = crypto.randomBytes(32);
-  // Per-IP 10-second dual-tier sliding bucket rate limiter
   const ipWindowMap = new Map();
-  // Concurrent WS / live-poll stream counters per IP key
   const activeStreamsByIp = new Map();
-  // WebSocket subscribers: mailboxTagHex -> Set<WebSocket>
   const subscribers = new Map();
-  // Replay cache for signed relay control operations
   const seenAuthSigs = new Map();
-  // Ephemeral RAM presence hints: mailboxTagHex -> { directEndpoint, updatedAtMs, expiresAtMs }
   const presenceMap = new Map();
-  // Long-poll live relay cut-through waiters: mailboxTagHex -> Set<waiter>
   const liveWaiters = new Map();
-  // Pending live cut-through ACKs: liveToken -> { tag, resolve, timer }
   const pendingLiveAcks = new Map();
-  // Ephemeral RAM-only PQ QR device pairing rendezvous sessions (never persisted to SQLite)
   const pairingSessions = new Map();
-  // Per-(ipKey, mailboxTag) rate limiter for one-time prekey popping
   const prekeyOtkRateMap = new Map();
   let liveCutThroughCount = 0;
-
-  function refreshMerkle() {
-    merkleState = buildMerkleTree(storage.getClaims());
-  }
 
   async function resolveSafeEndpoint(rawUrl) {
     let parsed;
@@ -233,9 +256,7 @@ export function createFsmpRelayServer(options = {}) {
               cb = opts;
               opts = {};
             }
-            if (opts?.all) {
-              return cb(null, addresses);
-            }
+            if (opts?.all) return cb(null, addresses);
             return cb(null, addresses[0].address, addresses[0].family);
           }
         : undefined;
@@ -390,7 +411,7 @@ export function createFsmpRelayServer(options = {}) {
     }
   }
 
-  function getClientIpKey(req) {
+  function getRawClientIp(req) {
     let rawIp = req.socket?.remoteAddress ?? 'unknown';
     if (trustProxy && isLoopbackSocket(rawIp)) {
       const realIp = req.headers['x-real-ip'];
@@ -400,12 +421,15 @@ export function createFsmpRelayServer(options = {}) {
         const fwd = req.headers['x-forwarded-for'];
         if (typeof fwd === 'string' && fwd.trim()) {
           const parts = fwd.split(',').map((s) => s.trim()).filter(Boolean);
-          if (parts.length > 0) {
-            rawIp = parts[parts.length - 1];
-          }
+          if (parts.length > 0) rawIp = parts[parts.length - 1];
         }
       }
     }
+    return rawIp;
+  }
+
+  function getClientIpKey(req) {
+    const rawIp = getRawClientIp(req);
     return crypto.createHmac('sha256', ephemeralIpSalt).update(rawIp).digest('hex').slice(0, 32);
   }
 
@@ -425,7 +449,12 @@ export function createFsmpRelayServer(options = {}) {
     bucket.totalCount++;
     if (isWrite) bucket.writeCount++;
     if (bucket.totalCount > rateLimitPer10s) return true;
-    if (isWrite && Number.isFinite(writeRateLimitPer10s) && writeRateLimitPer10s > 0 && bucket.writeCount > writeRateLimitPer10s) {
+    if (
+      isWrite &&
+      Number.isFinite(writeRateLimitPer10s) &&
+      writeRateLimitPer10s > 0 &&
+      bucket.writeCount > writeRateLimitPer10s
+    ) {
       return true;
     }
     return false;
@@ -445,171 +474,328 @@ export function createFsmpRelayServer(options = {}) {
     else activeStreamsByIp.set(ipKey, cur - 1);
   }
 
-  function winsHashTieBreak(newHashHex, existingHashHex) {
-    const newBits = countLeadingZeroBits(hexToBytes(newHashHex));
-    const oldBits = countLeadingZeroBits(hexToBytes(existingHashHex));
-    if (newBits !== oldBits) return newBits > oldBits;
-    return newHashHex.toLowerCase() < existingHashHex.toLowerCase();
+  function getActiveMirrorCandidates() {
+    const list = [];
+    if (selfUrl) {
+      list.push({ url: selfUrl, relayId: storage.ktPkHex, subnetKey: null });
+    }
+    for (const url of knownPeers) {
+      const m = peerMeta.get(url);
+      list.push({
+        url,
+        relayId: m?.relayPkHex || url,
+        subnetKey: m?.subnetKey || null,
+      });
+    }
+    return list;
   }
 
-  async function resolveDomainOrgAnchor(org) {
-    if (!org || !org.includes('.')) return null;
+  function shouldMirrorDomain(domain) {
+    if (!selfUrl || knownPeers.size < DEFAULT_MIRROR_K) return true;
+    const ranked = hrwRankRelays(
+      'FSMP-MIRROR-v1',
+      domain,
+      getActiveMirrorCandidates(),
+      DEFAULT_MIRROR_K,
+      true,
+    );
+    return ranked.some((c) => c.relayId === storage.ktPkHex || c.url === selfUrl);
+  }
+
+  async function verifyDnsDomainAnchor(fqdn, expectedDomainPkHex, expectedMode) {
+    let txtOk = false;
+    let wkOk = false;
     try {
-      const records = await dnsTxtResolver(org);
+      const records = await dnsTxtResolver(fqdn);
       if (Array.isArray(records)) {
         for (const chunks of records) {
           const txt = Array.isArray(chunks) ? chunks.join('') : String(chunks || '');
-          const m = /fsmp-org-root=([0-9a-f]{64})/i.exec(txt);
-          if (m) {
-            return { orgRootPkHex: m[1].toLowerCase(), method: 'dns-txt' };
+          const pkMatch = /\bpk=([0-9a-f]{64})\b/i.exec(txt);
+          const modeMatch = /\bmode=(open|org)\b/i.exec(txt);
+          const sigMatch = /\bsig=([0-9a-f]{128})\b/i.exec(txt);
+          if (pkMatch && sigMatch) {
+            const pk = pkMatch[1].toLowerCase();
+            const mode = modeMatch ? modeMatch[1].toLowerCase() : expectedMode;
+            if (
+              pk === expectedDomainPkHex.toLowerCase() &&
+              mode === expectedMode &&
+              verifyDomainDnsProof(fqdn, pk, mode, sigMatch[1])
+            ) {
+              txtOk = true;
+              break;
+            }
           }
         }
       }
-    } catch {
-      // No TXT record or resolver unavailable
-    }
+    } catch {}
+
     try {
-      const wk = await wellKnownFetcher(org);
+      const wk = await wellKnownFetcher(fqdn);
       if (
         wk &&
-        typeof wk.orgRootPkHex === 'string' &&
-        /^[0-9a-f]{64}$/i.test(wk.orgRootPkHex) &&
-        (!wk.org || normalizeOrgName(wk.org) === org)
+        typeof wk.domainPkHex === 'string' &&
+        typeof wk.sigHex === 'string' &&
+        wk.domainPkHex.toLowerCase() === expectedDomainPkHex.toLowerCase() &&
+        (!wk.domain || normalizeDomainName(wk.domain) === fqdn) &&
+        (!wk.mode || String(wk.mode).toLowerCase() === expectedMode) &&
+        verifyDomainDnsProof(fqdn, expectedDomainPkHex, expectedMode, wk.sigHex)
       ) {
-        return { orgRootPkHex: wk.orgRootPkHex.toLowerCase(), method: 'well-known' };
+        wkOk = true;
       }
-    } catch {
-      // No .well-known anchor published
+    } catch {}
+
+    if (txtOk && wkOk) {
+      return { verified: true, method: 'dns-txt+well-known' };
     }
     return null;
   }
 
-  function importExternalOrgClaim(rawOrgClaim, { verifiedDnsAnchor = null } = {}) {
-    const { normalizedOrgClaim, claimHashHex } = verifyOrgRootClaim(rawOrgClaim, orgPowBits);
+  function sweepDomainLifecycles(nowMs = Date.now()) {
+    const all = storage.getDomains();
+    for (const rec of all) {
+      const dc = rec.domainClaim;
+      const dom = dc.domain;
+      const isSovereign = !dom.includes('.');
+      if (!isSovereign) continue;
+
+      const isLocalOrigin = dc.originRelayPkHex.toLowerCase() === storage.ktPkHex.toLowerCase();
+      if (isLocalOrigin) {
+        if (rec.status !== 'active') {
+          storage.putDomain({ ...rec, status: 'active', lastOriginSeenMs: nowMs, updatedAtMs: nowMs });
+        }
+        continue;
+      }
+
+      const lastSeen = rec.lastOriginSeenMs ?? rec.updatedAtMs;
+      const ageSinceCreated = nowMs - rec.createdAtMs;
+      const ageSinceSeen = nowMs - lastSeen;
+      const mboxCount = storage.countDomainMailboxes(dom);
+
+      if (rec.status === 'probation') {
+        if (ageSinceCreated >= domainProbationMs && ageSinceSeen <= freezeOfflineMs) {
+          storage.putDomain({ ...rec, status: 'active', updatedAtMs: nowMs });
+        } else if (ageSinceSeen > emptyPruneMs && mboxCount === 0) {
+          storage.tombstoneDomain(dom, 'probation-offline-pruned', nowMs);
+          merkleStates.delete(dom);
+        }
+      } else if (rec.status === 'active') {
+        if (ageSinceSeen > freezeOfflineMs) {
+          if (mboxCount > 0) {
+            storage.putDomain({ ...rec, status: 'frozen', updatedAtMs: nowMs });
+          } else if (ageSinceSeen > emptyPruneMs) {
+            storage.tombstoneDomain(dom, 'abandoned-empty-pruned', nowMs);
+            merkleStates.delete(dom);
+          }
+        }
+      }
+    }
+  }
+
+  function importExternalDomainClaim(
+    rawDomainClaim,
+    { originSubnet = '', commitSaltHex = null, verifiedDns = null, peerUrl = '' } = {},
+  ) {
+    const { normalizedDomainClaim, domainInfo, claimHashHex } = verifyDomainRootClaim(
+      rawDomainClaim,
+      domainPowBits,
+    );
     const now = Date.now();
-    const skel = confusableOrgSkeleton(normalizedOrgClaim.org);
-    const confusable = storage.findConflictingOrgBySkeleton(skel, normalizedOrgClaim.org, now);
-    if (
-      confusable.some(
-        (c) => c.orgClaim.orgRootPkHex.toLowerCase() !== normalizedOrgClaim.orgRootPkHex,
-      )
-    ) {
-      throw Object.assign(new Error('Confusable organization name already claimed'), {
+    const dom = normalizedDomainClaim.domain;
+
+    if (storage.isDomainTombstoned(dom)) {
+      storage.recordCdsConflict({
+        conflictType: 'tombstoned_domain_reuse',
+        domain: dom,
+        subject: dom,
+        localHashHex: 'tombstoned',
+        remoteHashHex: claimHashHex,
+        peerUrl,
+        details: { domainPkHex: normalizedDomainClaim.domainPkHex },
+      });
+      throw Object.assign(new Error(`Domain '${dom}' is permanently tombstoned and cannot be recycled`), {
         statusCode: 409,
       });
     }
 
-    if (
-      verifiedDnsAnchor &&
-      verifiedDnsAnchor.orgRootPkHex.toLowerCase() !== normalizedOrgClaim.orgRootPkHex
-    ) {
-      throw Object.assign(
-        new Error('Domain DNS/.well-known anchor specifies a different orgRootPkHex'),
-        { statusCode: 403 },
-      );
-    }
-
-    const existing = storage.getOrg(normalizedOrgClaim.org);
+    const existing = storage.getDomain(dom);
     if (existing) {
       if (existing.claimHashHex === claimHashHex) {
-        if (verifiedDnsAnchor && existing.anchorTier !== 'dns-verified') {
-          storage.putOrg({ ...existing, anchorTier: 'dns-verified', anchorMethod: verifiedDnsAnchor.method });
+        if (verifiedDns && existing.anchorTier !== 'dns-verified') {
+          storage.putDomain({
+            ...existing,
+            status: 'active',
+            anchorTier: 'dns-verified',
+            anchorMethod: verifiedDns.method,
+            updatedAtMs: now,
+          });
         }
-        return { changed: false, normalizedOrgClaim, claimHashHex };
+        return { changed: false, record: storage.getDomain(dom), claimHashHex };
       }
-      const isExpired = now > existing.expiresAtMs;
-      const sameOwner = existing.orgClaim.orgRootPkHex === normalizedOrgClaim.orgRootPkHex;
-      const dnsReclaim =
-        normalizedOrgClaim.org.includes('.') &&
-        verifiedDnsAnchor?.orgRootPkHex === normalizedOrgClaim.orgRootPkHex &&
-        existing.anchorTier !== 'dns-verified';
-
-      if (!isExpired && !sameOwner && !dnsReclaim) {
-        const err = new Error('Organization already claimed by another root key');
-        err.statusCode = 409;
-        throw err;
+      const sameKey =
+        existing.domainClaim.domainPkHex.toLowerCase() ===
+        normalizedDomainClaim.domainPkHex.toLowerCase();
+      if (!sameKey) {
+        storage.recordCdsConflict({
+          conflictType: 'domain_split',
+          domain: dom,
+          subject: dom,
+          localHashHex: existing.claimHashHex,
+          remoteHashHex: claimHashHex,
+          peerUrl,
+          details: {
+            existingPkHex: existing.domainClaim.domainPkHex,
+            incomingPkHex: normalizedDomainClaim.domainPkHex,
+          },
+        });
+        throw Object.assign(new Error('Domain already registered to a different root key'), {
+          statusCode: 409,
+        });
       }
-      if (sameOwner && normalizedOrgClaim.epoch < existing.orgClaim.epoch && !isExpired) {
-        const err = new Error('Organization epoch rollback rejected');
-        err.statusCode = 409;
-        throw err;
+      if (normalizedDomainClaim.epoch < existing.domainClaim.epoch) {
+        throw Object.assign(new Error('Domain epoch rollback rejected'), { statusCode: 409 });
       }
-      if (dnsReclaim) {
-        const { removed, evictedClaims } = storage.deleteOrgClaimsByOrg(
-          normalizedOrgClaim.org,
-          existing.orgClaim.orgRootPkHex,
+    } else if (domainInfo.kind === 'sovereign') {
+      if (requireDomainCommit && !peerUrl) {
+        if (!commitSaltHex) {
+          throw Object.assign(new Error('Domain registration requires prior commit-reveal (commitSaltHex)'), {
+            statusCode: 403,
+          });
+        }
+        const expectedCommit = computeDomainCommitHash(
+          commitSaltHex,
+          dom,
+          normalizedDomainClaim.domainPkHex,
         );
-        if (evictedClaims.length > 0) evictMailboxRuntimeState(evictedClaims);
-        if (removed > 0) refreshMerkle();
+        if (!storage.hasDomainCommit(expectedCommit, 48 * 3600 * 1000, now)) {
+          throw Object.assign(new Error('Domain commit missing or expired'), { statusCode: 403 });
+        }
+      }
+
+      const relayCnt = storage.countActiveSovereignDomainsByRelay(
+        normalizedDomainClaim.originRelayPkHex,
+        dom,
+      );
+      if (relayCnt >= 1) {
+        throw Object.assign(
+          new Error('1-Relay-1-CDS policy: origin relay already sponsors a sovereign domain'),
+          { statusCode: 409 },
+        );
+      }
+      if (originSubnet) {
+        const subCnt = storage.countActiveSovereignDomainsBySubnet(originSubnet, dom);
+        if (subCnt >= 1) {
+          throw Object.assign(
+            new Error('1-Relay-1-CDS subnet diversity: subnet already sponsors a sovereign domain'),
+            { statusCode: 409 },
+          );
+        }
       }
     }
 
-    const anchorTier = verifiedDnsAnchor
-      ? 'dns-verified'
-      : existing?.anchorTier === 'dns-verified' &&
-          existing.orgClaim.orgRootPkHex === normalizedOrgClaim.orgRootPkHex
-        ? 'dns-verified'
-        : 'sovereign-pow';
+    let status = existing?.status || 'active';
+    let anchorTier = existing?.anchorTier || 'sovereign-pow';
+    let anchorMethod = existing?.anchorMethod ?? null;
 
-    storage.putOrg({
-      orgClaim: normalizedOrgClaim,
+    if (!existing) {
+      if (domainInfo.kind === 'dns') {
+        if (verifiedDns) {
+          status = 'active';
+          anchorTier = 'dns-verified';
+          anchorMethod = verifiedDns.method;
+        } else {
+          status = 'pending-dns';
+          anchorTier = 'pending-dns';
+        }
+      } else {
+        const isLocalOrigin =
+          normalizedDomainClaim.originRelayPkHex.toLowerCase() === storage.ktPkHex.toLowerCase();
+        status =
+          !isLocalOrigin && domainProbationMs > 0 && now - normalizedDomainClaim.createdAtMs < domainProbationMs
+            ? 'probation'
+            : 'active';
+        anchorTier = 'sovereign-pow';
+      }
+    } else if (verifiedDns && domainInfo.kind === 'dns') {
+      status = 'active';
+      anchorTier = 'dns-verified';
+      anchorMethod = verifiedDns.method;
+    }
+
+    const record = storage.putDomain({
+      domainClaim: normalizedDomainClaim,
       claimHashHex,
+      status,
       anchorTier,
-      anchorMethod: verifiedDnsAnchor?.method ?? existing?.anchorMethod ?? null,
-      firstSeenAtMs: existing?.firstSeenAtMs ?? now,
+      anchorMethod,
+      originSubnet: existing?.originSubnet || originSubnet,
+      createdAtMs: existing?.createdAtMs ?? normalizedDomainClaim.createdAtMs,
       updatedAtMs: now,
+      lastOriginSeenMs: now,
       expiresAtMs: now + CLAIM_EXPIRY_DAYS * MS_PER_DAY,
     });
-    storage.appendKtEntry({
-      entryType: 'org_claim',
-      subject: `org:${normalizedOrgClaim.org}`,
-      pkHex: normalizedOrgClaim.orgRootPkHex,
+    storage.appendKtEntry('__domains__', {
+      entryType: 'domain_claim',
+      subject: dom,
+      pkHex: normalizedDomainClaim.domainPkHex,
       claimHashHex,
-      epoch: normalizedOrgClaim.epoch,
+      epoch: normalizedDomainClaim.epoch,
       timestampMs: now,
     });
-    return { changed: true, normalizedOrgClaim, claimHashHex, anchorTier };
+    refreshDomainMerkle(dom);
+    return { changed: true, record, claimHashHex };
   }
 
-  function gossipOrgClaimToPeers(orgClaim) {
+  function gossipDomainClaimToPeers(domainClaim) {
     for (const peer of knownPeers) {
-      safeFetch(`${peer}/api/v1/ledger/org-claim`, {
+      safeFetch(`${peer}/api/v1/cds/domain-claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(orgClaim),
+        body: JSON.stringify(domainClaim),
         timeoutMs: 4000,
       }).catch(() => {});
     }
   }
 
-  function importExternalOrgRevocation(rawRev) {
-    const rev = verifyOrgMailboxRevocation(rawRev);
-    const orgRecord = storage.getOrg(rev.org);
-    if (!orgRecord) {
-      throw Object.assign(new Error(`Organization '${rev.org}' not registered`), {
-        statusCode: 404,
-      });
+  function importExternalOrgRevocation(rawRev, { peerUrl = '' } = {}) {
+    const rev = verifyDomainMailboxRevocation(rawRev);
+    const domainRec = storage.getDomain(rev.domain);
+    if (!domainRec) {
+      throw Object.assign(new Error(`Domain '${rev.domain}' not registered`), { statusCode: 404 });
     }
-    if (orgRecord.orgClaim.orgRootPkHex.toLowerCase() !== rev.orgRootPkHex.toLowerCase()) {
-      throw Object.assign(new Error('Revocation orgRootPkHex does not match registered org'), {
+    if (domainRec.domainClaim.mode !== 'org') {
+      throw Object.assign(
+        new Error('Custodial revocation is forbidden by protocol on non-custodial open domains'),
+        { statusCode: 403 },
+      );
+    }
+    if (domainRec.domainClaim.domainPkHex.toLowerCase() !== rev.domainPkHex.toLowerCase()) {
+      throw Object.assign(new Error('Revocation domainPkHex does not match registered domain'), {
         statusCode: 403,
       });
     }
-    const existingRev = storage.getOrgRevocation(rev.address);
+    const existingRev = storage.getDomainRevocation(rev.address);
     if (existingRev) {
-      if (existingRev.sigHex === rev.sigHex) {
-        return { changed: false, rev };
-      }
+      if (existingRev.sigHex === rev.sigHex) return { changed: false, rev };
       if (rev.minValidEpoch < existingRev.minValidEpoch) {
-        throw Object.assign(new Error('Revocation minValidEpoch rollback rejected'), {
-          statusCode: 409,
+        storage.recordCdsConflict({
+          conflictType: 'revocation_rollback',
+          domain: rev.domain,
+          subject: rev.address,
+          localHashHex: existingRev.sigHex.slice(0, 64),
+          remoteHashHex: rev.sigHex.slice(0, 64),
+          peerUrl,
+          details: {
+            existingMinValidEpoch: existingRev.minValidEpoch,
+            incomingMinValidEpoch: rev.minValidEpoch,
+          },
         });
+        throw Object.assign(new Error('Revocation minValidEpoch rollback rejected'), { statusCode: 409 });
       }
     }
-    const { evicted, evictedClaim } = storage.putOrgRevocation(rev);
+    const { evicted, evictedClaim } = storage.putDomainRevocation(rev);
     if (evicted) {
       if (evictedClaim) evictMailboxRuntimeState([evictedClaim]);
-      refreshMerkle();
+      refreshDomainMerkle(rev.domain);
     }
     const revDigestHex = bytesToHex(
       blake3(
@@ -619,10 +805,10 @@ export function createFsmpRelayServer(options = {}) {
         ),
       ),
     );
-    storage.appendKtEntry({
+    storage.appendKtEntry(rev.domain, {
       entryType: 'org_revoke',
       subject: rev.address,
-      pkHex: rev.revokedEd25519PkHex || rev.orgRootPkHex,
+      pkHex: rev.revokedEd25519PkHex || rev.domainPkHex,
       claimHashHex: revDigestHex,
       epoch: rev.minValidEpoch,
       timestampMs: Date.now(),
@@ -632,7 +818,7 @@ export function createFsmpRelayServer(options = {}) {
 
   function gossipOrgRevocationToPeers(rev) {
     for (const peer of knownPeers) {
-      safeFetch(`${peer}/api/v1/ledger/org-revoke`, {
+      safeFetch(`${peer}/api/v1/cds/org-revoke`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(rev),
@@ -641,136 +827,333 @@ export function createFsmpRelayServer(options = {}) {
     }
   }
 
-  function importExternalClaim(rawClaim) {
-    const {
-      normalizedClaim,
-      claimHashHex,
-      addressHashHex,
-      certVersion,
-      certMaxEpoch,
-      certExpiresAtMs,
-      certInvitePkHex,
-    } = verifyClaimSignatureAndPow(rawClaim, claimPowBits);
+  function importExternalRedirect(rawRedirect, { peerUrl = '' } = {}) {
+    const redir = verifyAddressRedirect(rawRedirect);
+    const domainRec = storage.getDomain(redir.oldDomain);
+    if (!domainRec) {
+      throw Object.assign(new Error(`Source domain '${redir.oldDomain}' not registered`), {
+        statusCode: 404,
+      });
+    }
+    if (domainRec.domainClaim.mode !== 'open') {
+      throw Object.assign(new Error('Self-sovereign AddressRedirect is reserved for open domains'), {
+        statusCode: 403,
+      });
+    }
+    const existingClaim = storage.getClaim(redir.oldAddress);
+    if (
+      existingClaim &&
+      existingClaim.claim.ed25519PkHex.toLowerCase() !== redir.oldPkHex.toLowerCase()
+    ) {
+      throw Object.assign(new Error('Redirect oldPkHex does not match current active mailbox owner'), {
+        statusCode: 403,
+      });
+    }
+    const existingRedir = storage.getRedirect(redir.oldAddress);
+    if (existingRedir) {
+      if (existingRedir.redirectHashHex === redir.redirectHashHex) {
+        return { changed: false, redir };
+      }
+      if (redir.timestampMs <= existingRedir.timestampMs) {
+        storage.recordCdsConflict({
+          conflictType: 'redirect_conflict',
+          domain: redir.oldDomain,
+          subject: redir.oldAddress,
+          localHashHex: existingRedir.redirectHashHex,
+          remoteHashHex: redir.redirectHashHex,
+          peerUrl,
+          details: { existingNew: existingRedir.newAddress, incomingNew: redir.newAddress },
+        });
+        throw Object.assign(new Error('Conflicting AddressRedirect rejected'), { statusCode: 409 });
+      }
+    }
+    storage.putRedirect(redir);
+    storage.appendKtEntry(redir.oldDomain, {
+      entryType: 'redirect',
+      subject: redir.oldAddress,
+      pkHex: redir.newPkHex,
+      claimHashHex: redir.redirectHashHex,
+      epoch: existingClaim?.claim?.epoch || 1,
+      timestampMs: redir.timestampMs,
+    });
+    return { changed: true, redir };
+  }
 
-    const now = Date.now();
-    if (certExpiresAtMs !== null && certExpiresAtMs > 0 && now > certExpiresAtMs) {
-      const err = new Error('Organization certificate or invite voucher has expired');
-      err.statusCode = 403;
-      throw err;
+  async function obtainOriginCdsBindIfMissing(normalizedClaim, domainRec) {
+    if (normalizedClaim.cdsBindSigHex) return normalizedClaim;
+    const dom = domainRec.domainClaim.domain;
+    const localBind = storage.signLocalCdsBind(
+      dom,
+      normalizedClaim.address,
+      normalizedClaim.ed25519PkHex,
+    );
+    if (localBind) {
+      return {
+        ...normalizedClaim,
+        domainPkHex: localBind.domainPkHex,
+        cdsBindSigHex: localBind.cdsBindSigHex,
+      };
+    }
+    // Look up online peer matching originRelayPkHex
+    const originPk = domainRec.domainClaim.originRelayPkHex.toLowerCase();
+    for (const [peerUrl, meta] of peerMeta.entries()) {
+      if (meta.relayPkHex && meta.relayPkHex.toLowerCase() === originPk) {
+        const res = await safeFetch(`${peerUrl}/api/v1/cds/bind`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(normalizedClaim),
+          timeoutMs: 4000,
+          maxBytes: 64 * 1024,
+        });
+        if (res.ok) {
+          const b = await res.json();
+          if (b.domainPkHex && b.cdsBindSigHex) {
+            return {
+              ...normalizedClaim,
+              domainPkHex: String(b.domainPkHex).toLowerCase(),
+              cdsBindSigHex: String(b.cdsBindSigHex).toLowerCase(),
+            };
+          }
+        }
+      }
+    }
+    return normalizedClaim;
+  }
+
+  function importExternalClaim(rawClaim, { peerUrl = '' } = {}) {
+    sweepDomainLifecycles();
+    const { normalizedClaim, parsedAddress, claimHash, claimHashHex, addressHashHex } =
+      verifyClaimSignatureAndPow(rawClaim, claimPowBits);
+
+    const dom = parsedAddress.domain;
+    const domainRec = storage.getDomain(dom);
+    if (!domainRec) {
+      throw Object.assign(new Error(`Domain '${dom}' is not registered`), { statusCode: 403 });
+    }
+    if (domainRec.status === 'pending-dns') {
+      throw Object.assign(new Error(`DNS verification still pending for '${dom}'`), {
+        statusCode: 403,
+      });
+    }
+    if (domainRec.status === 'probation' && normalizedClaim.epoch === 1) {
+      throw Object.assign(new Error(`Domain '${dom}' is in burn-in probation for genesis claims`), {
+        statusCode: 403,
+      });
+    }
+    if (domainRec.status === 'frozen' && normalizedClaim.epoch === 1) {
+      throw Object.assign(
+        new Error(`Domain '${dom}' is FROZEN (no new genesis mailboxes; existing users may rotate or redirect)`),
+        { statusCode: 403 },
+      );
     }
 
     if (storage.isMailboxKeyRevoked(normalizedClaim.ed25519PkHex)) {
-      const err = new Error('Revoked mailbox Ed25519 key rejected');
-      err.statusCode = 403;
-      throw err;
+      throw Object.assign(new Error('Revoked mailbox Ed25519 key rejected'), { statusCode: 403 });
     }
 
-    let orgNameForClaim = '';
-    if (normalizedClaim.address.startsWith('o:')) {
-      const atIdx = normalizedClaim.address.indexOf('@');
-      const org = atIdx >= 0 ? normalizedClaim.address.slice(atIdx + 1) : '';
-      orgNameForClaim = org;
-      const orgRecord = storage.getOrg(org);
-      if (!orgRecord) {
-        const err = new Error(
-          `Organization '${org}' root authority is not registered on the ledger`,
-        );
-        err.statusCode = 403;
-        throw err;
-      }
-      if (
-        !normalizedClaim.orgRootPkHex ||
-        !normalizedClaim.orgCertSigHex ||
-        normalizedClaim.orgRootPkHex !== orgRecord.orgClaim.orgRootPkHex
-      ) {
-        const err = new Error(
-          `Organizational mailbox ${normalizedClaim.address} lacks a valid delegation certificate from ${org} root key`,
-        );
-        err.statusCode = 403;
-        throw err;
-      }
-      if (
-        orgRecord.orgClaim.defaultPolicyTag.startsWith('model-b:') &&
-        normalizedClaim.policyTag !== orgRecord.orgClaim.defaultPolicyTag
-      ) {
-        const err = new Error(
-          `Organizational mailbox ${normalizedClaim.address} must enforce organization Model B escrow policy`,
-        );
-        err.statusCode = 403;
-        throw err;
-      }
-      const rev = storage.getOrgRevocation(normalizedClaim.address);
-      if (rev) {
-        if (normalizedClaim.epoch < rev.minValidEpoch) {
-          const err = new Error(
-            `Mailbox revoked below epoch ${rev.minValidEpoch}`,
-          );
-          err.statusCode = 403;
-          throw err;
-        }
-        if (
-          (rev.revokedEd25519PkHex &&
-            normalizedClaim.ed25519PkHex === rev.revokedEd25519PkHex.toLowerCase()) ||
-          storage.isMailboxKeyRevoked(normalizedClaim.ed25519PkHex)
-        ) {
-          const err = new Error('Revoked mailbox Ed25519 key rejected');
-          err.statusCode = 403;
-          throw err;
-        }
-        if (certMaxEpoch === null || certVersion < 2) {
-          const err = new Error(
-            'Legacy unbounded certificate rejected after mailbox revocation (requires bounded cert2/invite2)',
-          );
-          err.statusCode = 403;
-          throw err;
-        }
-      }
-    }
-
-    const existing = storage.getClaim(normalizedClaim.address);
-    if (existing) {
-      if (
-        existing.claimHashHex === claimHashHex &&
-        existing.claim.orgCertSigHex === normalizedClaim.orgCertSigHex
-      ) {
-        return { changed: false, normalizedClaim, claimHashHex };
-      }
-    }
-
-    if (certInvitePkHex && storage.isInviteConsumed(certInvitePkHex)) {
-      throw Object.assign(new Error('Invite voucher has already been consumed'), {
+    if (
+      normalizedClaim.domainPkHex &&
+      normalizedClaim.domainPkHex.toLowerCase() !== domainRec.domainClaim.domainPkHex.toLowerCase()
+    ) {
+      throw Object.assign(new Error('domainPkHex does not match registered DomainRootClaim'), {
         statusCode: 403,
       });
     }
 
-    const skel = confusableAddressSkeleton(normalizedClaim.address);
-    const confusable = storage.findConflictingClaimBySkeleton(
-      skel,
+    const now = Date.now();
+    const existing = storage.getClaim(normalizedClaim.address);
+    let certInvitePkHex = null;
+
+    if (domainRec.domainClaim.mode === 'open') {
+      if (normalizedClaim.policyTag !== 'model-a') {
+        throw Object.assign(new Error('Open domain mailboxes MUST use model-a'), { statusCode: 400 });
+      }
+      if (normalizedClaim.orgCertSigHex) {
+        throw Object.assign(new Error('Open domain mailboxes cannot carry org delegation certs'), {
+          statusCode: 400,
+        });
+      }
+      if (normalizedClaim.epoch === 1) {
+        if (normalizedClaim.prevPkHex || normalizedClaim.prevSigHex) {
+          throw Object.assign(new Error('Genesis epoch=1 claim cannot carry prevPkHex/prevSigHex'), {
+            statusCode: 400,
+          });
+        }
+        if (
+          !normalizedClaim.cdsBindSigHex ||
+          !verifyCdsGenesisBind(
+            normalizedClaim.address,
+            normalizedClaim.ed25519PkHex,
+            domainRec.domainClaim.domainPkHex,
+            normalizedClaim.cdsBindSigHex,
+          )
+        ) {
+          throw Object.assign(new Error('Missing or invalid CDS genesis bind signature (FSMP-CDS-BIND-v1)'), {
+            statusCode: 403,
+          });
+        }
+      } else {
+        if (!existing) {
+          throw Object.assign(new Error('Cannot rotate epoch > 1 without an existing genesis mailbox'), {
+            statusCode: 404,
+          });
+        }
+        if (!normalizedClaim.prevPkHex || !normalizedClaim.prevSigHex) {
+          throw Object.assign(new Error('Open domain epoch > 1 rotation requires prevPkHex and prevSigHex'), {
+            statusCode: 403,
+          });
+        }
+        if (
+          normalizedClaim.prevPkHex.toLowerCase() !==
+          existing.claim.ed25519PkHex.toLowerCase()
+        ) {
+          storage.recordCdsConflict({
+            conflictType: 'rotation_prev_pk_mismatch',
+            domain: dom,
+            subject: normalizedClaim.address,
+            localHashHex: existing.claimHashHex,
+            remoteHashHex: claimHashHex,
+            peerUrl,
+            details: {
+              expectedPrevPk: existing.claim.ed25519PkHex,
+              receivedPrevPk: normalizedClaim.prevPkHex,
+            },
+          });
+          throw Object.assign(new Error('Rotation prevPkHex does not match current active key'), {
+            statusCode: 409,
+          });
+        }
+        if (
+          !verifyEd25519Strict(
+            hexToBytes(normalizedClaim.prevSigHex),
+            claimHash,
+            hexToBytes(normalizedClaim.prevPkHex),
+          )
+        ) {
+          throw Object.assign(new Error('Invalid previous-key rotation signature (prevSigHex)'), {
+            statusCode: 403,
+          });
+        }
+      }
+    } else {
+      // mode === 'org'
+      if (!normalizedClaim.orgCertSigHex) {
+        throw Object.assign(new Error(`Organizational mailbox ${normalizedClaim.address} requires cert2/invite2`), {
+          statusCode: 403,
+        });
+      }
+      const cert = verifyOrgDelegationCert(
+        normalizedClaim.address,
+        normalizedClaim.ed25519PkHex,
+        domainRec.domainClaim.domainPkHex,
+        normalizedClaim.policyTag,
+        normalizedClaim.orgCertSigHex,
+      );
+      if (cert.expiresAtMs !== null && cert.expiresAtMs > 0 && now > cert.expiresAtMs) {
+        throw Object.assign(new Error('Organization certificate or invite voucher has expired'), {
+          statusCode: 403,
+        });
+      }
+      if (cert.maxEpoch !== null && normalizedClaim.epoch > cert.maxEpoch) {
+        throw Object.assign(
+          new Error(`Claim epoch ${normalizedClaim.epoch} exceeds cert maxEpoch ${cert.maxEpoch}`),
+          { statusCode: 403 },
+        );
+      }
+      if (
+        domainRec.domainClaim.defaultPolicyTag.startsWith('model-b:') &&
+        normalizedClaim.policyTag !== domainRec.domainClaim.defaultPolicyTag
+      ) {
+        throw Object.assign(
+          new Error(`Organizational mailbox ${normalizedClaim.address} must enforce Model B policy`),
+          { statusCode: 403 },
+        );
+      }
+      const rev = storage.getDomainRevocation(normalizedClaim.address);
+      if (rev) {
+        if (normalizedClaim.epoch < rev.minValidEpoch) {
+          throw Object.assign(new Error(`Mailbox revoked below epoch ${rev.minValidEpoch}`), {
+            statusCode: 403,
+          });
+        }
+        if (
+          rev.revokedEd25519PkHex &&
+          normalizedClaim.ed25519PkHex === rev.revokedEd25519PkHex.toLowerCase()
+        ) {
+          throw Object.assign(new Error('Revoked mailbox Ed25519 key rejected'), { statusCode: 403 });
+        }
+      }
+      certInvitePkHex = cert.invitePkHex || null;
+      normalizedClaim.domainPkHex = cert.domainPkHex;
+      normalizedClaim.orgCertSigHex = cert.orgCertSigHex;
+    }
+
+    if (existing) {
+      if (
+        existing.claimHashHex === claimHashHex &&
+        existing.claim.orgCertSigHex === normalizedClaim.orgCertSigHex &&
+        existing.claim.cdsBindSigHex === normalizedClaim.cdsBindSigHex
+      ) {
+        return { changed: false, normalizedClaim: existing.claim, claimHashHex, domain: dom };
+      }
+    }
+
+    if (certInvitePkHex && storage.isInviteConsumed(certInvitePkHex)) {
+      throw Object.assign(new Error('Invite voucher has already been consumed'), { statusCode: 403 });
+    }
+
+    const confusable = storage.findConflictingClaimByLocalSkeleton(
+      dom,
+      parsedAddress.localSkeleton,
       normalizedClaim.address,
       now,
     );
     if (confusable.length > 0) {
-      throw Object.assign(new Error('Confusable address already claimed'), { statusCode: 409 });
+      throw Object.assign(new Error('Confusable address already claimed in this domain'), {
+        statusCode: 409,
+      });
     }
 
     if (existing) {
-      const isExpired = now > existing.expiresAtMs;
-      const sameOwner = existing.claim.ed25519PkHex === normalizedClaim.ed25519PkHex;
-      const orgAuthorizedRotation =
-        normalizedClaim.address.startsWith('o:') &&
-        normalizedClaim.epoch > existing.claim.epoch;
-
-      if (!isExpired && !sameOwner && !orgAuthorizedRotation) {
-        const err = new Error('Address already claimed by another key');
-        err.statusCode = 409;
-        throw err;
+      if (normalizedClaim.epoch < existing.claim.epoch) {
+        throw Object.assign(new Error('Epoch rollback rejected'), { statusCode: 409 });
       }
-      if (normalizedClaim.epoch < existing.claim.epoch && !isExpired) {
-        const err = new Error('Epoch rollback rejected');
-        err.statusCode = 409;
-        throw err;
+      const sameOwner = existing.claim.ed25519PkHex === normalizedClaim.ed25519PkHex;
+      const validOpenRotation =
+        domainRec.domainClaim.mode === 'open' && normalizedClaim.epoch > existing.claim.epoch;
+      const validOrgRotation =
+        domainRec.domainClaim.mode === 'org' && normalizedClaim.epoch > existing.claim.epoch;
+      if (!sameOwner && !validOpenRotation && !validOrgRotation) {
+        storage.recordCdsConflict({
+          conflictType: 'mailbox_equivocation',
+          domain: dom,
+          subject: normalizedClaim.address,
+          localHashHex: existing.claimHashHex,
+          remoteHashHex: claimHashHex,
+          peerUrl,
+          details: {
+            existingPkHex: existing.claim.ed25519PkHex,
+            incomingPkHex: normalizedClaim.ed25519PkHex,
+            epoch: normalizedClaim.epoch,
+          },
+        });
+        throw Object.assign(new Error('Address already claimed by another key'), { statusCode: 409 });
+      }
+      if (sameOwner && normalizedClaim.epoch === existing.claim.epoch && existing.claimHashHex !== claimHashHex) {
+        storage.recordCdsConflict({
+          conflictType: 'mailbox_equivocation',
+          domain: dom,
+          subject: normalizedClaim.address,
+          localHashHex: existing.claimHashHex,
+          remoteHashHex: claimHashHex,
+          peerUrl,
+          details: { epoch: normalizedClaim.epoch },
+        });
+        throw Object.assign(new Error('Conflicting claim at same epoch'), { statusCode: 409 });
       }
     }
+
+    normalizedClaim.domainPkHex = domainRec.domainClaim.domainPkHex;
 
     storage.putClaim({
       claim: normalizedClaim,
@@ -781,10 +1164,10 @@ export function createFsmpRelayServer(options = {}) {
       expiresAtMs: now + CLAIM_EXPIRY_DAYS * MS_PER_DAY,
     });
     if (certInvitePkHex) {
-      storage.markInviteConsumed(certInvitePkHex, orgNameForClaim, normalizedClaim.address, now);
+      storage.markInviteConsumed(certInvitePkHex, dom, normalizedClaim.address, now);
     }
-    refreshMerkle();
-    storage.appendKtEntry({
+    refreshDomainMerkle(dom);
+    storage.appendKtEntry(dom, {
       entryType: 'claim',
       subject: normalizedClaim.address,
       pkHex: normalizedClaim.ed25519PkHex,
@@ -792,12 +1175,12 @@ export function createFsmpRelayServer(options = {}) {
       epoch: normalizedClaim.epoch,
       timestampMs: now,
     });
-    return { changed: true, normalizedClaim, claimHashHex };
+    return { changed: true, normalizedClaim, claimHashHex, domain: dom };
   }
 
   function gossipClaimToPeers(claim) {
     for (const peer of knownPeers) {
-      safeFetch(`${peer}/api/v1/ledger/claim`, {
+      safeFetch(`${peer}/api/v1/cds/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(claim),
@@ -814,40 +1197,112 @@ export function createFsmpRelayServer(options = {}) {
       const hJson = await hRes.json();
       if (hJson.protocol !== 'FSMP') return;
 
-      if (hJson.merkleRoot && hJson.merkleRoot !== merkleState.rootHex) {
-        const exRes = await safeFetch(`${safePeerUrl}/api/v1/ledger/export`, {
-          timeoutMs: 6000,
-          maxBytes: 16 * 1024 * 1024,
-        });
-        if (exRes.ok) {
-          const exJson = await exRes.json();
-          if (Array.isArray(exJson.orgs)) {
-            for (const o of exJson.orgs) {
-              try {
-                importExternalOrgClaim(o);
-              } catch {
-                // Ignore invalid or conflicting external org claims
+      const parsedPeerUrl = new URL(safePeerUrl);
+      const sub = ipSubnetKey(parsedPeerUrl.hostname);
+      peerMeta.set(safePeerUrl, {
+        url: safePeerUrl,
+        relayPkHex: typeof hJson.relayKtPkHex === 'string' ? hJson.relayKtPkHex.toLowerCase() : null,
+        subnetKey: sub,
+        lastSeenMs: Date.now(),
+      });
+
+      // Refresh lastOriginSeenMs on domains sponsored by this online peer
+      if (typeof hJson.relayKtPkHex === 'string') {
+        const peerPk = hJson.relayKtPkHex.toLowerCase();
+        const now = Date.now();
+        for (const dRec of storage.getDomains()) {
+          if (dRec.domainClaim.originRelayPkHex.toLowerCase() === peerPk) {
+            storage.putDomain({ ...dRec, lastOriginSeenMs: now });
+          }
+        }
+      }
+
+      const exRes = await safeFetch(`${safePeerUrl}/api/v1/cds/export`, {
+        timeoutMs: 6000,
+        maxBytes: 16 * 1024 * 1024,
+      });
+      if (exRes.ok) {
+        const exJson = await exRes.json();
+        if (Array.isArray(exJson.domains)) {
+          for (const d of exJson.domains) {
+            try {
+              const verifiedDns =
+                d.anchorTier === 'dns-verified' && String(d.domainClaim?.domain || '').includes('.')
+                  ? await verifyDnsDomainAnchor(
+                      normalizeDomainName(d.domainClaim.domain),
+                      d.domainClaim.domainPkHex,
+                      d.domainClaim.mode,
+                    )
+                  : null;
+              importExternalDomainClaim(d.domainClaim || d, {
+                verifiedDns,
+                peerUrl: safePeerUrl,
+              });
+            } catch (err) {
+              // Conflicts are already recorded in storage.cds_conflicts
+              if (!err?.statusCode) {
+                storage.recordCdsConflict({
+                  conflictType: 'peer_domain_sync_error',
+                  domain: String(d?.domainClaim?.domain || d?.domain || ''),
+                  subject: String(d?.domainClaim?.domain || d?.domain || ''),
+                  localHashHex: 'sync',
+                  remoteHashHex: 'invalid',
+                  peerUrl: safePeerUrl,
+                  details: { error: err.message },
+                });
               }
             }
           }
-          if (Array.isArray(exJson.orgRevocations)) {
-            for (const r of exJson.orgRevocations) {
-              try {
-                importExternalOrgRevocation(r);
-              } catch {
-                // Ignore invalid revocations
-              }
-            }
+        }
+        if (Array.isArray(exJson.domainRevocations)) {
+          for (const r of exJson.domainRevocations) {
+            const rDom = r?.domain || (r?.address && r.address.split('@')[1]?.replace(/\.fsmp$/, ''));
+            if (rDom && !shouldMirrorDomain(rDom)) continue;
+            try {
+              importExternalOrgRevocation(r, { peerUrl: safePeerUrl });
+            } catch {}
           }
-          if (Array.isArray(exJson.claims)) {
-            for (const c of exJson.claims) {
-              try {
-                importExternalClaim(c);
-              } catch {
-                // Ignore invalid or conflicting external claims
-              }
-            }
+        }
+        if (Array.isArray(exJson.claims)) {
+          for (const c of exJson.claims) {
+            const cDom = c?.address && c.address.split('@')[1]?.replace(/\.fsmp$/, '');
+            if (cDom && !shouldMirrorDomain(cDom)) continue;
+            try {
+              importExternalClaim(c, { peerUrl: safePeerUrl });
+            } catch {}
           }
+        }
+        if (Array.isArray(exJson.redirects)) {
+          for (const redir of exJson.redirects) {
+            const rDom = redir?.oldDomain || (redir?.oldAddress && redir.oldAddress.split('@')[1]?.replace(/\.fsmp$/, ''));
+            if (rDom && !shouldMirrorDomain(rDom)) continue;
+            try {
+              importExternalRedirect(redir, { peerUrl: safePeerUrl });
+            } catch {}
+          }
+        }
+        // Check Level-1 KT STH split-view consistency across same treeSize
+        if (exJson.domainsSth) {
+          try {
+            verifyKtSth(exJson.domainsSth);
+            const localSth = storage.getKtSth('__domains__');
+            if (
+              exJson.domainsSth.treeSize === localSth.treeSize &&
+              exJson.domainsSth.rootHex.toLowerCase() !== localSth.rootHex.toLowerCase()
+            ) {
+              // Note: two independent relays can append in different orders if they received concurrent domains,
+              // whereas same-relay equivocation or diverging roots are still logged for auditability.
+              storage.recordCdsConflict({
+                conflictType: 'kt_root_divergence',
+                domain: '__domains__',
+                subject: '__domains__',
+                localHashHex: localSth.rootHex,
+                remoteHashHex: exJson.domainsSth.rootHex,
+                peerUrl: safePeerUrl,
+                details: { treeSize: localSth.treeSize },
+              });
+            }
+          } catch {}
         }
       }
 
@@ -864,19 +1319,19 @@ export function createFsmpRelayServer(options = {}) {
               try {
                 await assertSafeEndpointUrl(norm);
                 knownPeers.add(norm);
-              } catch {
-                // Skip unsafe or private peer URLs announced by remote peers
-              }
+                if (!peerMeta.has(norm)) {
+                  peerMeta.set(norm, { url: norm, relayPkHex: null, subnetKey: null, lastSeenMs: 0 });
+                }
+              } catch {}
             }
           }
         }
       }
-    } catch {
-      // Peer temporarily unreachable or blocked by SSRF guard
-    }
+    } catch {}
   }
 
   async function syncWithPeersOnce() {
+    sweepDomainLifecycles();
     const snapshot = [...knownPeers];
     for (const peer of snapshot) {
       await syncWithPeer(peer);
@@ -937,7 +1392,6 @@ export function createFsmpRelayServer(options = {}) {
       );
     }
 
-    // Attempt Zero-Disk Live Cut-Through if recipient has an active authenticated /relay/live long-poll
     const waiters = liveWaiters.get(header.mailboxTagHex);
     if (waiters && waiters.size > 0) {
       for (const w of waiters) {
@@ -988,9 +1442,7 @@ export function createFsmpRelayServer(options = {}) {
       }
     }
 
-    // Fallback: Store offline in multi-lane SQLite queue until recipient pulls & ACKs
     const stored = storage.appendFrame(header.mailboxTagHex, frameBytes, lane, effectiveTtlDay);
-
     const payload = JSON.stringify({
       type: 'frame',
       mailboxTagHex: header.mailboxTagHex,
@@ -1004,9 +1456,7 @@ export function createFsmpRelayServer(options = {}) {
     const subs = subscribers.get(header.mailboxTagHex);
     if (subs) {
       for (const client of subs) {
-        if (client.readyState === 1) {
-          client.send(payload);
-        }
+        if (client.readyState === 1) client.send(payload);
       }
     }
 
@@ -1029,7 +1479,7 @@ export function createFsmpRelayServer(options = {}) {
       const ipKey = getClientIpKey(req);
       const isWriteOp =
         req.method === 'POST' &&
-        (pathname.startsWith('/api/v1/ledger/') ||
+        (pathname.startsWith('/api/v1/cds/') ||
           pathname.startsWith('/api/v1/pairing/') ||
           pathname === '/api/v1/relay/frame' ||
           pathname === '/api/v1/passes/register' ||
@@ -1061,16 +1511,15 @@ export function createFsmpRelayServer(options = {}) {
       }
 
       if (req.method === 'GET' && pathname === '/health') {
+        sweepDomainLifecycles();
         return sendJson(res, 200, {
           protocol: 'FSMP',
-          version: '0.8.0',
-          role: 'seed-ledger-zk-relay',
+          version: '0.9.0',
+          role: 'cds-mirror-zk-relay',
           zeroKnowledge: true,
           claimPowBits,
+          domainPowBits,
           stampPowBits,
-          frameSizeBytes: FRAME_SIZE,
-          blobChunkBytes: BLOB_CHUNK_SIZE,
-          merkleRoot: merkleState.rootHex,
           peerCount: knownPeers.size,
           liveCutThroughCount,
           onlinePresenceCount: presenceMap.size,
@@ -1081,8 +1530,9 @@ export function createFsmpRelayServer(options = {}) {
       if (req.method === 'GET' && pathname === '/api/v1/peers') {
         return sendJson(res, 200, {
           selfUrl: selfUrl || null,
+          relayKtPkHex: storage.ktPkHex,
           peers: [...knownPeers],
-          merkleRoot: merkleState.rootHex,
+          peerDetails: [...peerMeta.values()],
         });
       }
 
@@ -1108,145 +1558,265 @@ export function createFsmpRelayServer(options = {}) {
           return sendJson(res, 400, { error: 'Target is not an FSMP relay' });
         }
         knownPeers.add(safePeer);
+        peerMeta.set(safePeer, {
+          url: safePeer,
+          relayPkHex: typeof h.relayKtPkHex === 'string' ? h.relayKtPkHex.toLowerCase() : null,
+          subnetKey: ipSubnetKey(new URL(safePeer).hostname),
+          lastSeenMs: Date.now(),
+        });
         syncWithPeer(safePeer).catch(() => {});
         return sendJson(res, 200, { peers: [...knownPeers] });
       }
 
-      if (req.method === 'GET' && pathname === '/api/v1/ledger/export') {
+      // --- CDS Level-1 & Level-2 Endpoints (/api/v1/cds/*) ---
+      if (req.method === 'GET' && pathname === '/api/v1/cds/export') {
+        sweepDomainLifecycles();
         return sendJson(res, 200, {
-          merkleRoot: merkleState.rootHex,
-          sth: storage.getKtSth(),
-          orgs: storage.getOrgs().map((r) => r.orgClaim),
-          orgRevocations: storage.getOrgRevocations(),
+          domainsSth: storage.getKtSth('__domains__'),
+          domains: storage.getDomains(),
+          domainRevocations: storage.getDomainRevocations(),
           claims: storage.getClaims().map((r) => r.claim),
+          redirects: storage.getRedirects(),
         });
       }
 
-      if (req.method === 'POST' && pathname === '/api/v1/ledger/org-claim') {
+      if (req.method === 'GET' && pathname === '/api/v1/cds/conflicts') {
+        const limit = Number(url.searchParams.get('limit') ?? '100');
+        return sendJson(res, 200, {
+          conflicts: storage.getCdsConflicts(limit),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/cds/domain-commit') {
+        const body = await readJson(req, 4 * 1024);
+        const commitHex = String(body.commitHex || '').trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(commitHex)) {
+          return sendJson(res, 400, { error: 'commitHex must be 64 hex chars' });
+        }
+        storage.putDomainCommit(commitHex, Date.now());
+        return sendJson(res, 200, { ok: true, commitHex });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/cds/domain-claim') {
         const body = await readJson(req, 16 * 1024);
-        let verifiedDnsAnchor = null;
-        if (typeof body.org === 'string' && body.org.includes('.')) {
+        const rawDomainClaim = body.domainClaim || body;
+        const commitSaltHex = body.commitSaltHex || null;
+        const rawIp = getRawClientIp(req);
+        const originSubnet = ipSubnetKey(rawIp) || '';
+
+        let verifiedDns = null;
+        if (typeof rawDomainClaim.domain === 'string' && rawDomainClaim.domain.includes('.')) {
           try {
-            verifiedDnsAnchor = await resolveDomainOrgAnchor(normalizeOrgName(body.org));
+            const fqdn = normalizeDomainName(rawDomainClaim.domain);
+            verifiedDns = await verifyDnsDomainAnchor(
+              fqdn,
+              rawDomainClaim.domainPkHex,
+              String(rawDomainClaim.mode || '').toLowerCase(),
+            );
           } catch {}
         }
-        const { changed, normalizedOrgClaim, claimHashHex, anchorTier } = importExternalOrgClaim(
-          body,
-          { verifiedDnsAnchor },
-        );
+
+        const { changed, record, claimHashHex } = importExternalDomainClaim(rawDomainClaim, {
+          originSubnet,
+          commitSaltHex,
+          verifiedDns,
+        });
         if (changed) {
-          gossipOrgClaimToPeers(normalizedOrgClaim);
+          gossipDomainClaimToPeers(record.domainClaim);
         }
         return sendJson(res, 200, {
-          status: 'registered',
-          org: normalizedOrgClaim.org,
-          orgRootPkHex: normalizedOrgClaim.orgRootPkHex,
+          status: record.status,
+          domain: record.domainClaim.domain,
+          domainPkHex: record.domainClaim.domainPkHex,
+          mode: record.domainClaim.mode,
+          anchorTier: record.anchorTier,
           claimHashHex,
-          anchorTier: anchorTier || 'sovereign-pow',
-          sth: storage.getKtSth(),
+          sth: storage.getKtSth('__domains__'),
         });
       }
 
-      if (req.method === 'POST' && pathname === '/api/v1/ledger/org-verify-dns') {
+      if (req.method === 'POST' && pathname === '/api/v1/cds/domain-verify-dns') {
         const body = await readJson(req, 8 * 1024);
-        const org = normalizeOrgName(body.org);
-        if (!org.includes('.')) {
-          return sendJson(res, 400, {
-            error: 'DNS/.well-known verification requires a domain-formatted org (e.g. acme.example)',
-          });
+        const fqdn = normalizeDomainName(body.domain);
+        if (!fqdn.includes('.')) {
+          return sendJson(res, 400, { error: 'DNS verification requires a <fqdn>.fsmp domain' });
         }
-        const orgRecord = storage.getOrg(org);
-        if (!orgRecord) {
-          return sendJson(res, 404, { error: 'Organization not found' });
+        const domainRec = storage.getDomain(fqdn);
+        if (!domainRec) {
+          return sendJson(res, 404, { error: 'Domain not found' });
         }
-        const anchor = await resolveDomainOrgAnchor(org);
+        const anchor = await verifyDnsDomainAnchor(
+          fqdn,
+          domainRec.domainClaim.domainPkHex,
+          domainRec.domainClaim.mode,
+        );
         if (!anchor) {
-          return sendJson(res, 404, {
-            error: `No _fsmp-org.${org} / _fsmp.${org} TXT record or https://${org}/.well-known/fsmp-org.json anchor found`,
-          });
-        }
-        if (anchor.orgRootPkHex !== orgRecord.orgClaim.orgRootPkHex.toLowerCase()) {
           return sendJson(res, 403, {
-            error: 'DNS/.well-known anchor orgRootPkHex does not match registered org root key',
+            error: `DNS TXT (_fsmp.${fqdn}) and https://${fqdn}/.well-known/fsmp-domain.json verification failed`,
           });
         }
-        storage.putOrg({
-          ...orgRecord,
+        const now = Date.now();
+        const updated = storage.putDomain({
+          ...domainRec,
+          status: 'active',
           anchorTier: 'dns-verified',
           anchorMethod: anchor.method,
-          updatedAtMs: Date.now(),
+          updatedAtMs: now,
         });
-        storage.appendKtEntry({
-          entryType: 'org_dns_verified',
-          subject: `org:${org}`,
-          pkHex: anchor.orgRootPkHex,
-          claimHashHex: orgRecord.claimHashHex,
-          epoch: orgRecord.orgClaim.epoch,
-          timestampMs: Date.now(),
+        storage.appendKtEntry('__domains__', {
+          entryType: 'domain_dns_verified',
+          subject: fqdn,
+          pkHex: updated.domainClaim.domainPkHex,
+          claimHashHex: updated.claimHashHex,
+          epoch: updated.domainClaim.epoch,
+          timestampMs: now,
         });
         return sendJson(res, 200, {
-          org,
+          domain: fqdn,
+          status: 'active',
           anchorTier: 'dns-verified',
           method: anchor.method,
-          sth: storage.getKtSth(),
+          sth: storage.getKtSth('__domains__'),
         });
       }
 
-      if (req.method === 'POST' && pathname === '/api/v1/ledger/org-revoke') {
+      if (req.method === 'GET' && pathname === '/api/v1/cds/domains') {
+        sweepDomainLifecycles();
+        const mode = url.searchParams.get('mode');
+        const status = url.searchParams.get('status');
+        const list = storage.getDomains({ mode: mode || null, status: status || null }).map((rec) => ({
+          domain: rec.domainClaim.domain,
+          domainPkHex: rec.domainClaim.domainPkHex,
+          mode: rec.domainClaim.mode,
+          status: rec.status,
+          anchorTier: rec.anchorTier,
+          defaultPolicyTag: rec.domainClaim.defaultPolicyTag,
+          originRelayPkHex: rec.domainClaim.originRelayPkHex,
+          treeSize: storage.getKtSth(rec.domainClaim.domain).treeSize,
+          mailboxCount: storage.countDomainMailboxes(rec.domainClaim.domain),
+          createdAtMs: rec.createdAtMs,
+          domainClaim: rec.domainClaim,
+          claimHashHex: rec.claimHashHex,
+        }));
+        return sendJson(res, 200, {
+          domains: list,
+          sth: storage.getKtSth('__domains__'),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/cds/bind') {
+        const body = await readJson(req, 64 * 1024);
+        const { normalizedClaim, parsedAddress } = verifyClaimSignatureAndPow(body, claimPowBits);
+        const dom = parsedAddress.domain;
+        const domainRec = storage.getDomain(dom);
+        if (!domainRec || dom !== storage.localCdsDomain) {
+          return sendJson(res, 404, { error: `Domain '${dom}' is not hosted as a local CDS on this relay` });
+        }
+        if (domainRec.domainClaim.mode !== 'open') {
+          return sendJson(res, 403, { error: 'CDS genesis bind is only for open domains' });
+        }
+        if (normalizedClaim.epoch !== 1) {
+          return sendJson(res, 400, { error: 'CDS genesis bind is strictly for epoch 1' });
+        }
+        const existing = storage.getClaim(normalizedClaim.address);
+        if (existing) {
+          if (existing.claim.ed25519PkHex === normalizedClaim.ed25519PkHex && existing.claim.cdsBindSigHex) {
+            return sendJson(res, 200, {
+              domain: dom,
+              domainPkHex: domainRec.domainClaim.domainPkHex,
+              cdsBindSigHex: existing.claim.cdsBindSigHex,
+            });
+          }
+          return sendJson(res, 409, { error: 'Address already claimed in this domain' });
+        }
+        const confusable = storage.findConflictingClaimByLocalSkeleton(
+          dom,
+          parsedAddress.localSkeleton,
+          normalizedClaim.address,
+        );
+        if (confusable.length > 0) {
+          return sendJson(res, 409, { error: 'Confusable address already claimed in this domain' });
+        }
+        const bound = storage.signLocalCdsBind(
+          dom,
+          normalizedClaim.address,
+          normalizedClaim.ed25519PkHex,
+        );
+        return sendJson(res, 200, { domain: dom, ...bound });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/cds/claim') {
+        const rawBody = await readJson(req, 64 * 1024);
+        const parsed = parseFsmpAddress(rawBody.address);
+        const domRec = storage.getDomain(parsed.domain);
+        let preparedClaim = rawBody;
+        if (domRec && domRec.domainClaim.mode === 'open' && Number(rawBody.epoch) === 1 && !rawBody.cdsBindSigHex) {
+          preparedClaim = await obtainOriginCdsBindIfMissing(rawBody, domRec);
+        }
+        const { changed, normalizedClaim, claimHashHex, domain } = importExternalClaim(preparedClaim);
+        if (changed) {
+          gossipClaimToPeers(normalizedClaim);
+        }
+        const merkle = getDomainMerkle(domain);
+        return sendJson(res, 200, {
+          status: 'registered',
+          domain,
+          address: normalizedClaim.address,
+          claim: normalizedClaim,
+          claimHashHex,
+          merkleRoot: merkle.rootHex,
+          proof: merkle.proofs.get(normalizedClaim.address),
+          domainClaim: storage.getDomain(domain).domainClaim,
+          sth: storage.getKtSth(domain),
+          ktProof: storage.getKtInclusionProofForSubject(domain, normalizedClaim.address),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/cds/redirect') {
+        const body = await readJson(req, 16 * 1024);
+        const { changed, redir } = importExternalRedirect(body);
+        if (changed) {
+          for (const peer of knownPeers) {
+            safeFetch(`${peer}/api/v1/cds/redirect`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(redir),
+              timeoutMs: 4000,
+            }).catch(() => {});
+          }
+        }
+        return sendJson(res, 200, {
+          status: 'redirected',
+          redirect: redir,
+          sth: storage.getKtSth(redir.oldDomain),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/cds/org-revoke') {
         const body = await readJson(req, 16 * 1024);
         const { changed, rev, evicted } = importExternalOrgRevocation(body);
         if (changed) {
           gossipOrgRevocationToPeers(rev);
         }
+        const merkle = getDomainMerkle(rev.domain);
         return sendJson(res, 200, {
           status: 'revoked',
+          domain: rev.domain,
           address: rev.address,
           minValidEpoch: rev.minValidEpoch,
           evicted,
-          merkleRoot: merkleState.rootHex,
-          sth: storage.getKtSth(),
+          merkleRoot: merkle.rootHex,
+          sth: storage.getKtSth(rev.domain),
         });
       }
 
-      if (req.method === 'GET' && pathname.startsWith('/api/v1/ledger/org/')) {
-        const rawOrg = decodeURIComponent(pathname.slice('/api/v1/ledger/org/'.length));
-        const org = normalizeOrgName(rawOrg);
-        const record = storage.getOrg(org);
-        if (!record) return sendJson(res, 404, { error: 'Organization not found' });
-        return sendJson(res, 200, {
-          orgClaim: record.orgClaim,
-          claimHashHex: record.claimHashHex,
-          anchorTier: record.anchorTier || 'sovereign-pow',
-          anchorMethod: record.anchorMethod || null,
-          sth: storage.getKtSth(),
-          ktProof: storage.getKtInclusionProofForSubject(`org:${org}`),
-        });
-      }
-
-      if (req.method === 'POST' && pathname === '/api/v1/ledger/claim') {
-        const body = await readJson(req, 64 * 1024);
-        const { changed, normalizedClaim, claimHashHex } = importExternalClaim(body);
-        if (changed) {
-          gossipClaimToPeers(normalizedClaim);
-        }
-
-        return sendJson(res, 200, {
-          status: 'registered',
-          address: normalizedClaim.address,
-          claimHashHex,
-          merkleRoot: merkleState.rootHex,
-          proof: merkleState.proofs.get(normalizedClaim.address),
-          sth: storage.getKtSth(),
-          ktProof: storage.getKtInclusionProofForSubject(normalizedClaim.address),
-        });
-      }
-
-      if (req.method === 'POST' && pathname === '/api/v1/ledger/heartbeat') {
+      if (req.method === 'POST' && pathname === '/api/v1/cds/heartbeat') {
         const body = await readJson(req, 16 * 1024);
-        const addr = normalizeAddress(body.address);
-        if (addr.startsWith('o:')) {
-          const rev = storage.getOrgRevocation(addr);
-          const existingCheck = storage.getClaim(addr);
+        const parsed = parseFsmpAddress(body.address);
+        const domainRec = storage.getDomain(parsed.domain);
+        if (domainRec && domainRec.domainClaim.mode === 'org') {
+          const rev = storage.getDomainRevocation(parsed.canonical);
+          const existingCheck = storage.getClaim(parsed.canonical);
           if (
             rev &&
             (!existingCheck ||
@@ -1255,13 +1825,11 @@ export function createFsmpRelayServer(options = {}) {
                 existingCheck.claim.ed25519PkHex === rev.revokedEd25519PkHex.toLowerCase()) ||
               storage.isMailboxKeyRevoked(existingCheck.claim.ed25519PkHex))
           ) {
-            return sendJson(res, 403, { error: 'Mailbox has been revoked by organization authority' });
+            return sendJson(res, 403, { error: 'Mailbox has been revoked by org domain authority' });
           }
         }
-        const existing = storage.getClaim(addr);
-        if (!existing) {
-          return sendJson(res, 404, { error: 'Address not registered' });
-        }
+        const existing = storage.getClaim(parsed.canonical);
+        if (!existing) return sendJson(res, 404, { error: 'Address not registered' });
         const now = Date.now();
         const tsNum = Number(body.timestampMs);
         if (!Number.isFinite(tsNum) || Math.abs(now - tsNum) > 300_000) {
@@ -1269,7 +1837,7 @@ export function createFsmpRelayServer(options = {}) {
         }
         if (
           !verifyHeartbeatSignature(
-            addr,
+            parsed.canonical,
             existing.claim.epoch,
             tsNum,
             body.sigHex,
@@ -1294,71 +1862,113 @@ export function createFsmpRelayServer(options = {}) {
         });
         return sendJson(res, 200, {
           status: 'renewed',
-          address: addr,
+          address: parsed.canonical,
           expiresAtMs: now + CLAIM_EXPIRY_DAYS * MS_PER_DAY,
         });
       }
 
-      if (req.method === 'GET' && pathname.startsWith('/api/v1/ledger/resolve/')) {
-        const rawAddr = decodeURIComponent(pathname.slice('/api/v1/ledger/resolve/'.length));
-        const addr = normalizeAddress(rawAddr);
-        const record = storage.getClaim(addr);
-        if (!record) return sendJson(res, 404, { error: 'Address not found' });
+      if (req.method === 'GET' && pathname.startsWith('/api/v1/cds/resolve/')) {
+        const rawAddr = decodeURIComponent(pathname.slice('/api/v1/cds/resolve/'.length));
+        const parsed = parseFsmpAddress(rawAddr);
+        const domainRec = storage.getDomain(parsed.domain);
+        const record = storage.getClaim(parsed.canonical);
+        if (!domainRec || !record) return sendJson(res, 404, { error: 'Address not found' });
+        const merkle = getDomainMerkle(parsed.domain);
         return sendJson(res, 200, {
+          domain: parsed.domain,
+          domainClaim: domainRec.domainClaim,
+          domainStatus: domainRec.status,
+          anchorTier: domainRec.anchorTier,
           claim: record.claim,
           claimHashHex: record.claimHashHex,
-          merkleRoot: merkleState.rootHex,
-          proof: merkleState.proofs.get(addr),
-          sth: storage.getKtSth(),
-          ktProof: storage.getKtInclusionProofForSubject(addr),
+          merkleRoot: merkle.rootHex,
+          proof: merkle.proofs.get(parsed.canonical),
+          sth: storage.getKtSth(parsed.domain),
+          ktProof: storage.getKtInclusionProofForSubject(parsed.domain, parsed.canonical),
+          redirect: storage.getRedirect(parsed.canonical),
         });
       }
 
-      if (req.method === 'GET' && pathname.startsWith('/api/v1/ledger/bucket/')) {
-        const prefix = pathname.slice('/api/v1/ledger/bucket/'.length).toLowerCase();
-        if (!/^[0-9a-f]{1,4}$/.test(prefix)) {
-          return sendJson(res, 400, { error: 'Prefix must be 1..4 hex chars (up to 16-bit bucket)' });
+      // Per-domain routes: /api/v1/cds/domain/:domain[/(bucket/:prefix|kt/sth|kt/consistency|kt/entries)]
+      if (req.method === 'GET' && pathname.startsWith('/api/v1/cds/domain/')) {
+        const rest = pathname.slice('/api/v1/cds/domain/'.length);
+        const parts = rest.split('/');
+        const rawDom = decodeURIComponent(parts[0] || '');
+        const cleanDom =
+          rawDom.toLowerCase() === '__domains__' ? '__domains__' : normalizeDomainName(rawDom);
+
+        if (parts.length === 1) {
+          sweepDomainLifecycles();
+          const rec = storage.getDomain(cleanDom);
+          if (!rec) return sendJson(res, 404, { error: 'Domain not found' });
+          return sendJson(res, 200, {
+            domain: cleanDom,
+            status: rec.status,
+            anchorTier: rec.anchorTier,
+            anchorMethod: rec.anchorMethod,
+            domainClaim: rec.domainClaim,
+            claimHashHex: rec.claimHashHex,
+            domainsSth: storage.getKtSth('__domains__'),
+            domainsKtProof: storage.getKtInclusionProofForSubject('__domains__', cleanDom),
+            sth: storage.getKtSth(cleanDom),
+          });
         }
-        const sth = storage.getKtSth();
-        const entries = storage.getClaimsByAddressHashPrefix(prefix).map((r) => ({
-          claim: r.claim,
-          claimHashHex: r.claimHashHex,
-          proof: merkleState.proofs.get(r.claim.address),
-          ktProof: storage.getKtInclusionProofForSubject(r.claim.address),
-        }));
-        return sendJson(res, 200, {
-          prefix,
-          merkleRoot: merkleState.rootHex,
-          sth,
-          entries,
-        });
+
+        if (parts.length === 3 && parts[1] === 'bucket') {
+          sweepDomainLifecycles();
+          const prefix = parts[2].toLowerCase();
+          if (!/^[0-9a-f]{1,4}$/.test(prefix)) {
+            return sendJson(res, 400, { error: 'Prefix must be 1..4 hex chars' });
+          }
+          const rec = storage.getDomain(cleanDom);
+          if (!rec) return sendJson(res, 404, { error: 'Domain not found' });
+          const merkle = getDomainMerkle(cleanDom);
+          const sth = storage.getKtSth(cleanDom);
+          const entries = storage.getClaimsByDomainAndPrefix(cleanDom, prefix).map((r) => ({
+            claim: r.claim,
+            claimHashHex: r.claimHashHex,
+            proof: merkle.proofs.get(r.claim.address),
+            ktProof: storage.getKtInclusionProofForSubject(cleanDom, r.claim.address),
+            redirect: storage.getRedirect(r.claim.address),
+          }));
+          return sendJson(res, 200, {
+            domain: cleanDom,
+            domainStatus: rec.status,
+            anchorTier: rec.anchorTier,
+            domainClaim: rec.domainClaim,
+            prefix,
+            merkleRoot: merkle.rootHex,
+            sth,
+            entries,
+          });
+        }
+
+        if (parts.length === 3 && parts[1] === 'kt' && parts[2] === 'sth') {
+          return sendJson(res, 200, storage.getKtSth(cleanDom));
+        }
+
+        if (parts.length === 3 && parts[1] === 'kt' && parts[2] === 'consistency') {
+          const fromSize = Number(url.searchParams.get('from') ?? '0');
+          const toParam = url.searchParams.get('to');
+          const toSize = toParam !== null ? Number(toParam) : null;
+          const cons = storage.getKtConsistencyProof(cleanDom, fromSize, toSize);
+          return sendJson(res, 200, {
+            ...cons,
+            sth: storage.getKtSth(cleanDom),
+          });
+        }
+
+        if (parts.length === 3 && parts[1] === 'kt' && parts[2] === 'entries') {
+          const start = Number(url.searchParams.get('start') ?? '0');
+          const limit = Number(url.searchParams.get('limit') ?? '100');
+          return sendJson(res, 200, {
+            ...storage.getKtEntries(cleanDom, start, limit),
+            sth: storage.getKtSth(cleanDom),
+          });
+        }
       }
 
-      if (req.method === 'GET' && pathname === '/api/v1/kt/sth') {
-        return sendJson(res, 200, storage.getKtSth());
-      }
-
-      if (req.method === 'GET' && pathname === '/api/v1/kt/consistency') {
-        const fromSize = Number(url.searchParams.get('from') ?? '0');
-        const toParam = url.searchParams.get('to');
-        const toSize = toParam !== null ? Number(toParam) : storage.ktLeaves.length;
-        const cons = storage.getKtConsistencyProof(fromSize, toSize);
-        return sendJson(res, 200, {
-          ...cons,
-          sth: storage.getKtSth(),
-        });
-      }
-
-      if (req.method === 'GET' && pathname === '/api/v1/kt/entries') {
-        const start = Number(url.searchParams.get('start') ?? '0');
-        const limit = Number(url.searchParams.get('limit') ?? '100');
-        return sendJson(res, 200, {
-          treeSize: storage.ktLeaves.length,
-          entries: storage.getKtEntries(start, limit),
-          sth: storage.getKtSth(),
-        });
-      }
-
+      // --- Transport Plane (Strictly Opaque mailboxTagHex) ---
       if (req.method === 'POST' && pathname === '/api/v1/prekeys/publish') {
         const body = await readJson(req, 256 * 1024);
         if (!/^[0-9a-fA-F]{64}$/.test(body.mailboxTagHex ?? '')) {
@@ -1379,12 +1989,7 @@ export function createFsmpRelayServer(options = {}) {
         const claims = storage.getClaimsByMailboxTag(tag);
         const now = Date.now();
         const verifiedSigned = body.signedPrekey
-          ? verifyPrekeyRecord(
-              { ...body.signedPrekey, kind: 'signed' },
-              tag,
-              claims,
-              now,
-            )
+          ? verifyPrekeyRecord({ ...body.signedPrekey, kind: 'signed' }, tag, claims, now)
           : null;
         const verifiedOtk = oneTimeRaw.map((k) =>
           verifyPrekeyRecord({ ...k, kind: 'one-time' }, tag, claims, now),
@@ -1417,10 +2022,7 @@ export function createFsmpRelayServer(options = {}) {
         otkBucket.count++;
         const allowOneTimePop = otkBucket.count <= maxOtkPopsPerWindow;
         const bundle = storage.fetchPrekeyBundle(tag, now, { allowOneTimePop });
-        return sendJson(res, 200, {
-          mailboxTagHex: tag,
-          ...bundle,
-        });
+        return sendJson(res, 200, { mailboxTagHex: tag, ...bundle });
       }
 
       if (req.method === 'POST' && pathname === '/api/v1/passes/register') {
@@ -1630,7 +2232,7 @@ export function createFsmpRelayServer(options = {}) {
           return sendJson(res, 402, { error: 'Blob PoW stamp insufficient' });
         }
         const locatorHex = bytesToHex(locator);
-        const uploaderHash = getClientIpKey(req).slice(0, 16);
+        const uploaderHash = ipKey.slice(0, 16);
         storage.putBlob(locatorHex, chunk, uploaderHash);
         return sendJson(res, 201, { locatorId: locatorHex, size: BLOB_CHUNK_SIZE });
       }
@@ -1846,7 +2448,10 @@ export function createFsmpRelayServer(options = {}) {
 
   const pruneInterval = setInterval(() => {
     const res = storage.pruneExpired();
-    if (res.expiredClaims > 0) refreshMerkle();
+    sweepDomainLifecycles();
+    if (res.expiredClaims > 0) {
+      for (const d of storage.getDomains()) refreshDomainMerkle(d.domainClaim.domain);
+    }
     const now = Date.now();
     const cutoff = now - 20_000;
     for (const [ip, b] of ipWindowMap.entries()) {
@@ -1900,7 +2505,7 @@ export function createFsmpRelayServer(options = {}) {
     storage.close();
   });
 
-  return { server, wss, storage, syncWithPeersOnce, knownPeers };
+  return { server, wss, storage, syncWithPeersOnce, sweepDomainLifecycles, knownPeers };
 }
 
 function sendJson(res, status, obj) {

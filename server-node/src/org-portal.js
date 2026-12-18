@@ -65,10 +65,10 @@ export const ORG_PORTAL_HTML = `<!doctype html>
 
 <main>
   <section class="card">
-    <h2>1. Found New Organization (#org)</h2>
-    <div class="sub">Claims your <code>#org</code> namespace on the PoW Merkle Ledger, prepares your <code>3-of-5</code> Multi-USB Shamir Recovery Kit, and downloads your encrypted <code>.fsmp-org</code> root vault.</div>
-    <label>Organization Name (e.g. acme-corp)</label>
-    <input id="fOrg" placeholder="acme-corp" />
+    <h2>1. Found New Domain Authority (.fsmp)</h2>
+    <div class="sub">Claims your sovereign <code>&lt;base&gt;-&lt;tag4&gt;.fsmp</code> or DNS-anchored <code>&lt;fqdn&gt;.fsmp</code> domain on the CDS Merkle Ledger, prepares your <code>3-of-5</code> Multi-USB Shamir Recovery Kit, and downloads your encrypted <code>.fsmp-org</code> root vault.</div>
+    <label>Domain Base Name or FQDN (e.g. acme-corp or acme.example)</label>
+    <input id="fOrg" placeholder="acme-corp or acme.example" />
     <label>Default Policy</label>
     <select id="fPolicy">
       <option value="model-a">Model A — Pure Zero-Knowledge (Default)</option>
@@ -118,8 +118,8 @@ export const ORG_PORTAL_HTML = `<!doctype html>
       <input id="uShareSlot3" type="file" accept=".fsmp-share,.json" />
       <div id="uShareStatus3" class="usb-slot-status">No USB share loaded yet.</div>
     </div>
-    <label>Organization Name (auto-filled from .fsmp-share)</label>
-    <input id="rOrg" placeholder="Organization (e.g. acme-corp)" />
+    <label>Domain Name (auto-filled from .fsmp-share)</label>
+    <input id="rOrg" placeholder="acme-corp-k4m2 or acme.example" />
     <label>New Master Passphrase (min 16 chars)</label>
     <div class="pw-wrap">
       <input id="rPass" type="password" minlength="16" placeholder="New .fsmp-org passphrase (min 16 chars)" />
@@ -202,6 +202,8 @@ export const ORG_PORTAL_HTML = `<!doctype html>
 const ORG_PORTAL_UI_JS = `(function () {
 let unlockedVault = null;
 let relayPowBits = 14;
+let domainPowBits = 16;
+let relayKtPkHex = '';
 const loadedRecoveryShares = [null, null, null];
 let downloadedShareFlags = [false, false, false, false, false];
 
@@ -265,7 +267,9 @@ async function initHealth() {
   try {
     const h = await (await fetch('/health')).json();
     relayPowBits = h.claimPowBits ?? 14;
-    setBanner(\`Relay online (\${location.origin}) • Claim PoW=\${relayPowBits} bits • Org PoW=\${relayPowBits + 2} bits • Capacity=\${h.blobCapacityMiB || 0} MiB\`);
+    domainPowBits = h.domainPowBits ?? relayPowBits + 2;
+    relayKtPkHex = String(h.relayKtPkHex || '').trim().toLowerCase();
+    setBanner(\`Relay online (\${location.origin}) • Claim PoW=\${relayPowBits} bits • Domain PoW=\${domainPowBits} bits • Capacity=\${h.blobCapacityMiB || 0} MiB\`);
   } catch (e) {
     setBanner('Relay unreachable: ' + e.message, true);
   }
@@ -273,40 +277,56 @@ async function initHealth() {
 
 async function foundOrg() {
   try {
-    const org = FsmpCert.normalizeOrgLabel(document.getElementById('fOrg').value);
+    const rawDomainInput = document
+      .getElementById('fOrg')
+      .value.trim()
+      .toLowerCase()
+      .replace(/\.fsmp$/, '');
+    if (!rawDomainInput) throw new Error('Enter a domain base name (e.g. acme-corp) or FQDN');
+    if (!relayKtPkHex) await initHealth();
     const pol = document.getElementById('fPolicy').value;
     const pass = document.getElementById('fPass').value;
     const pass2 = document.getElementById('fPass2').value;
     if ([...pass].length < 16) throw new Error('Master passphrase must be at least 16 characters');
     if (pass !== pass2) throw new Error('Master passphrases do not match — please verify both fields');
 
-    setBanner(\`Mining \${relayPowBits + 2}-bit PoW for #\${org} in browser...\`);
+    setBanner(\`Mining \${domainPowBits}-bit PoW for \${rawDomainInput} (.fsmp) in browser...\`);
     await new Promise((r) => setTimeout(r, 30));
 
     const seedHex = FsmpCert.bytesToHex(FsmpCert.randomBytes(32));
-    const mined = FsmpCert.mineOrgRootClaim(org, seedHex, relayPowBits + 2, pol);
+    const mined = FsmpCert.mineOrgRootClaim(rawDomainInput, seedHex, domainPowBits, pol, {
+      originRelayPkHex: relayKtPkHex,
+      mode: 'org',
+    });
 
-    const res = await fetch('/api/v1/ledger/org-claim', {
+    const res = await fetch('/api/v1/cds/domain-claim', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(mined.orgClaim),
+      body: JSON.stringify(mined.domainClaim),
     });
     const body = await res.json();
     if (!res.ok) throw new Error(body.error || ('HTTP ' + res.status));
 
-    const vault = FsmpCert.buildOrgRootVaultPayload(org, location.origin, seedHex, mined.orgClaim, pol);
-    const encVault = FsmpCert.encryptSovereignCert('org-root', org, pass, vault);
-    downloadJson(\`\${org}.fsmp-org\`, encVault);
+    const dom = mined.domain;
+    const vault = FsmpCert.buildOrgRootVaultPayload(
+      dom,
+      location.origin,
+      seedHex,
+      mined.domainClaim,
+      mined.domainClaim.defaultPolicyTag,
+    );
+    const encVault = FsmpCert.encryptSovereignCert('org-root', dom, pass, vault);
+    downloadJson(\`\${dom}.fsmp-org\`, encVault);
 
     unlockedVault = vault;
     downloadedShareFlags = [false, false, false, false, false];
     showUnlocked();
     const out = document.getElementById('foundOut');
     out.style.display = 'block';
-    out.textContent = \`Founded #\${org}!\\norgRootPkHex: \${vault.orgRootPkHex}\\nDownloaded \${org}.fsmp-org.\\nIMPORTANT: Now save the 5 individual USB shares (.fsmp-share) in the 3-of-5 Kit panel below!\`;
-    setBanner(\`Organization #\${org} founded! Save the 5 USB .fsmp-share files below.\`);
+    out.textContent = \`Founded \${dom}.fsmp!\\ndomainPkHex: \${vault.domainPkHex}\\nDownloaded \${dom}.fsmp-org.\\nIMPORTANT: Now save the 5 individual USB shares (.fsmp-share) in the 3-of-5 Kit panel below!\`;
+    setBanner(\`Domain \${dom}.fsmp founded! Save the 5 USB .fsmp-share files below.\`);
   } catch (e) {
-    setBanner('Found org error: ' + e.message, true);
+    setBanner('Found domain error: ' + e.message, true);
   }
 }
 
@@ -318,10 +338,12 @@ async function unlockVault() {
     const env = JSON.parse(await file.text());
     const vault = FsmpCert.decryptSovereignCert(env, pass);
     if (!vault.orgRootSeedHex) throw new Error('Not a valid .fsmp-org root vault');
+    vault.domain = vault.domain || vault.org;
+    vault.org = vault.domain;
     unlockedVault = vault;
     downloadedShareFlags = [false, false, false, false, false];
     showUnlocked();
-    setBanner(\`Unlocked #\${vault.org} in browser RAM (private key never sent to server).\`);
+    setBanner(\`Unlocked \${vault.domain}.fsmp in browser RAM (private key never sent to server).\`);
   } catch (e) {
     setBanner('Unlock failed: ' + e.message, true);
   }
@@ -366,20 +388,26 @@ async function recoverOrg() {
     if (pass !== pass2) throw new Error('New Master passphrases do not match');
 
     const seedHex = FsmpCert.recoverShamirSeedHex(shares);
-    const res = await fetch('/api/v1/ledger/org/' + encodeURIComponent(org));
-    if (!res.ok) throw new Error('Organization not found on ledger');
-    const { orgClaim } = await res.json();
-    const mined = FsmpCert.mineOrgRootClaim(org, seedHex, relayPowBits + 2, orgClaim.defaultPolicyTag || 'model-a');
-    if (mined.orgRootPkHex !== orgClaim.orgRootPkHex) {
-      throw new Error('Recovered Shamir shares do not match ledger orgRootPkHex for #' + org);
+    const res = await fetch('/api/v1/cds/domain/' + encodeURIComponent(org));
+    if (!res.ok) throw new Error('Domain not found on CDS');
+    const { domainClaim } = await res.json();
+    const derived = FsmpCert.deriveDomainRootInfo(org, seedHex);
+    if (derived.domainPkHex !== domainClaim.domainPkHex) {
+      throw new Error('Recovered Shamir shares do not match CDS domainPkHex for ' + org + '.fsmp');
     }
-    const vault = FsmpCert.buildOrgRootVaultPayload(org, location.origin, seedHex, orgClaim, orgClaim.defaultPolicyTag);
+    const vault = FsmpCert.buildOrgRootVaultPayload(
+      org,
+      location.origin,
+      seedHex,
+      domainClaim,
+      domainClaim.defaultPolicyTag,
+    );
     const encVault = FsmpCert.encryptSovereignCert('org-root', org, pass, vault);
     downloadJson(\`\${org}.fsmp-org\`, encVault);
     unlockedVault = vault;
     downloadedShareFlags = [false, false, false, false, false];
     showUnlocked();
-    setBanner(\`Recovered #\${org} from 3 USB Shamir shares and exported new \${org}.fsmp-org!\`);
+    setBanner(\`Recovered \${org}.fsmp from 3 USB Shamir shares and exported new \${org}.fsmp-org!\`);
   } catch (e) {
     setBanner('Recovery failed: ' + e.message, true);
   }
@@ -420,28 +448,30 @@ function downloadAllShares() {
 }
 
 function showUnlocked() {
+  const dom = unlockedVault.domain || unlockedVault.org;
   const pill = document.getElementById('sessionPill');
-  pill.textContent = 'UNLOCKED: #' + unlockedVault.org;
+  pill.textContent = 'UNLOCKED: ' + dom + '.fsmp';
   pill.className = 'pill ok';
   renderShareKitButtons();
   document.getElementById('provisionCard').style.display = 'block';
-  document.getElementById('activeOrgLabel').textContent = '#' + unlockedVault.org;
+  document.getElementById('activeOrgLabel').textContent = dom + '.fsmp';
   document.getElementById('activeOrgMeta').textContent =
-    \`Root PK: \${unlockedVault.orgRootPkHex} • Relay: \${unlockedVault.relayUrl}\`;
+    \`Domain PK: \${unlockedVault.domainPkHex || unlockedVault.orgRootPkHex} • Relay: \${unlockedVault.relayUrl}\`;
 }
 
 function createInvite() {
   try {
     if (!unlockedVault) throw new Error('Unlock .fsmp-org first');
-    const handle = FsmpCert.normalizeOrgLabel(document.getElementById('pHandle').value);
+    const dom = unlockedVault.domain || unlockedVault.org;
+    const handle = String(document.getElementById('pHandle').value || '').trim().toLowerCase();
     const policyTag = document.getElementById('pPolicy').value;
     const inv = FsmpCert.issueCollaboratorInvite(unlockedVault, handle, { policyTag, validHours: 72 });
-    const fileName = \`\${handle}_\${unlockedVault.org}.fsmp-invite\`;
+    const fileName = \`\${handle}_\${dom}.fsmp-invite\`;
     downloadJson(fileName, inv);
     document.getElementById('provisionOut').textContent =
       \`Issued 72h Two-Actor Invite for \${inv.address}\\n\` +
       \`Downloaded: \${fileName}\\n\\n\` +
-      \`Collaborator activates it on Android (FSMP Bridge -> Activate Corporate Invite)\\n\` +
+      \`Collaborator activates it on Android / Desktop (FSMP Bridge -> Activate Corporate Invite)\\n\` +
       \`OR via Docker: FSMP_INVITE_FILE=/certs/\${fileName}\`;
     setBanner(\`Issued \${fileName} for \${inv.address}\`);
   } catch (e) {
@@ -452,7 +482,8 @@ function createInvite() {
 function createPreconfigured() {
   try {
     if (!unlockedVault) throw new Error('Unlock .fsmp-org first');
-    const handle = FsmpCert.normalizeOrgLabel(document.getElementById('pHandle').value);
+    const dom = unlockedVault.domain || unlockedVault.org;
+    const handle = String(document.getElementById('pHandle').value || '').trim().toLowerCase();
     const policyMode = document.getElementById('pPolicy').value;
     const claimEpoch = Number(document.getElementById('pEpoch').value) || 1;
     const pass = document.getElementById('pCertPass').value;
@@ -468,14 +499,14 @@ function createPreconfigured() {
 
     const payload = FsmpCert.issuePreconfiguredMailbox(unlockedVault, handle, { claimEpoch, policyMode });
     const certEnv = FsmpCert.encryptSovereignCert('personal-or-mailbox', payload.address, pass, payload);
-    const fileName = \`\${handle}_\${unlockedVault.org}.fsmpid\`;
+    const fileName = \`\${handle}_\${dom}.fsmpid\`;
     downloadJson(fileName, certEnv);
 
-    const safeSvc = \`\${unlockedVault.org}-\${handle.replace(/[^a-z0-9]/g, '-')}\`;
+    const safeSvc = \`\${dom.replace(/[^a-z0-9]/g, '-')}-\${handle.replace(/[^a-z0-9]/g, '-')}\`;
     document.getElementById('provisionOut').textContent =
       \`Issued Pre-Configured Mailbox \${payload.address} (Bridge email: \${payload.bridgeEmail})\\n\` +
       \`Downloaded: \${fileName} (encrypted with your passphrase)\\n\\n\` +
-      \`--- Thunderbird / Gmail Loopback Settings ---\\n\` +
+      \`--- Thunderbird / K-9 Loopback Settings ---\\n\` +
       \`Email / Username: \${payload.bridgeEmail}\\n\` +
       \`IMAP: 127.0.0.1:\${imapPort} (Security: None) | SMTP: 127.0.0.1:\${smtpPort} (Security: None)\\n\` +
       \`Password: \${localPass}\\n\\n\` +
@@ -501,11 +532,12 @@ function createPreconfigured() {
 async function checkLedgerStatus() {
   try {
     if (!unlockedVault) throw new Error('Unlock .fsmp-org first');
-    const handle = FsmpCert.normalizeOrgLabel(document.getElementById('pHandle').value);
-    const addr = \`o:\${handle}@\${unlockedVault.org}\`;
-    const res = await fetch('/api/v1/ledger/resolve/' + encodeURIComponent(addr));
+    const dom = unlockedVault.domain || unlockedVault.org;
+    const handle = String(document.getElementById('pHandle').value || '').trim().toLowerCase();
+    const addr = \`\${handle}@\${dom}.fsmp\`;
+    const res = await fetch('/api/v1/cds/resolve/' + encodeURIComponent(addr));
     const txt = await res.text();
-    document.getElementById('provisionOut').textContent = \`GET /api/v1/ledger/resolve/\${addr} -> \${res.status}\\n\${txt}\`;
+    document.getElementById('provisionOut').textContent = \`GET /api/v1/cds/resolve/\${addr} -> \${res.status}\\n\${txt}\`;
   } catch (e) {
     setBanner('Lookup error: ' + e.message, true);
   }
@@ -514,14 +546,15 @@ async function checkLedgerStatus() {
 async function verifyDomainDns() {
   try {
     if (!unlockedVault) throw new Error('Unlock .fsmp-org first');
-    const res = await fetch('/api/v1/ledger/org-verify-dns', {
+    const dom = unlockedVault.domain || unlockedVault.org;
+    const res = await fetch('/api/v1/cds/domain-verify-dns', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ org: unlockedVault.org }),
+      body: JSON.stringify({ domain: dom }),
     });
     const txt = await res.text();
-    document.getElementById('provisionOut').textContent = \`POST /api/v1/ledger/org-verify-dns -> \${res.status}\\n\${txt}\`;
-    if (res.ok) setBanner(\`Verified DNS / .well-known domain anchor for #\${unlockedVault.org}!\`);
+    document.getElementById('provisionOut').textContent = \`POST /api/v1/cds/domain-verify-dns -> \${res.status}\\n\${txt}\`;
+    if (res.ok) setBanner(\`Verified DNS / .well-known domain anchor for \${dom}.fsmp!\`);
     else setBanner('DNS anchor check returned ' + res.status, true);
   } catch (e) {
     setBanner('DNS verify error: ' + e.message, true);
@@ -531,17 +564,17 @@ async function verifyDomainDns() {
 async function revokeMailbox() {
   try {
     if (!unlockedVault) throw new Error('Unlock .fsmp-org first');
-    const handle = FsmpCert.normalizeOrgLabel(document.getElementById('pHandle').value);
+    const handle = String(document.getElementById('pHandle').value || '').trim().toLowerCase();
     const curEpoch = Math.max(1, Number(document.getElementById('pEpoch').value) || 1);
     const minValidEpoch = Math.max(2, curEpoch + 1);
     const rev = FsmpCert.signOrgMailboxRevocation(unlockedVault, handle, { minValidEpoch });
-    const res = await fetch('/api/v1/ledger/org-revoke', {
+    const res = await fetch('/api/v1/cds/org-revoke', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(rev),
     });
     const txt = await res.text();
-    document.getElementById('provisionOut').textContent = \`POST /api/v1/ledger/org-revoke -> \${res.status}\\n\${txt}\`;
+    document.getElementById('provisionOut').textContent = \`POST /api/v1/cds/org-revoke -> \${res.status}\\n\${txt}\`;
     if (res.ok) {
       document.getElementById('pEpoch').value = String(minValidEpoch);
       setBanner(\`Revoked \${rev.address} below epoch \${minValidEpoch}.\`);

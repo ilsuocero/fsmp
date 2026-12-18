@@ -1,7 +1,9 @@
 import { blake3 as nobleBlake3 } from '@noble/hashes/blake3';
 import { ed25519 } from '@noble/curves/ed25519';
+import { RESERVED_SKELETONS } from './reserved-skeletons.js';
 
 const encoder = new TextEncoder();
+const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 
 export const FRAME_SIZE = 4096;
 export const BLOB_CHUNK_SIZE = 262144; // 256 KiB
@@ -72,10 +74,37 @@ export function hasLeadingZeroBits(bytes, bits) {
     if (bytes[i] !== 0) return false;
   }
   if (remBits > 0) {
-    const mask = 0xff << (8 - remBits);
+    const mask = (0xff << (8 - remBits)) & 0xff;
     if ((bytes[fullBytes] & mask) !== 0) return false;
   }
   return true;
+}
+
+export function countLeadingZeroBits(bytes) {
+  let count = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 0) {
+      count += 8;
+    } else {
+      count += Math.clz32(b) - 24;
+      break;
+    }
+  }
+  return count;
+}
+
+export function reservedSkeletonsCount() {
+  return RESERVED_SKELETONS.size;
+}
+
+export function reservedSkeletonsBlake3Hex() {
+  const sorted = [...RESERVED_SKELETONS].sort();
+  return bytesToHex(blake3(utf8(sorted.join('\n'))));
+}
+
+export function isReservedDomainSkeleton(skel) {
+  return RESERVED_SKELETONS.has(String(skel || '').trim().toLowerCase());
 }
 
 export function labelSkeleton(s) {
@@ -83,9 +112,11 @@ export function labelSkeleton(s) {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '')
+    .replace(/vv/g, 'w')
+    .replace(/rn/g, 'm')
     .replace(/0/g, 'o')
     .replace(/1/g, 'l')
-    .replace(/rn/g, 'm');
+    .replace(/i/g, 'l');
 }
 
 export function isValidLabel(s) {
@@ -101,36 +132,140 @@ export function isValidLabel(s) {
   );
 }
 
-export function confusableAddressSkeleton(rawAddr) {
-  const addr = normalizeAddress(rawAddr);
-  if (addr.startsWith('p:')) {
-    const rest = addr.slice(2);
-    const hashIdx = rest.indexOf('#');
-    if (hashIdx >= 0) {
-      const alias = rest.slice(0, hashIdx);
-      const tag = rest.slice(hashIdx + 1);
-      return `p:${labelSkeleton(alias)}#${tag}`;
-    }
-    return `p:${labelSkeleton(rest)}`;
-  }
-  const rest = addr.slice(2);
-  const atIdx = rest.indexOf('@');
-  const handle = rest.slice(0, atIdx);
-  const org = rest.slice(atIdx + 1);
-  return `o:${labelSkeleton(handle)}@${org}`;
+function isValidSovereignBase(s) {
+  return (
+    typeof s === 'string' &&
+    s.length >= 3 &&
+    s.length <= 32 &&
+    /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(s) &&
+    !s.includes('--') &&
+    labelSkeleton(s).length > 0
+  );
 }
 
-export function confusableOrgSkeleton(rawOrg) {
-  const clean = normalizeOrgName(rawOrg);
-  if (clean.includes('.')) {
-    const parts = clean.split('.').map((seg) => {
-      const skel = labelSkeleton(seg);
-      if (!skel) throw new Error('Invalid domain org label');
-      return skel;
-    });
-    return `domain:${parts.join('.')}`;
+function isValidDnsLabel(s) {
+  return (
+    typeof s === 'string' &&
+    s.length >= 1 &&
+    s.length <= 63 &&
+    /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(s)
+  );
+}
+
+function isValidDnsTld(s) {
+  if (typeof s !== 'string') return false;
+  if (s.startsWith('xn--')) {
+    return s.length > 4 && s.length <= 24 && /^xn--[a-z0-9-]*[a-z0-9]$/.test(s);
   }
-  return `sovereign:${labelSkeleton(clean)}`;
+  return s.length >= 2 && s.length <= 24 && /^[a-z]+$/.test(s) && s !== 'fsmp';
+}
+
+export function deriveDomainTag4(domainEd25519Pk) {
+  const pkBytes = typeof domainEd25519Pk === 'string' ? hexToBytes(domainEd25519Pk) : domainEd25519Pk;
+  if (!(pkBytes instanceof Uint8Array) || pkBytes.length !== 32) {
+    throw new Error('domainEd25519Pk must be 32 bytes');
+  }
+  const b = blake3(concatBytes([utf8('FSMP-DOM-TAG-v1'), pkBytes]));
+  const idx0 = (b[0] >> 3) & 0x1f;
+  const idx1 = ((b[0] & 0x07) << 2) | ((b[1] >> 6) & 0x03);
+  const idx2 = (b[1] >> 1) & 0x1f;
+  const idx3 = ((b[1] & 0x01) << 4) | ((b[2] >> 4) & 0x0f);
+  return (
+    BASE32_ALPHABET[idx0] +
+    BASE32_ALPHABET[idx1] +
+    BASE32_ALPHABET[idx2] +
+    BASE32_ALPHABET[idx3]
+  );
+}
+
+export function deriveSovereignDomain(base, domainEd25519Pk) {
+  const cleanBase = String(base || '').trim().toLowerCase();
+  if (!isValidSovereignBase(cleanBase)) {
+    throw new Error(`Invalid sovereign domain base: ${base}`);
+  }
+  if (isReservedDomainSkeleton(labelSkeleton(cleanBase))) {
+    throw Object.assign(new Error(`Reserved brand or system domain skeleton: ${cleanBase}`), {
+      statusCode: 403,
+    });
+  }
+  return `${cleanBase}-${deriveDomainTag4(domainEd25519Pk)}`;
+}
+
+export function parseDomainName(rawDomain) {
+  if (typeof rawDomain !== 'string') throw new Error('Domain must be a string');
+  let clean = rawDomain.trim().toLowerCase();
+  if (clean.endsWith('.fsmp')) clean = clean.slice(0, -5);
+  if (!clean || clean.length > 180) throw new Error('Invalid domain length');
+  if (clean.includes('.')) {
+    const parts = clean.split('.');
+    if (
+      parts.length < 2 ||
+      parts.some((p) => !isValidDnsLabel(p)) ||
+      !isValidDnsTld(parts[parts.length - 1])
+    ) {
+      throw new Error(`Invalid DNS-anchored domain: ${rawDomain}`);
+    }
+    return { kind: 'dns', domain: clean, fqdn: clean, skeleton: `dns:${clean}` };
+  }
+  const dashIdx = clean.lastIndexOf('-');
+  if (dashIdx <= 0) {
+    throw new Error(`Sovereign domain must be <base>-<tag4>: ${rawDomain}`);
+  }
+  const base = clean.slice(0, dashIdx);
+  const tag4 = clean.slice(dashIdx + 1);
+  if (!isValidSovereignBase(base) || !/^[a-z2-7]{4}$/.test(tag4)) {
+    throw new Error(`Invalid sovereign domain syntax: ${rawDomain}`);
+  }
+  const skel = labelSkeleton(base);
+  if (isReservedDomainSkeleton(skel)) {
+    throw Object.assign(new Error(`Reserved brand or system domain skeleton: ${base}`), {
+      statusCode: 403,
+    });
+  }
+  return { kind: 'sovereign', domain: clean, base, tag4, skeleton: `sovereign:${clean}` };
+}
+
+export function normalizeDomainName(rawDomain) {
+  return parseDomainName(rawDomain).domain;
+}
+
+export const normalizeOrgName = normalizeDomainName;
+
+export function parseFsmpAddress(raw) {
+  if (typeof raw !== 'string') throw new Error('Address must be a string');
+  let trimmed = raw.trim().toLowerCase();
+  if (trimmed.startsWith('<') && trimmed.endsWith('>')) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed || trimmed.length > 254) {
+    throw new Error('Address length out of bounds');
+  }
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 0 || trimmed.indexOf('@', atIdx + 1) >= 0) {
+    throw new Error('FSMP address must have exact <local>@<domain>.fsmp structure');
+  }
+  const local = trimmed.slice(0, atIdx);
+  const domWithSuffix = trimmed.slice(atIdx + 1);
+  if (!isValidLabel(local) || !domWithSuffix.endsWith('.fsmp')) {
+    throw new Error(`Invalid FSMP address: ${raw}`);
+  }
+  const dom = parseDomainName(domWithSuffix.slice(0, -5));
+  return {
+    local,
+    localSkeleton: labelSkeleton(local),
+    domain: dom.domain,
+    domainInfo: dom,
+    canonical: `${local}@${dom.domain}.fsmp`,
+  };
+}
+
+export function normalizeAddress(raw) {
+  return parseFsmpAddress(raw).canonical;
+}
+
+export function confusableAddressSkeleton(rawAddr) {
+  const parsed = parseFsmpAddress(rawAddr);
+  return `${parsed.localSkeleton}@${parsed.domain}.fsmp`;
 }
 
 export function validatePolicyTag(tag) {
@@ -150,147 +285,182 @@ export function validatePolicyTag(tag) {
   return true;
 }
 
-export function countLeadingZeroBits(bytes) {
-  let count = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    const b = bytes[i];
-    if (b === 0) {
-      count += 8;
-    } else {
-      count += Math.clz32(b) - 24;
-      break;
-    }
-  }
-  return count;
-}
-
-export function normalizeOrgName(org) {
-  if (typeof org !== 'string') throw new Error('Organization name must be a string');
-  const trimmed = org.trim().toLowerCase();
-  if (!isValidLabel(trimmed)) {
-    throw new Error('Invalid organization name');
-  }
-  if (trimmed.includes('.')) {
-    const parts = trimmed.split('.');
-    if (parts.length < 2 || parts.some((seg) => !isValidLabel(seg))) {
-      throw new Error('Invalid domain organization name');
-    }
-  }
-  return trimmed;
-}
-
-export function normalizeAddress(addr) {
-  if (typeof addr !== 'string') throw new Error('Address must be a string');
-  const trimmed = addr.trim().toLowerCase();
-  if (!trimmed.startsWith('p:') && !trimmed.startsWith('o:')) {
-    throw new Error('Address must start with p: or o:');
-  }
-  if (trimmed.length < 3 || trimmed.length > 160) {
-    throw new Error('Address length out of bounds');
-  }
-  if (trimmed.startsWith('p:')) {
-    const rest = trimmed.slice(2);
-    const hashIdx = rest.indexOf('#');
-    if (hashIdx >= 0) {
-      if (rest.indexOf('#', hashIdx + 1) >= 0) {
-        throw new Error('Invalid p: address tag delimiter');
-      }
-      const alias = rest.slice(0, hashIdx);
-      const tag = rest.slice(hashIdx + 1);
-      if (!isValidLabel(alias) || !/^[a-z0-9]{4,16}$/.test(tag)) {
-        throw new Error('Invalid p: address alias or tag');
-      }
-    } else if (!isValidLabel(rest)) {
-      throw new Error('Invalid p: address handle');
-    }
-    return trimmed;
-  }
-  const rest = trimmed.slice(2);
-  const atIdx = rest.indexOf('@');
-  if (atIdx <= 0 || rest.indexOf('@', atIdx + 1) >= 0) {
-    throw new Error('o: address must have exact handle@org structure');
-  }
-  const handle = rest.slice(0, atIdx);
-  const org = rest.slice(atIdx + 1);
-  if (!isValidLabel(handle)) {
-    throw new Error('Invalid o: address handle');
-  }
-  normalizeOrgName(org);
-  return trimmed;
-}
-
-export function computeOrgRootCanonical(orgClaim) {
-  const org = normalizeOrgName(orgClaim.org);
+export function computeDomainRootCanonical(claim) {
+  const dom = normalizeDomainName(claim.domain);
   return [
-    'FSMP-ORG-ROOT-v1',
-    org,
-    orgClaim.orgRootPkHex.toLowerCase(),
-    orgClaim.defaultPolicyTag,
-    String(orgClaim.epoch),
-    String(orgClaim.powNonce),
+    'FSMP-DOMAIN-ROOT-v2',
+    dom,
+    String(claim.domainPkHex).trim().toLowerCase(),
+    String(claim.mode).trim().toLowerCase(),
+    claim.defaultPolicyTag,
+    String(claim.originRelayPkHex).trim().toLowerCase(),
+    String(claim.epoch),
+    String(claim.createdAtMs),
+    String(claim.powNonce),
   ].join('|');
 }
 
-export function computeOrgRootHash(orgClaim) {
-  return blake3(utf8(computeOrgRootCanonical(orgClaim)));
+export function computeDomainRootHash(claim) {
+  return blake3(utf8(computeDomainRootCanonical(claim)));
 }
 
-export function verifyOrgRootClaim(orgClaim, requiredOrgPowBits) {
-  if (!orgClaim || typeof orgClaim !== 'object') {
-    throw new Error('Org claim must be an object');
+export function mineAndSignDomainRootClaim({
+  domain,
+  domainSk,
+  mode = 'open',
+  defaultPolicyTag = 'model-a',
+  originRelayPkHex,
+  epoch = 1,
+  createdAtMs = Date.now(),
+  difficultyBits = 16,
+}) {
+  const sk = typeof domainSk === 'string' ? hexToBytes(domainSk) : domainSk;
+  const domainPkHex = bytesToHex(ed25519.getPublicKey(sk));
+  const domInfo = parseDomainName(domain);
+  if (domInfo.kind === 'sovereign' && domInfo.tag4 !== deriveDomainTag4(hexToBytes(domainPkHex))) {
+    throw new Error('Domain tag4 does not match domain public key');
   }
-  const org = normalizeOrgName(orgClaim.org);
-  const orgRootPk = hexToBytes(orgClaim.orgRootPkHex);
-  const sig = hexToBytes(orgClaim.sigHex);
-  if (orgRootPk.length !== 32) throw new Error('orgRootPkHex must be 32 bytes');
+  if (mode === 'open' && defaultPolicyTag !== 'model-a') {
+    throw new Error('Open domains must enforce model-a');
+  }
+  validatePolicyTag(defaultPolicyTag);
+  const cleanOrigin = bytesToHex(hexToBytes(originRelayPkHex));
+  if (cleanOrigin.length !== 64 || /^0+$/.test(cleanOrigin)) {
+    throw new Error('Invalid originRelayPkHex');
+  }
+  const base = {
+    domain: domInfo.domain,
+    domainPkHex,
+    mode,
+    defaultPolicyTag,
+    originRelayPkHex: cleanOrigin,
+    epoch,
+    createdAtMs,
+    powNonce: 0,
+  };
+  for (let nonce = 0; ; nonce++) {
+    const cand = { ...base, powNonce: nonce };
+    const hash = computeDomainRootHash(cand);
+    if (hasLeadingZeroBits(hash, difficultyBits)) {
+      return {
+        ...cand,
+        sigHex: bytesToHex(ed25519.sign(hash, sk)),
+      };
+    }
+  }
+}
+
+export function verifyDomainRootClaim(rawClaim, requiredPowBits) {
+  if (!rawClaim || typeof rawClaim !== 'object') {
+    throw new Error('Domain root claim must be an object');
+  }
+  const domInfo = parseDomainName(rawClaim.domain);
+  const mode = String(rawClaim.mode || '').trim().toLowerCase();
+  if (mode !== 'open' && mode !== 'org') {
+    throw new Error('Domain mode must be open or org');
+  }
+  const domainPk = hexToBytes(rawClaim.domainPkHex);
+  const originRelayPk = hexToBytes(rawClaim.originRelayPkHex);
+  const sig = hexToBytes(rawClaim.sigHex);
+  if (domainPk.length !== 32) throw new Error('domainPkHex must be 32 bytes');
+  if (originRelayPk.length !== 32 || originRelayPk.every((b) => b === 0)) {
+    throw new Error('originRelayPkHex must be non-zero 32 bytes');
+  }
   if (sig.length !== 64) throw new Error('sigHex must be 64 bytes');
-  if (typeof orgClaim.defaultPolicyTag !== 'string' || orgClaim.defaultPolicyTag.length === 0) {
+  if (domInfo.kind === 'sovereign' && domInfo.tag4 !== deriveDomainTag4(domainPk)) {
+    throw new Error(`Domain tag4 '${domInfo.tag4}' does not match domainPkHex`);
+  }
+  if (typeof rawClaim.defaultPolicyTag !== 'string' || !rawClaim.defaultPolicyTag) {
     throw new Error('defaultPolicyTag is required');
   }
-  validatePolicyTag(orgClaim.defaultPolicyTag);
-  if (!Number.isInteger(orgClaim.epoch) || orgClaim.epoch < 1) {
+  validatePolicyTag(rawClaim.defaultPolicyTag);
+  if (mode === 'open' && rawClaim.defaultPolicyTag !== 'model-a') {
+    throw Object.assign(new Error('Open domains MUST enforce model-a'), { statusCode: 400 });
+  }
+  if (!Number.isInteger(rawClaim.epoch) || rawClaim.epoch < 1) {
     throw new Error('epoch must be a positive integer');
   }
-  if (!Number.isInteger(orgClaim.powNonce) || orgClaim.powNonce < 0) {
+  if (!Number.isInteger(rawClaim.createdAtMs) || rawClaim.createdAtMs <= 0) {
+    throw new Error('createdAtMs must be a positive integer');
+  }
+  if (!Number.isInteger(rawClaim.powNonce) || rawClaim.powNonce < 0) {
     throw new Error('powNonce must be a non-negative integer');
   }
 
-  const normalized = { ...orgClaim, org };
-  const claimHash = computeOrgRootHash(normalized);
-  if (!hasLeadingZeroBits(claimHash, requiredOrgPowBits)) {
-    throw new Error(`Insufficient org PoW difficulty (requires ${requiredOrgPowBits} leading zero bits)`);
+  const normalizedDomainClaim = {
+    domain: domInfo.domain,
+    domainPkHex: bytesToHex(domainPk),
+    mode,
+    defaultPolicyTag: rawClaim.defaultPolicyTag,
+    originRelayPkHex: bytesToHex(originRelayPk),
+    epoch: rawClaim.epoch,
+    createdAtMs: rawClaim.createdAtMs,
+    powNonce: Number(rawClaim.powNonce),
+    sigHex: bytesToHex(sig),
+  };
+  const claimHash = computeDomainRootHash(normalizedDomainClaim);
+  if (!hasLeadingZeroBits(claimHash, requiredPowBits)) {
+    throw new Error(`Insufficient domain PoW difficulty (requires ${requiredPowBits} leading zero bits)`);
   }
-  if (!verifyEd25519Strict(sig, claimHash, orgRootPk)) {
-    throw new Error('Invalid Ed25519 org root claim signature');
+  if (!verifyEd25519Strict(sig, claimHash, domainPk)) {
+    throw new Error('Invalid Ed25519 domain root claim signature');
   }
 
   return {
-    normalizedOrgClaim: {
-      org,
-      orgRootPkHex: bytesToHex(orgRootPk),
-      defaultPolicyTag: orgClaim.defaultPolicyTag,
-      epoch: orgClaim.epoch,
-      powNonce: Number(orgClaim.powNonce),
-      sigHex: bytesToHex(sig),
-    },
+    normalizedDomainClaim,
+    domainInfo: domInfo,
     claimHashHex: bytesToHex(claimHash),
   };
 }
 
-export function computeOrgCertCanonical(address, ed25519PkHex, orgRootPkHex, policyTag) {
-  return [
-    'FSMP-ORG-CERT-v1',
-    normalizeAddress(address),
-    ed25519PkHex.toLowerCase(),
-    orgRootPkHex.toLowerCase(),
-    policyTag,
-  ].join('|');
+export function computeDomainCommitHash(saltHex, domain, domainPkHex) {
+  const cleanSalt = bytesToHex(hexToBytes(saltHex));
+  if (cleanSalt.length !== 64) throw new Error('saltHex must be 32 bytes');
+  const cleanDom = normalizeDomainName(domain);
+  const cleanPk = bytesToHex(hexToBytes(domainPkHex));
+  if (cleanPk.length !== 64) throw new Error('domainPkHex must be 32 bytes');
+  return bytesToHex(blake3(utf8(`FSMP-DOM-COMMIT-v1|${cleanSalt}|${cleanDom}|${cleanPk}`)));
+}
+
+export function computeDomainDnsDigest(fqdn, domainPkHex, mode) {
+  const info = parseDomainName(fqdn);
+  if (info.kind !== 'dns') {
+    throw new Error('DNS verification applies only to multi-label <fqdn>.fsmp domains');
+  }
+  const cleanPk = bytesToHex(hexToBytes(domainPkHex));
+  const cleanMode = String(mode || '').trim().toLowerCase();
+  if (cleanMode !== 'open' && cleanMode !== 'org') throw new Error('Invalid mode');
+  return blake3(utf8(`FSMP-DOM-DNS-v2|${info.fqdn}|${cleanPk}|${cleanMode}`));
+}
+
+export function verifyDomainDnsProof(fqdn, domainPkHex, mode, sigHex) {
+  const digest = computeDomainDnsDigest(fqdn, domainPkHex, mode);
+  return verifyEd25519Strict(hexToBytes(sigHex), digest, hexToBytes(domainPkHex));
+}
+
+export function computeCdsBindDigest(address, ed25519PkHex) {
+  const addr = normalizeAddress(address);
+  const pkHex = bytesToHex(hexToBytes(ed25519PkHex));
+  return blake3(utf8(`FSMP-CDS-BIND-v1|${addr}|${pkHex}|1`));
+}
+
+export function signCdsGenesisBind(domainSk, address, ed25519PkHex) {
+  const sk = typeof domainSk === 'string' ? hexToBytes(domainSk) : domainSk;
+  return bytesToHex(ed25519.sign(computeCdsBindDigest(address, ed25519PkHex), sk));
+}
+
+export function verifyCdsGenesisBind(address, ed25519PkHex, domainPkHex, cdsBindSigHex) {
+  return verifyEd25519Strict(
+    hexToBytes(cdsBindSigHex),
+    computeCdsBindDigest(address, ed25519PkHex),
+    hexToBytes(domainPkHex),
+  );
 }
 
 export function computeOrgCertV2Canonical(
   address,
   ed25519PkHex,
-  orgRootPkHex,
+  domainPkHex,
   policyTag,
   maxEpoch,
   expiresAtMs,
@@ -299,26 +469,9 @@ export function computeOrgCertV2Canonical(
     'FSMP-ORG-CERT-v2',
     normalizeAddress(address),
     ed25519PkHex.toLowerCase(),
-    orgRootPkHex.toLowerCase(),
+    domainPkHex.toLowerCase(),
     policyTag,
     String(maxEpoch),
-    String(expiresAtMs),
-  ].join('|');
-}
-
-export function computeOrgInviteCanonical(
-  address,
-  invitePkHex,
-  orgRootPkHex,
-  policyTag,
-  expiresAtMs,
-) {
-  return [
-    'FSMP-ORG-INVITE-v1',
-    normalizeAddress(address),
-    invitePkHex.toLowerCase(),
-    orgRootPkHex.toLowerCase(),
-    policyTag,
     String(expiresAtMs),
   ].join('|');
 }
@@ -326,7 +479,7 @@ export function computeOrgInviteCanonical(
 export function computeOrgInviteV2Canonical(
   address,
   invitePkHex,
-  orgRootPkHex,
+  domainPkHex,
   policyTag,
   maxEpoch,
   expiresAtMs,
@@ -335,19 +488,10 @@ export function computeOrgInviteV2Canonical(
     'FSMP-ORG-INVITE-v2',
     normalizeAddress(address),
     invitePkHex.toLowerCase(),
-    orgRootPkHex.toLowerCase(),
+    domainPkHex.toLowerCase(),
     policyTag,
     String(maxEpoch),
     String(expiresAtMs),
-  ].join('|');
-}
-
-export function computeInviteBindCanonical(address, mailboxEd25519PkHex, invitePkHex) {
-  return [
-    'FSMP-INVITE-BIND-v1',
-    normalizeAddress(address),
-    mailboxEd25519PkHex.toLowerCase(),
-    invitePkHex.toLowerCase(),
   ].join('|');
 }
 
@@ -371,18 +515,15 @@ export function computeInviteBindV2Canonical(
 export function verifyOrgDelegationCert(
   address,
   ed25519PkHex,
-  orgRootPkHex,
+  domainPkHex,
   policyTag,
   orgCertSigHex,
 ) {
   const addr = normalizeAddress(address);
-  if (!addr.startsWith('o:')) {
-    throw new Error('Org delegation certificate is only valid for o: addresses');
-  }
   const edPk = hexToBytes(ed25519PkHex);
-  const orgRootPk = hexToBytes(orgRootPkHex);
+  const domPk = hexToBytes(domainPkHex);
   if (edPk.length !== 32) throw new Error('ed25519PkHex must be 32 bytes');
-  if (orgRootPk.length !== 32) throw new Error('orgRootPkHex must be 32 bytes');
+  if (domPk.length !== 32) throw new Error('domainPkHex must be 32 bytes');
 
   const sigStr = String(orgCertSigHex || '').trim().toLowerCase();
   if (sigStr.startsWith('cert2:')) {
@@ -401,18 +542,18 @@ export function verifyOrgDelegationCert(
         computeOrgCertV2Canonical(
           addr,
           bytesToHex(edPk),
-          bytesToHex(orgRootPk),
+          bytesToHex(domPk),
           policyTag,
           parts[0],
           parts[1],
         ),
       ),
     );
-    if (!verifyEd25519Strict(sig, digest, orgRootPk)) {
+    if (!verifyEd25519Strict(sig, digest, domPk)) {
       throw new Error('Invalid Ed25519 cert2 org delegation certificate signature');
     }
     return {
-      orgRootPkHex: bytesToHex(orgRootPk),
+      domainPkHex: bytesToHex(domPk),
       orgCertSigHex: `cert2:${parts[0]}:${parts[1]}:${bytesToHex(sig)}`,
       version: 2,
       maxEpoch,
@@ -446,14 +587,14 @@ export function verifyOrgDelegationCert(
         computeOrgInviteV2Canonical(
           addr,
           bytesToHex(invitePk),
-          bytesToHex(orgRootPk),
+          bytesToHex(domPk),
           policyTag,
           maxEpochStr,
           expiresStr,
         ),
       ),
     );
-    if (!verifyEd25519Strict(grantSig, grantDigest, orgRootPk)) {
+    if (!verifyEd25519Strict(grantSig, grantDigest, domPk)) {
       throw new Error('Invalid org root invite2 grant signature');
     }
     const bindDigest = blake3(
@@ -471,7 +612,7 @@ export function verifyOrgDelegationCert(
       throw new Error('Invalid invite2 binding signature');
     }
     return {
-      orgRootPkHex: bytesToHex(orgRootPk),
+      domainPkHex: bytesToHex(domPk),
       orgCertSigHex: `invite2:${bytesToHex(invitePk)}:${maxEpochStr}:${expiresStr}:${bytesToHex(grantSig)}:${bytesToHex(bindSig)}`,
       version: 2,
       maxEpoch,
@@ -480,87 +621,18 @@ export function verifyOrgDelegationCert(
     };
   }
 
-  if (sigStr.startsWith('invite1:')) {
-    const parts = sigStr.slice('invite1:'.length).split(':');
-    if (parts.length !== 4) {
-      throw new Error('Malformed invite1 delegation certificate');
-    }
-    const [invitePkHex, expiresStr, grantSigHex, bindSigHex] = parts;
-    const invitePk = hexToBytes(invitePkHex);
-    const grantSig = hexToBytes(grantSigHex);
-    const bindSig = hexToBytes(bindSigHex);
-    if (invitePk.length !== 32 || grantSig.length !== 64 || bindSig.length !== 64) {
-      throw new Error('Invalid invite1 certificate key or signature length');
-    }
-    if (!/^\d+$/.test(expiresStr)) {
-      throw new Error('Invalid invite1 expiration timestamp');
-    }
-    const expiresAtMs = Number(expiresStr);
-    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) {
-      throw new Error('Invalid invite1 positive expiration timestamp');
-    }
-    const grantDigest = blake3(
-      utf8(
-        computeOrgInviteCanonical(
-          addr,
-          bytesToHex(invitePk),
-          bytesToHex(orgRootPk),
-          policyTag,
-          expiresStr,
-        ),
-      ),
-    );
-    if (!verifyEd25519Strict(grantSig, grantDigest, orgRootPk)) {
-      throw new Error('Invalid org root invite grant signature');
-    }
-    const bindDigest = blake3(
-      utf8(computeInviteBindCanonical(addr, bytesToHex(edPk), bytesToHex(invitePk))),
-    );
-    if (!verifyEd25519Strict(bindSig, bindDigest, invitePk)) {
-      throw new Error('Invalid invite binding signature');
-    }
-    return {
-      orgRootPkHex: bytesToHex(orgRootPk),
-      orgCertSigHex: `invite1:${bytesToHex(invitePk)}:${expiresStr}:${bytesToHex(grantSig)}:${bytesToHex(bindSig)}`,
-      version: 1,
-      maxEpoch: null,
-      expiresAtMs,
-      invitePkHex: bytesToHex(invitePk),
-    };
-  }
-
-  const sig = hexToBytes(sigStr);
-  if (sig.length !== 64) throw new Error('orgCertSigHex must be 64 bytes');
-
-  const digest = blake3(
-    utf8(computeOrgCertCanonical(addr, bytesToHex(edPk), bytesToHex(orgRootPk), policyTag)),
-  );
-  if (!verifyEd25519Strict(sig, digest, orgRootPk)) {
-    throw new Error('Invalid Ed25519 org delegation certificate signature');
-  }
-  return {
-    orgRootPkHex: bytesToHex(orgRootPk),
-    orgCertSigHex: bytesToHex(sig),
-    version: 1,
-    maxEpoch: null,
-    expiresAtMs: null,
-  };
+  throw new Error('Unsupported or legacy delegation certificate (requires cert2: or invite2:)');
 }
 
-export function verifyOrgMailboxRevocation(raw) {
+export function verifyDomainMailboxRevocation(raw) {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Revocation payload must be an object');
   }
-  const address = normalizeAddress(raw.address);
-  if (!address.startsWith('o:')) {
-    throw new Error('Org revocation applies only to o: addresses');
-  }
-  const atIdx = address.indexOf('@');
-  const org = address.slice(atIdx + 1);
-  const orgRootPk = hexToBytes(raw.orgRootPkHex);
+  const parsed = parseFsmpAddress(raw.address);
+  const domainPk = hexToBytes(raw.domainPkHex);
   const sig = hexToBytes(raw.sigHex);
-  if (orgRootPk.length !== 32 || sig.length !== 64) {
-    throw new Error('Invalid orgRootPkHex or sigHex length');
+  if (domainPk.length !== 32 || sig.length !== 64) {
+    throw new Error('Invalid domainPkHex or sigHex length');
   }
   const minValidEpoch = Number(raw.minValidEpoch);
   if (!Number.isInteger(minValidEpoch) || minValidEpoch < 2) {
@@ -576,15 +648,15 @@ export function verifyOrgMailboxRevocation(raw) {
     if (rPk.length !== 32) throw new Error('revokedEd25519PkHex must be 32 bytes');
     revokedNorm = bytesToHex(rPk);
   }
-  const canon = `FSMP-ORG-REVOKE-v1|${address}|${bytesToHex(orgRootPk)}|${minValidEpoch}|${revokedNorm}|${tsMs}`;
+  const canon = `FSMP-ORG-REVOKE-v1|${parsed.canonical}|${bytesToHex(domainPk)}|${minValidEpoch}|${revokedNorm}|${tsMs}`;
   const digest = blake3(utf8(canon));
-  if (!verifyEd25519Strict(sig, digest, orgRootPk)) {
-    throw new Error('Invalid Ed25519 org mailbox revocation signature');
+  if (!verifyEd25519Strict(sig, digest, domainPk)) {
+    throw new Error('Invalid Ed25519 domain mailbox revocation signature');
   }
   return {
-    address,
-    org,
-    orgRootPkHex: bytesToHex(orgRootPk),
+    address: parsed.canonical,
+    domain: parsed.domain,
+    domainPkHex: bytesToHex(domainPk),
     minValidEpoch,
     revokedEd25519PkHex: revokedNorm === '*' ? null : revokedNorm,
     timestampMs: tsMs,
@@ -592,17 +664,59 @@ export function verifyOrgMailboxRevocation(raw) {
   };
 }
 
+export const verifyOrgMailboxRevocation = verifyDomainMailboxRevocation;
+
+export function verifyAddressRedirect(raw) {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Redirect payload must be an object');
+  }
+  const oldParsed = parseFsmpAddress(raw.oldAddress);
+  const newParsed = parseFsmpAddress(raw.newAddress);
+  if (oldParsed.canonical === newParsed.canonical) {
+    throw new Error('Redirect oldAddress and newAddress must differ');
+  }
+  const oldPk = hexToBytes(raw.oldPkHex);
+  const newPk = hexToBytes(raw.newPkHex);
+  const oldSig = hexToBytes(raw.oldSigHex);
+  const newSig = hexToBytes(raw.newSigHex);
+  if (oldPk.length !== 32 || newPk.length !== 32 || oldSig.length !== 64 || newSig.length !== 64) {
+    throw new Error('Invalid redirect key or signature length');
+  }
+  const tsMs = Number(raw.timestampMs);
+  if (!Number.isFinite(tsMs) || tsMs <= 0) {
+    throw new Error('Invalid redirect timestampMs');
+  }
+  const canon = `FSMP-REDIRECT-v1|${oldParsed.canonical}|${newParsed.canonical}|${bytesToHex(oldPk)}|${bytesToHex(newPk)}|${tsMs}`;
+  const digest = blake3(utf8(canon));
+  if (!verifyEd25519Strict(oldSig, digest, oldPk) || !verifyEd25519Strict(newSig, digest, newPk)) {
+    throw new Error('Invalid Ed25519 signature on AddressRedirect');
+  }
+  return {
+    oldAddress: oldParsed.canonical,
+    oldDomain: oldParsed.domain,
+    newAddress: newParsed.canonical,
+    newDomain: newParsed.domain,
+    oldPkHex: bytesToHex(oldPk),
+    newPkHex: bytesToHex(newPk),
+    timestampMs: tsMs,
+    oldSigHex: bytesToHex(oldSig),
+    newSigHex: bytesToHex(newSig),
+    redirectHashHex: bytesToHex(digest),
+  };
+}
+
 export function computeClaimCanonical(claim) {
   const addr = normalizeAddress(claim.address);
   return [
-    'FSMP-CLAIM-v1',
+    'FSMP-MAILBOX-CLAIM-v2',
     addr,
-    claim.ed25519PkHex.toLowerCase(),
-    claim.x25519PkHex.toLowerCase(),
-    claim.mlkem768PkHex.toLowerCase(),
-    claim.mailboxTagHex.toLowerCase(),
+    String(claim.ed25519PkHex).trim().toLowerCase(),
+    String(claim.x25519PkHex).trim().toLowerCase(),
+    String(claim.mlkem768PkHex).trim().toLowerCase(),
+    String(claim.mailboxTagHex).trim().toLowerCase(),
     claim.policyTag,
     String(claim.epoch),
+    String(claim.prevPkHex || '').trim().toLowerCase(),
     String(claim.powNonce),
   ].join('|');
 }
@@ -612,7 +726,8 @@ export function computeClaimHash(claim) {
 }
 
 export function verifyClaimSignatureAndPow(claim, requiredPowBits) {
-  const addr = normalizeAddress(claim.address);
+  const parsed = parseFsmpAddress(claim.address);
+  const addr = parsed.canonical;
   const edPk = hexToBytes(claim.ed25519PkHex);
   const xPk = hexToBytes(claim.x25519PkHex);
   const mlPk = hexToBytes(claim.mlkem768PkHex);
@@ -635,17 +750,13 @@ export function verifyClaimSignatureAndPow(claim, requiredPowBits) {
     throw new Error('epoch must be a positive integer');
   }
 
-  const normalized = { ...claim, address: addr };
-  const claimHash = computeClaimHash(normalized);
-  if (!hasLeadingZeroBits(claimHash, requiredPowBits)) {
-    throw new Error(`Insufficient PoW difficulty (requires ${requiredPowBits} leading zero bits)`);
-  }
-  const ok = verifyEd25519Strict(sig, claimHash, edPk);
-  if (!ok) {
-    throw new Error('Invalid Ed25519 claim signature');
+  let prevPkHex = '';
+  if (claim.prevPkHex) {
+    prevPkHex = bytesToHex(hexToBytes(claim.prevPkHex));
+    if (prevPkHex.length !== 64) throw new Error('prevPkHex must be 32 bytes');
   }
 
-  const normalizedClaim = {
+  const normalized = {
     address: addr,
     ed25519PkHex: bytesToHex(edPk),
     x25519PkHex: bytesToHex(xPk),
@@ -653,47 +764,43 @@ export function verifyClaimSignatureAndPow(claim, requiredPowBits) {
     mailboxTagHex: bytesToHex(mailboxTag),
     policyTag: claim.policyTag,
     epoch: claim.epoch,
+    prevPkHex,
     powNonce: Number(claim.powNonce),
     sigHex: bytesToHex(sig),
   };
+  const claimHash = computeClaimHash(normalized);
+  if (!hasLeadingZeroBits(claimHash, requiredPowBits)) {
+    throw new Error(`Insufficient PoW difficulty (requires ${requiredPowBits} leading zero bits)`);
+  }
+  if (!verifyEd25519Strict(sig, claimHash, edPk)) {
+    throw new Error('Invalid Ed25519 claim signature');
+  }
 
-  let certVersion = 1;
-  let certMaxEpoch = null;
-  let certExpiresAtMs = null;
-  let certInvitePkHex = null;
-  if (claim.orgRootPkHex !== undefined || claim.orgCertSigHex !== undefined) {
-    if (!claim.orgRootPkHex || !claim.orgCertSigHex) {
-      throw new Error('Both orgRootPkHex and orgCertSigHex must be supplied together');
-    }
-    const cert = verifyOrgDelegationCert(
-      addr,
-      normalizedClaim.ed25519PkHex,
-      claim.orgRootPkHex,
-      normalizedClaim.policyTag,
-      claim.orgCertSigHex,
-    );
-    if (cert.maxEpoch !== null && normalizedClaim.epoch > cert.maxEpoch) {
-      throw Object.assign(
-        new Error(`Claim epoch ${normalizedClaim.epoch} exceeds org delegation cert maxEpoch ${cert.maxEpoch}`),
-        { statusCode: 403 },
-      );
-    }
-    normalizedClaim.orgRootPkHex = cert.orgRootPkHex;
-    normalizedClaim.orgCertSigHex = cert.orgCertSigHex;
-    certVersion = cert.version;
-    certMaxEpoch = cert.maxEpoch;
-    certExpiresAtMs = cert.expiresAtMs;
-    certInvitePkHex = cert.invitePkHex || null;
+  if (claim.domainPkHex) {
+    const domPk = hexToBytes(claim.domainPkHex);
+    if (domPk.length !== 32) throw new Error('domainPkHex must be 32 bytes');
+    normalized.domainPkHex = bytesToHex(domPk);
+  }
+  if (claim.cdsBindSigHex) {
+    const bindSig = hexToBytes(claim.cdsBindSigHex);
+    if (bindSig.length !== 64) throw new Error('cdsBindSigHex must be 64 bytes');
+    normalized.cdsBindSigHex = bytesToHex(bindSig);
+  }
+  if (claim.prevSigHex) {
+    const prevSig = hexToBytes(claim.prevSigHex);
+    if (prevSig.length !== 64) throw new Error('prevSigHex must be 64 bytes');
+    normalized.prevSigHex = bytesToHex(prevSig);
+  }
+  if (claim.orgCertSigHex) {
+    normalized.orgCertSigHex = String(claim.orgCertSigHex).trim().toLowerCase();
   }
 
   return {
-    normalizedClaim,
+    normalizedClaim: normalized,
+    parsedAddress: parsed,
+    claimHash,
     claimHashHex: bytesToHex(claimHash),
     addressHashHex: bytesToHex(blake3(utf8(addr))),
-    certVersion,
-    certMaxEpoch,
-    certExpiresAtMs,
-    certInvitePkHex,
   };
 }
 
@@ -752,9 +859,6 @@ export function parseFrameHeader(frame) {
   };
 }
 
-/**
- * Deterministic binary Merkle tree matching Rust fsmp-identity crate bit-for-bit.
- */
 export function buildMerkleTree(records) {
   if (records.length === 0) {
     return {
@@ -894,28 +998,27 @@ function parseIpv4Octets(str) {
 
 function isNonPublicIpv4Octets(octets) {
   const [a, b, c] = octets;
-  if (a === 0 || a === 10 || a === 127) return true; // unspecified, RFC1918, loopback
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT RFC6598
-  if (a === 169 && b === 254) return true; // link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
-  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF protocol / TEST-NET-1
-  if (a === 192 && b === 88 && c === 99) return true; // 6to4 relay anycast
-  if (a === 192 && b === 168) return true; // RFC1918
-  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking RFC2544
-  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
-  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
-  if (a >= 224) return true; // multicast + reserved + limited broadcast
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 88 && c === 99) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
   return false;
 }
 
 function parseIpv6Bytes(str) {
   let s = str;
-  let embeddedV4 = null;
   const lastColon = s.lastIndexOf(':');
   if (s.includes('.')) {
     if (lastColon < 0) return null;
     const v4Part = s.slice(lastColon + 1);
-    embeddedV4 = parseIpv4Octets(v4Part);
+    const embeddedV4 = parseIpv4Octets(v4Part);
     if (!embeddedV4) return null;
     const hi = ((embeddedV4[0] << 8) | embeddedV4[1]).toString(16);
     const lo = ((embeddedV4[2] << 8) | embeddedV4[3]).toString(16);
@@ -947,9 +1050,7 @@ function parseIpv6Bytes(str) {
 export function isPrivateOrLoopbackIp(ipRaw) {
   if (typeof ipRaw !== 'string' || !ipRaw.trim()) return true;
   let ip = ipRaw.trim().toLowerCase();
-  if (ip.startsWith('[') && ip.endsWith(']')) {
-    ip = ip.slice(1, -1);
-  }
+  if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1);
   const zoneIdx = ip.indexOf('%');
   if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
 
@@ -961,20 +1062,16 @@ export function isPrivateOrLoopbackIp(ipRaw) {
 
   const b = parseIpv6Bytes(ip);
   if (!b) return true;
-
-  // All-zeros (::) and loopback (::1)
   let nonZeroPrefix15 = 0;
   for (let i = 0; i < 15; i++) nonZeroPrefix15 |= b[i];
   if (nonZeroPrefix15 === 0 && (b[15] === 0 || b[15] === 1)) return true;
 
-  // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96)
   let first10Zero = 0;
   for (let i = 0; i < 10; i++) first10Zero |= b[i];
   if (first10Zero === 0 && ((b[10] === 0xff && b[11] === 0xff) || (b[10] === 0 && b[11] === 0))) {
     return isNonPublicIpv4Octets(b.subarray(12, 16));
   }
 
-  // NAT64 well-known prefix 64:ff9b::/96
   if (
     b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b &&
     b[4] === 0 && b[5] === 0 && b[6] === 0 && b[7] === 0 &&
@@ -983,7 +1080,6 @@ export function isPrivateOrLoopbackIp(ipRaw) {
     return isNonPublicIpv4Octets(b.subarray(12, 16));
   }
 
-  // Discard prefix 100::/64
   if (
     b[0] === 0x01 && b[1] === 0x00 &&
     b[2] === 0 && b[3] === 0 && b[4] === 0 && b[5] === 0 && b[6] === 0 && b[7] === 0
@@ -991,31 +1087,84 @@ export function isPrivateOrLoopbackIp(ipRaw) {
     return true;
   }
 
-  // 6to4 (2002::/16) wraps IPv4 in bytes 2..6
-  if (b[0] === 0x20 && b[1] === 0x02) {
-    if (isNonPublicIpv4Octets(b.subarray(2, 6))) return true;
-  }
-
-  // Teredo (2001:0000::/32)
-  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) {
-    return true;
-  }
-
-  // Documentation 2001:db8::/32
-  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x0d && b[3] === 0xb8) {
-    return true;
-  }
-
-  // Unique Local IPv6 (fc00::/7)
+  if (b[0] === 0x20 && b[1] === 0x02 && isNonPublicIpv4Octets(b.subarray(2, 6))) return true;
+  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) return true;
+  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x0d && b[3] === 0xb8) return true;
   if ((b[0] & 0xfe) === 0xfc) return true;
-  // Link-local unicast (fe80::/10)
   if (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) return true;
-  // Multicast (ff00::/8)
   if (b[0] === 0xff) return true;
   return false;
 }
 
-// --- RFC 6962 Append-Only Key Transparency Log ---
+export function ipSubnetKey(ipRaw) {
+  if (typeof ipRaw !== 'string' || !ipRaw.trim()) return null;
+  let ip = ipRaw.trim().toLowerCase();
+  if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1);
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
+  if (!ip.includes(':')) {
+    const octets = parseIpv4Octets(ip);
+    if (!octets || isNonPublicIpv4Octets(octets)) return null;
+    return `${octets[0]}.${octets[1]}.${octets[2]}.0/24`;
+  }
+  const b = parseIpv6Bytes(ip);
+  if (!b || isPrivateOrLoopbackIp(ip)) return null;
+  const h0 = ((b[0] << 8) | b[1]).toString(16).padStart(4, '0');
+  const h1 = ((b[2] << 8) | b[3]).toString(16).padStart(4, '0');
+  const h2 = ((b[4] << 8) | b[5]).toString(16).padStart(4, '0');
+  return `${h0}:${h1}:${h2}::/48`;
+}
+
+export function hrwRankRelays(
+  purposeTag,
+  targetKey,
+  candidates,
+  maxK = 5,
+  allowSameSubnetFallback = true,
+) {
+  if (!Array.isArray(candidates) || candidates.length === 0 || maxK <= 0) return [];
+  const pBytes = typeof purposeTag === 'string' ? utf8(purposeTag) : purposeTag;
+  const kBytes = typeof targetKey === 'string' ? utf8(targetKey) : targetKey;
+  const sep = utf8('|');
+
+  const scored = candidates.map((c, idx) => ({
+    idx,
+    cand: c,
+    scoreHex: bytesToHex(blake3(concatBytes([pBytes, sep, kBytes, sep, utf8(String(c.relayId || c.url))]))),
+  }));
+  scored.sort(
+    (a, b) =>
+      b.scoreHex.localeCompare(a.scoreHex) ||
+      String(a.cand.relayId || a.cand.url).localeCompare(String(b.cand.relayId || b.cand.url)),
+  );
+
+  const out = [];
+  const usedSubnets = new Set();
+  const deferred = [];
+  for (const item of scored) {
+    if (out.length >= maxK) break;
+    const sub = item.cand.subnetKey || null;
+    if (sub) {
+      if (!usedSubnets.has(sub)) {
+        usedSubnets.add(sub);
+        out.push(item.cand);
+      } else {
+        deferred.push(item.cand);
+      }
+    } else {
+      out.push(item.cand);
+    }
+  }
+  if (allowSameSubnetFallback) {
+    for (const c of deferred) {
+      if (out.length >= maxK) break;
+      out.push(c);
+    }
+  }
+  return out;
+}
+
+// --- RFC 6962 Append-Only Per-Domain Key Transparency Log ---
 export const KT_EMPTY_ROOT = blake3(utf8('FSMP-KT-EMPTY-v1'));
 export const KT_EMPTY_ROOT_HEX = bytesToHex(KT_EMPTY_ROOT);
 
@@ -1096,11 +1245,13 @@ export function buildKtConsistencyProof(oldSize, newSize, leaves) {
   return ktConsistencySubproof(oldSize, 0, newSize, true, leaves);
 }
 
-export function signKtSth(treeSize, rootHex, timestampMs, ktPrivKey, ktPkHex) {
+export function signKtSth(domain, treeSize, rootHex, timestampMs, ktPrivKey, ktPkHex) {
+  const cleanDom = String(domain || '__domains__').trim().toLowerCase();
   const normRoot = rootHex.toLowerCase();
-  const digest = blake3(utf8(`FSMP-KT-STH-v1|${treeSize}|${normRoot}|${timestampMs}`));
+  const digest = blake3(utf8(`FSMP-KT-STH-v2|${cleanDom}|${treeSize}|${normRoot}|${timestampMs}`));
   const sigHex = bytesToHex(ed25519.sign(digest, ktPrivKey));
   return {
+    domain: cleanDom,
     treeSize,
     rootHex: normRoot,
     timestampMs,
@@ -1113,12 +1264,15 @@ export function verifyKtSth(sth) {
   if (!sth || typeof sth !== 'object' || !Number.isInteger(sth.treeSize) || sth.treeSize < 0) {
     throw new Error('Invalid STH');
   }
+  const cleanDom = String(sth.domain || '').trim().toLowerCase();
+  if (!cleanDom) throw new Error('STH domain is required');
+  if (cleanDom !== '__domains__') normalizeDomainName(cleanDom);
   const root = hexToBytes(sth.rootHex);
   if (root.length !== 32) throw new Error('Invalid STH rootHex length');
   if (sth.treeSize === 0 && bytesToHex(root) !== KT_EMPTY_ROOT_HEX) {
     throw new Error('Empty KT tree root mismatch');
   }
-  const digest = blake3(utf8(`FSMP-KT-STH-v1|${sth.treeSize}|${bytesToHex(root)}|${sth.timestampMs}`));
+  const digest = blake3(utf8(`FSMP-KT-STH-v2|${cleanDom}|${sth.treeSize}|${bytesToHex(root)}|${sth.timestampMs}`));
   if (!verifyEd25519Strict(hexToBytes(sth.sigHex), digest, hexToBytes(sth.relayKtPkHex))) {
     throw new Error('Invalid STH Ed25519 signature');
   }
@@ -1247,14 +1401,14 @@ export function verifyPrekeyRecord(rec, mailboxTagHex, claimRecordsForTag, nowMs
     }
   });
   if (!validOwner) {
-    throw new Error('Prekey Ed25519 signature invalid for mailbox owner');
+    throw new Error('Prekey signature does not match registered mailbox key');
   }
   return {
     prekeyId,
     kind: rec.kind,
     x25519PkHex: bytesToHex(xPk),
     mlkem768PkHex: bytesToHex(mlPk),
-    createdAtMs: Number(rec.createdAtMs || nowMs),
+    createdAtMs: Number(rec.createdAtMs) || nowMs,
     expiresAtMs,
     sigHex: bytesToHex(sig),
   };
