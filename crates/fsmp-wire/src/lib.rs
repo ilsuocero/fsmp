@@ -10,8 +10,8 @@ use fips203::{
     traits::{Decaps, Encaps, KeyGen, SerDes},
 };
 use fsmp_identity::{
-    bind_org_invite_voucher, bind_org_invite_voucher_v2, has_leading_zero_bits, EnterprisePolicy,
-    FsmpAddress,
+    bind_org_invite_voucher, bind_org_invite_voucher_v2, derive_mailbox_tag, has_leading_zero_bits,
+    EnterprisePolicy, FsmpAddress,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -1013,29 +1013,6 @@ fn pack_asymmetric_frame_with_kem(
     plaintext[1..3].copy_from_slice(&len_u16.to_be_bytes());
     plaintext[3..3 + inner_payload.len()].copy_from_slice(inner_payload);
 
-    let mut header_aad = [0u8; HEADER_AAD_LEN];
-    header_aad.copy_from_slice(&frame[0..HEADER_AAD_LEN]);
-
-    let content_cipher = XChaCha20Poly1305::new((&content_key).into());
-    let ciphertext = content_cipher
-        .encrypt(
-            XNonce::from_slice(&content_nonce),
-            Payload {
-                msg: &plaintext,
-                aad: &header_aad,
-            },
-        )
-        .map_err(|_| WireError::Aead)?;
-
-    frame[80..112].copy_from_slice(&ephem_x25519_pk);
-    frame[112..1200].copy_from_slice(mlkem_ct);
-    frame[1200..1224].copy_from_slice(&key_nonce);
-    frame[1224..1272].copy_from_slice(&wrapped_key);
-    frame[1272..1296].copy_from_slice(&content_nonce);
-
-    let ct_end = 1296 + ciphertext.len();
-    frame[1296..ct_end].copy_from_slice(&ciphertext);
-
     if let Some((esc_x_pk, esc_ml_ek)) = escrow_xwing {
         let (esc_ephem_pk, esc_ml_ct, esc_ss) = xwing_encapsulate(esc_x_pk, esc_ml_ek)?;
         let mut esc_key_nonce = [0u8; NONCE_SIZE];
@@ -1055,6 +1032,32 @@ fn pack_asymmetric_frame_with_kem(
         frame[4024..4048].copy_from_slice(&esc_key_nonce);
         frame[4048..4096].copy_from_slice(&esc_wrapped);
     }
+
+    let mut content_aad = Vec::with_capacity(HEADER_AAD_LEN + 32);
+    content_aad.extend_from_slice(&frame[0..HEADER_AAD_LEN]);
+    if escrow_xwing.is_some() {
+        content_aad.extend_from_slice(blake3::hash(&frame[2904..FRAME_SIZE]).as_bytes());
+    }
+
+    let content_cipher = XChaCha20Poly1305::new((&content_key).into());
+    let ciphertext = content_cipher
+        .encrypt(
+            XNonce::from_slice(&content_nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &content_aad,
+            },
+        )
+        .map_err(|_| WireError::Aead)?;
+
+    frame[80..112].copy_from_slice(&ephem_x25519_pk);
+    frame[112..1200].copy_from_slice(mlkem_ct);
+    frame[1200..1224].copy_from_slice(&key_nonce);
+    frame[1224..1272].copy_from_slice(&wrapped_key);
+    frame[1272..1296].copy_from_slice(&content_nonce);
+
+    let ct_end = 1296 + ciphertext.len();
+    frame[1296..ct_end].copy_from_slice(&ciphertext);
 
     finalize_frame_stamp(&mut frame, blind_pass, stamp_pow_bits);
     Ok(frame)
@@ -1163,25 +1166,33 @@ pub fn open_asymmetric_frame(
     let content_key: [u8; 32] = key_bytes.try_into().map_err(|_| WireError::Aead)?;
     let content_cipher = XChaCha20Poly1305::new((&content_key).into());
 
-    // Try Model A length (2800B) first, then Model B length (1608B) when escrow block occupies tail.
-    let plaintext = content_cipher
-        .decrypt(
-            XNonce::from_slice(content_nonce),
-            Payload {
-                msg: &frame[1296..4096],
-                aad: header_aad,
-            },
-        )
-        .or_else(|_| {
-            content_cipher.decrypt(
-                XNonce::from_slice(content_nonce),
-                Payload {
-                    msg: &frame[1296..2904],
-                    aad: header_aad,
-                },
-            )
-        })
-        .map_err(|_| WireError::Aead)?;
+    // Try Model A length (2800B, 40B header AAD) first, then Model B length (1608B, 72B header+escrow AAD).
+    let mut is_model_b_wire = false;
+    let plaintext = match content_cipher.decrypt(
+        XNonce::from_slice(content_nonce),
+        Payload {
+            msg: &frame[1296..4096],
+            aad: header_aad,
+        },
+    ) {
+        Ok(pt) => pt,
+        Err(_) => {
+            is_model_b_wire = true;
+            let mut model_b_aad = [0u8; HEADER_AAD_LEN + 32];
+            model_b_aad[..HEADER_AAD_LEN].copy_from_slice(header_aad);
+            model_b_aad[HEADER_AAD_LEN..]
+                .copy_from_slice(blake3::hash(&frame[2904..FRAME_SIZE]).as_bytes());
+            content_cipher
+                .decrypt(
+                    XNonce::from_slice(content_nonce),
+                    Payload {
+                        msg: &frame[1296..2904],
+                        aad: &model_b_aad,
+                    },
+                )
+                .map_err(|_| WireError::Aead)?
+        }
+    };
 
     if plaintext.len() < 3 {
         return Err(WireError::Aead);
@@ -1203,6 +1214,11 @@ pub fn open_asymmetric_frame(
     let wire_authed: WireAuthenticatedEnvelope = serde_json::from_slice(&plaintext[3..3 + json_len])
         .map_err(|e| WireError::Cbor(e.to_string()))?;
     let authed: AuthenticatedEnvelope = wire_authed.try_into()?;
+    if authed.content.compliance_audited != is_model_b_wire {
+        return Err(WireError::AuthenticationFailed(
+            "Model A/B wire escrow mode mismatches compliance_audited flag".to_string(),
+        ));
+    }
 
     let digest = compute_content_digest(&authed.content);
     match authed.auth_mode {
@@ -1291,12 +1307,16 @@ pub fn open_asymmetric_frame_with_escrow(
 
     let content_nonce = &frame[1272..1296];
     let content_cipher = XChaCha20Poly1305::new((&content_key).into());
+    let mut model_b_aad = [0u8; HEADER_AAD_LEN + 32];
+    model_b_aad[..HEADER_AAD_LEN].copy_from_slice(header_aad);
+    model_b_aad[HEADER_AAD_LEN..]
+        .copy_from_slice(blake3::hash(&frame[2904..FRAME_SIZE]).as_bytes());
     let plaintext = content_cipher
         .decrypt(
             XNonce::from_slice(content_nonce),
             Payload {
                 msg: &frame[1296..2904],
-                aad: header_aad,
+                aad: &model_b_aad,
             },
         )
         .map_err(|_| WireError::Aead)?;
@@ -1312,6 +1332,11 @@ pub fn open_asymmetric_frame_with_escrow(
     let wire_authed: WireAuthenticatedEnvelope = serde_json::from_slice(&plaintext[3..3 + json_len])
         .map_err(|e| WireError::Cbor(e.to_string()))?;
     let authed: AuthenticatedEnvelope = wire_authed.try_into()?;
+    if !authed.content.compliance_audited {
+        return Err(WireError::AuthenticationFailed(
+            "Model B escrowed frame missing compliance_audited flag".to_string(),
+        ));
+    }
 
     let mut verified = false;
     if authed.auth_mode == AuthMode::SignedNonRepudiable {
@@ -1324,7 +1349,10 @@ pub fn open_asymmetric_frame_with_escrow(
             .try_into()
             .map_err(|_| WireError::AuthenticationFailed("invalid sig length".to_string()))?;
         let sig = Signature::from_bytes(&sig_arr);
-        verified = vk.verify_strict(&digest, &sig).is_ok();
+        vk.verify_strict(&digest, &sig).map_err(|_| {
+            WireError::AuthenticationFailed("Ed25519 signature verification failed".to_string())
+        })?;
+        verified = true;
     }
 
     Ok(OpenedFrame {
@@ -1538,7 +1566,14 @@ pub fn decrypt_blob_chunks(
         .len()
         .try_into()
         .map_err(|_| WireError::InvalidBlobSize(chunks.len()))?;
-    let mut joined = Vec::with_capacity(chunks.len() * BLOB_PLAINTEXT_PER_CHUNK);
+    let expected_cap = chunks
+        .len()
+        .checked_mul(BLOB_PLAINTEXT_PER_CHUNK)
+        .ok_or(WireError::InvalidBlobSize(chunks.len()))?;
+    if expected_cap > 64 * 1024 * 1024 {
+        return Err(WireError::InvalidBlobSize(expected_cap));
+    }
+    let mut joined = Vec::with_capacity(expected_cap);
 
     for (idx, chunk) in chunks.iter().enumerate() {
         if chunk.len() != BLOB_CHUNK_SIZE {
@@ -1561,11 +1596,13 @@ pub fn decrypt_blob_chunks(
     if joined.len() < 8 {
         return Err(WireError::Aead);
     }
-    let real_len = u64::from_le_bytes(joined[..8].try_into().unwrap()) as usize;
-    if 8 + real_len > joined.len() {
+    let real_len_u64 = u64::from_le_bytes(joined[..8].try_into().unwrap());
+    let real_len = usize::try_from(real_len_u64).map_err(|_| WireError::Aead)?;
+    let end = 8usize.checked_add(real_len).ok_or(WireError::Aead)?;
+    if end > joined.len() {
         return Err(WireError::Aead);
     }
-    Ok(joined[8..8 + real_len].to_vec())
+    Ok(joined[8..end].to_vec())
 }
 
 pub fn mine_blob_stamp(locator: &[u8; 32], stamp_pow_bits: u32) -> u64 {
@@ -1695,6 +1732,12 @@ pub fn verify_prekey_record(
         ));
     }
     let owner_pk = decode_fixed_hex::<32>(owner_ed25519_pk_hex, "ownerEd25519Pk")?;
+    let expected_tag = decode_fixed_hex::<32>(expected_mailbox_tag_hex, "mailboxTagHex")?;
+    if derive_mailbox_tag(&owner_pk) != expected_tag {
+        return Err(WireError::AuthenticationFailed(
+            "mailboxTagHex does not match owner Ed25519 key".to_string(),
+        ));
+    }
     let sig_arr = decode_fixed_hex::<64>(&rec.sig_hex, "prekeySig")?;
     let digest = compute_prekey_digest(
         expected_mailbox_tag_hex,
@@ -2704,7 +2747,7 @@ mod tests {
 
         let (alice_sk, alice_x_sk, alice_kp) = test_keys(10);
         let (bob_sk, _bob_x_sk, bob_static_kp) = test_keys(20);
-        let bob_tag = [55u8; 32];
+        let bob_tag = derive_mailbox_tag(&bob_sk.verifying_key().to_bytes());
         let bob_tag_hex = hex::encode(bob_tag);
         let bob_pk_hex = hex::encode(bob_sk.verifying_key().to_bytes());
 
@@ -2853,5 +2896,88 @@ mod tests {
         fake_pk.extend_from_slice(&attacker_kp.mlkem_ek);
         fake_pk.extend_from_slice(&attacker_kp.x25519_pk);
         assert!(seal_qr_pairing_payload(&parsed, &fake_pk, &payload).is_err());
+    }
+
+    #[test]
+    fn model_b_escrow_aad_tamper_and_signed_escrow_failure_rejected() {
+        let (sender_ed, sender_x_sk, _) = test_keys(11);
+        let (_, _, recipient_kp) = test_keys(22);
+        let (_, _, escrow_kp) = test_keys(33);
+        let sender_x_pub = XPublicKey::from(&XStaticSecret::from(sender_x_sk)).to_bytes();
+
+        let mut content = base_content(sender_ed.verifying_key().to_bytes(), sender_x_pub);
+        content.compliance_audited = true;
+        let frame = seal_envelope(
+            content,
+            AuthMode::SignedNonRepudiable,
+            &sender_ed,
+            &sender_x_sk,
+            &recipient_kp.x25519_pk,
+            &recipient_kp.mlkem_ek,
+            Some((&escrow_kp.x25519_pk, escrow_kp.mlkem_ek.as_slice())),
+            [7u8; 32],
+            None,
+            19500,
+            0,
+        )
+        .unwrap();
+
+        // Tampering the escrow block invalidates content_cipher AAD!
+        let mut tampered_escrow = frame;
+        tampered_escrow[2905] ^= 0xff;
+        assert!(open_asymmetric_frame(&tampered_escrow, &recipient_kp).is_err());
+        assert!(open_asymmetric_frame_with_escrow(&tampered_escrow, &escrow_kp).is_err());
+
+        // M-01: Model B frame claiming compliance_audited = false fails on open
+        let mut bad_flag = base_content(sender_ed.verifying_key().to_bytes(), sender_x_pub);
+        bad_flag.compliance_audited = false;
+        let bad_flag_frame = seal_envelope(
+            bad_flag,
+            AuthMode::SignedNonRepudiable,
+            &sender_ed,
+            &sender_x_sk,
+            &recipient_kp.x25519_pk,
+            &recipient_kp.mlkem_ek,
+            Some((&escrow_kp.x25519_pk, escrow_kp.mlkem_ek.as_slice())),
+            [7u8; 32],
+            None,
+            19500,
+            0,
+        )
+        .unwrap();
+        assert!(open_asymmetric_frame(&bad_flag_frame, &recipient_kp).is_err());
+        assert!(open_asymmetric_frame_with_escrow(&bad_flag_frame, &escrow_kp).is_err());
+
+        // L-04: Corrupt inner SignedNonRepudiable signature rejected even under escrow decryption
+        let mut forged = base_content(sender_ed.verifying_key().to_bytes(), sender_x_pub);
+        forged.compliance_audited = true;
+        let authed_forged = AuthenticatedEnvelope {
+            content: forged,
+            auth_mode: AuthMode::SignedNonRepudiable,
+            auth_proof: vec![0xaa; 64],
+        };
+        let wire_authed = WireAuthenticatedEnvelope::from(&authed_forged);
+        let bad_sig_frame = {
+            let (ephem_pk, mlkem_ct, xwing_ss) =
+                xwing_encapsulate(&recipient_kp.x25519_pk, &recipient_kp.mlkem_ek).unwrap();
+            pack_asymmetric_frame_with_kem(
+                FrameKind::MailDirect,
+                &serde_json::to_vec(&wire_authed).unwrap(),
+                ephem_pk,
+                &recipient_kp.x25519_pk,
+                &mlkem_ct,
+                &xwing_ss,
+                Some((&escrow_kp.x25519_pk, escrow_kp.mlkem_ek.as_slice())),
+                [7u8; 32],
+                None,
+                19500,
+                0,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            open_asymmetric_frame_with_escrow(&bad_sig_frame, &escrow_kp),
+            Err(WireError::AuthenticationFailed(_))
+        ));
     }
 }

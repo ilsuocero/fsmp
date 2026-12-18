@@ -184,8 +184,15 @@ pub fn recover_from_shamir_share_files(
     if files.is_empty() {
         return Err(RecoveryError::InsufficientShares { need: 1, got: 0 });
     }
-    let first_target = files[0].target.trim().to_ascii_lowercase();
-    let first_scope = files[0].scope.trim().to_ascii_lowercase();
+    let first = &files[0];
+    if first.threshold < 2 || first.total < first.threshold {
+        return Err(RecoveryError::InvalidParams {
+            threshold: first.threshold,
+            total: first.total,
+        });
+    }
+    let first_target = first.target.trim().to_ascii_lowercase();
+    let first_scope = first.scope.trim().to_ascii_lowercase();
     if first_target.is_empty() || first_scope.is_empty() {
         return Err(RecoveryError::InvalidShareFile(
             "share file missing target/scope".to_string(),
@@ -197,9 +204,12 @@ pub fn recover_from_shamir_share_files(
     for f in files {
         if f.target.trim().to_ascii_lowercase() != first_target
             || f.scope.trim().to_ascii_lowercase() != first_scope
+            || f.threshold != first.threshold
+            || f.total != first.total
+            || f.share.index != f.share_index
         {
             return Err(RecoveryError::InvalidShareFile(
-                "mismatched target or scope across share files".to_string(),
+                "mismatched target, scope, threshold, or index across share files".to_string(),
             ));
         }
         for r in &f.relay_urls {
@@ -515,7 +525,7 @@ pub fn split_secret(
     threshold: u8,
     total: u8,
 ) -> Result<Vec<VerifiableShare>, RecoveryError> {
-    if threshold == 0 || threshold > total || total == 0 || secret.is_empty() {
+    if threshold < 2 || threshold > total || total == 0 || secret.is_empty() {
         return Err(RecoveryError::InvalidParams { threshold, total });
     }
 
@@ -561,12 +571,23 @@ pub fn split_secret(
 /// Recovers the original secret from at least `threshold` verifiable Shamir shares.
 pub fn recover_secret(shares: &[VerifiableShare]) -> Result<Vec<u8>, RecoveryError> {
     if shares.is_empty() {
-        return Err(RecoveryError::InsufficientShares { need: 1, got: 0 });
+        return Err(RecoveryError::InsufficientShares { need: 2, got: 0 });
     }
 
-    let threshold = shares[0].threshold as usize;
+    let raw_threshold = shares[0].threshold;
+    let total = shares[0].total;
+    if raw_threshold < 2 || total < raw_threshold {
+        return Err(RecoveryError::InvalidParams {
+            threshold: raw_threshold,
+            total,
+        });
+    }
+    let threshold = raw_threshold as usize;
     let commitment = shares[0].commitment;
     let secret_len = shares[0].data.len();
+    if secret_len == 0 {
+        return Err(RecoveryError::InvalidShareFile("empty share payload".to_string()));
+    }
 
     if shares.len() < threshold {
         return Err(RecoveryError::InsufficientShares {
@@ -577,6 +598,9 @@ pub fn recover_secret(shares: &[VerifiableShare]) -> Result<Vec<u8>, RecoveryErr
 
     let mut seen = Vec::with_capacity(threshold);
     for s in shares.iter().take(threshold) {
+        if s.threshold != raw_threshold || s.total != total || s.commitment != commitment {
+            return Err(RecoveryError::CommitmentMismatch);
+        }
         if s.index == 0 || seen.contains(&s.index) || s.data.len() != secret_len {
             return Err(RecoveryError::InvalidShareIndex(s.index));
         }
@@ -782,5 +806,40 @@ mod tests {
         let (org_target, _, org_rec) = recover_from_shamir_share_files(&legacy_files).unwrap();
         assert_eq!(org_target, "acme");
         assert_eq!(org_rec, org_seed);
+    }
+
+    #[test]
+    fn shamir_rejects_degenerate_threshold_duplicates_and_metadata_mismatch() {
+        let seed = [0x11u8; 32];
+        assert!(matches!(
+            split_secret(&seed, 0, 3),
+            Err(RecoveryError::InvalidParams { .. })
+        ));
+        assert!(matches!(
+            split_secret(&seed, 1, 3),
+            Err(RecoveryError::InvalidParams { .. })
+        ));
+
+        let mut shares = split_secret(&seed, 2, 3).unwrap();
+        // Zero threshold in share rejected
+        let mut zero_t = shares[0].clone();
+        zero_t.threshold = 0;
+        assert!(matches!(
+            recover_secret(&[zero_t, shares[1].clone()]),
+            Err(RecoveryError::InvalidParams { .. })
+        ));
+
+        // Duplicate index rejected
+        assert!(matches!(
+            recover_secret(&[shares[0].clone(), shares[0].clone()]),
+            Err(RecoveryError::InvalidShareIndex(1))
+        ));
+
+        // Mismatched commitment across active shares rejected
+        shares[1].commitment[0] ^= 0xff;
+        assert!(matches!(
+            recover_secret(&shares[..2]),
+            Err(RecoveryError::CommitmentMismatch)
+        ));
     }
 }

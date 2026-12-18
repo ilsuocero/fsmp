@@ -2,7 +2,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     XChaCha20Poly1305, XNonce,
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fsmp_wire::{AuthMode, SignedDeliveryReceipt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -408,7 +408,7 @@ impl EncryptedCrdtOp {
             .as_slice()
             .try_into()
             .map_err(|_| CrdtError::InvalidSignature)?;
-        vk.verify(&self.op_id, &Signature::from_bytes(&sig_arr))
+        vk.verify_strict(&self.op_id, &Signature::from_bytes(&sig_arr))
             .map_err(|_| CrdtError::InvalidSignature)?;
 
         let cipher = XChaCha20Poly1305::new(sync_key.into());
@@ -559,10 +559,9 @@ impl MailboxCrdtEngine {
         }
         let mutation = op.open(sync_key)?;
         if let Some(mpk) = self.master_pk {
-            let already_authorized = self
-                .authorized_devices
-                .get(&op.device_pk)
-                .is_some_and(|g| g.verify(&mpk, op.hlc.wall_ms).is_ok());
+            let already_authorized = self.authorized_devices.get(&op.device_pk).is_some_and(|g| {
+                g.device_id == op.hlc.device_id && g.verify(&mpk, now_ms).is_ok()
+            });
             if !already_authorized {
                 let candidate_grant = op.device_grant.as_ref().or(match &mutation {
                     CrdtMutation::AuthorizeDevice { grant } if grant.device_pk == op.device_pk => {
@@ -578,12 +577,12 @@ impl MailboxCrdtEngine {
                         "DeviceGrant binding mismatch with op device_pk/device_id".to_string(),
                     ));
                 }
-                grant.verify(&mpk, op.hlc.wall_ms)?;
+                grant.verify(&mpk, now_ms)?;
                 self.authorized_devices
                     .insert(grant.device_pk, grant.clone());
             }
             match &mutation {
-                CrdtMutation::AuthorizeDevice { grant } => grant.verify(&mpk, op.hlc.wall_ms)?,
+                CrdtMutation::AuthorizeDevice { grant } => grant.verify(&mpk, now_ms)?,
                 CrdtMutation::RevokeDevice { revocation } => revocation.verify(&mpk)?,
                 _ => {}
             }
@@ -595,8 +594,34 @@ impl MailboxCrdtEngine {
         }
         self.heads.insert(op.op_id);
         self.seen_ops.insert(op.op_id);
+
+        let mut scrub_current_op = false;
+        if let CrdtMutation::RecordMessage { ref msg } = mutation {
+            if self.shredded_ids.contains(&msg.msg_id) {
+                scrub_current_op = true;
+            }
+        }
+        if let CrdtMutation::ShredMessage { ref msg_id } = mutation {
+            for logged in &mut self.ops_log {
+                if logged.ciphertext.is_empty() {
+                    continue;
+                }
+                if let Ok(CrdtMutation::RecordMessage { msg }) = logged.open(sync_key) {
+                    if msg.msg_id == *msg_id {
+                        logged.nonce = [0u8; 24];
+                        logged.ciphertext.clear();
+                    }
+                }
+            }
+        }
+
         self.apply_mutation(&op.hlc, mutation);
-        self.ops_log.push(op);
+        let mut stored_op = op;
+        if scrub_current_op {
+            stored_op.nonce = [0u8; 24];
+            stored_op.ciphertext.clear();
+        }
+        self.ops_log.push(stored_op);
         Ok(true)
     }
 
@@ -618,13 +643,21 @@ impl MailboxCrdtEngine {
                 let m = self.meta.entry(id.clone()).or_default();
                 if msg.delivery_receipt.is_none() {
                     if let Some(ref r) = m.pending_receipt {
-                        msg.delivery_receipt = Some(r.clone());
+                        if receipt_matches_sent_message(&msg, r) {
+                            msg.delivery_receipt = Some(r.clone());
+                        } else {
+                            m.pending_receipt = None;
+                        }
                     }
                 }
                 let entry = self.messages.entry(id).or_insert(msg);
                 if entry.delivery_receipt.is_none() {
                     if let Some(ref r) = m.pending_receipt {
-                        entry.delivery_receipt = Some(r.clone());
+                        if receipt_matches_sent_message(entry, r) {
+                            entry.delivery_receipt = Some(r.clone());
+                        } else {
+                            m.pending_receipt = None;
+                        }
                     }
                 }
                 recompute_labels(Some(entry), m);
@@ -702,14 +735,19 @@ impl MailboxCrdtEngine {
                 if self.shredded_ids.contains(&msg_id) {
                     return;
                 }
-                let m = self.meta.entry(msg_id.clone()).or_default();
-                if m.pending_receipt.is_none() {
-                    m.pending_receipt = Some(receipt.clone());
+                if !receipt.msg_id.is_empty() && receipt.msg_id != msg_id {
+                    return;
                 }
                 if let Some(msg) = self.messages.get_mut(&msg_id) {
-                    if msg.delivery_receipt.is_none() {
+                    if receipt_matches_sent_message(msg, &receipt) && msg.delivery_receipt.is_none()
+                    {
                         msg.delivery_receipt = Some(receipt);
                     }
+                    return;
+                }
+                let m = self.meta.entry(msg_id.clone()).or_default();
+                if m.pending_receipt.is_none() {
+                    m.pending_receipt = Some(receipt);
                 }
             }
             CrdtMutation::TrustContact { address } => {
@@ -762,6 +800,27 @@ impl MailboxCrdtEngine {
             }
         }
     }
+}
+
+fn receipt_matches_sent_message(msg: &StoredMessage, receipt: &SignedDeliveryReceipt) -> bool {
+    if msg.folder != Folder::Sent {
+        return false;
+    }
+    if !receipt.msg_id.is_empty() && receipt.msg_id != msg.msg_id {
+        return false;
+    }
+    let recip = receipt.recipient_address.trim();
+    if recip.is_empty()
+        || !msg
+            .to
+            .split(',')
+            .any(|addr| addr.trim().eq_ignore_ascii_case(recip))
+    {
+        return false;
+    }
+    msg.content_digest_hex
+        .as_deref()
+        .is_some_and(|d| d.eq_ignore_ascii_case(receipt.content_digest_hex.trim()))
 }
 
 fn recompute_labels(msg_opt: Option<&mut StoredMessage>, meta: &MessageCrdtMeta) {
@@ -911,7 +970,10 @@ mod tests {
         let mut pc = MailboxCrdtEngine::new([1; 8], 3000);
         let mut phone = MailboxCrdtEngine::new([2; 8], 3000);
 
-        let sent = sample_msg("m-pod");
+        let mut sent = sample_msg("m-pod");
+        sent.folder = Folder::Sent;
+        sent.to = "o:bob@acme".to_string();
+        sent.content_digest_hex = Some("ab".repeat(32));
         let op_msg = pc
             .create_local_op(
                 CrdtMutation::RecordMessage { msg: sent },
@@ -1045,5 +1107,119 @@ mod tests {
             pc.apply_remote_op(post_revoke_op, 4031, &sync_key),
             Err(CrdtError::UnauthorizedDevice(_))
         ));
+    }
+
+    #[test]
+    fn audit_enforces_grant_expiry_vs_now_shred_scrub_and_receipt_binding() {
+        let sync_key = [77u8; 32];
+        let master_sk = SigningKey::from_bytes(&[91u8; 32]);
+        let master_pk = master_sk.verifying_key().to_bytes();
+        let pc_sk = SigningKey::from_bytes(&[92u8; 32]);
+        let phone_sk = SigningKey::from_bytes(&[93u8; 32]);
+
+        let grant_pc = DeviceGrant::sign(
+            &master_sk,
+            [1; 8],
+            pc_sk.verifying_key().to_bytes(),
+            "pc".to_string(),
+            1000,
+            0,
+        );
+        let grant_phone_exp = DeviceGrant::sign(
+            &master_sk,
+            [2; 8],
+            phone_sk.verifying_key().to_bytes(),
+            "phone-exp".to_string(),
+            1000,
+            2000,
+        );
+
+        let mut pc = MailboxCrdtEngine::new([1; 8], 1000);
+        pc.configure_master_auth(master_pk, grant_pc);
+
+        let mut phone = MailboxCrdtEngine::new([2; 8], 1000);
+        phone.configure_master_auth(master_pk, grant_phone_exp);
+        let early_op = phone
+            .create_local_op(
+                CrdtMutation::RecordMessage {
+                    msg: sample_msg("m-scrub"),
+                },
+                1500,
+                &sync_key,
+                &phone_sk,
+            )
+            .unwrap();
+        assert_eq!(pc.apply_remote_op(early_op, 1500, &sync_key).unwrap(), true);
+
+        // H-03: Phone claims hlc wall_ms = 1600 (< 2000 expiry), but local wall clock now_ms = 5000 (> 2000)!
+        let mut stale_phone = MailboxCrdtEngine::new([2; 8], 1500);
+        stale_phone.configure_master_auth(
+            master_pk,
+            DeviceGrant::sign(
+                &master_sk,
+                [2; 8],
+                phone_sk.verifying_key().to_bytes(),
+                "phone-exp".to_string(),
+                1000,
+                2000,
+            ),
+        );
+        let forged_hlc_op = stale_phone
+            .create_local_op(
+                CrdtMutation::RecordMessage {
+                    msg: sample_msg("m-stale"),
+                },
+                1600,
+                &sync_key,
+                &phone_sk,
+            )
+            .unwrap();
+        assert!(matches!(
+            pc.apply_remote_op(forged_hlc_op, 5000, &sync_key),
+            Err(CrdtError::UnauthorizedDevice(_))
+        ));
+
+        // H-03: ShredMessage scrubs ciphertext in ops_log for the shredded RecordMessage
+        pc.create_local_op(
+            CrdtMutation::ShredMessage {
+                msg_id: "m-scrub".to_string(),
+            },
+            5005,
+            &sync_key,
+            &pc_sk,
+        )
+        .unwrap();
+        assert!(!pc.messages.contains_key("m-scrub"));
+        assert!(pc.ops_log[0].ciphertext.is_empty());
+
+        // H-02: Receipt for Inbox message or wrong recipient/digest is rejected
+        let mut inbox_msg = sample_msg("m-inbox");
+        inbox_msg.content_digest_hex = Some("ab".repeat(32));
+        pc.create_local_op(
+            CrdtMutation::RecordMessage { msg: inbox_msg },
+            5010,
+            &sync_key,
+            &pc_sk,
+        )
+        .unwrap();
+        let bad_rcpt = SignedDeliveryReceipt {
+            msg_id: "m-inbox".to_string(),
+            content_digest_hex: "ab".repeat(32),
+            recipient_address: "p:alice".to_string(),
+            recipient_ed25519_pk: [9u8; 32],
+            delivered_at_utc: "2026-12-18T00:00:00Z".to_string(),
+            sig_hex: "cd".repeat(64),
+        };
+        pc.create_local_op(
+            CrdtMutation::RecordDeliveryReceipt {
+                msg_id: "m-inbox".to_string(),
+                receipt: bad_rcpt,
+            },
+            5015,
+            &sync_key,
+            &pc_sk,
+        )
+        .unwrap();
+        assert!(pc.messages["m-inbox"].delivery_receipt.is_none());
     }
 }

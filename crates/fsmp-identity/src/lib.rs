@@ -1,4 +1,4 @@
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
@@ -56,7 +56,10 @@ impl FsmpAddress {
             let (handle, org) = rest
                 .split_once('@')
                 .ok_or_else(|| IdentityError::InvalidAddress(raw.to_string()))?;
-            if !is_valid_label(handle) || !is_valid_label(org) {
+            if !is_valid_label(handle)
+                || !is_valid_label(org)
+                || (org.contains('.') && org.split('.').any(|seg| !is_valid_label(seg)))
+            {
                 return Err(IdentityError::InvalidAddress(raw.to_string()));
             }
             Ok(Self::Organizational {
@@ -105,13 +108,25 @@ impl fmt::Display for FsmpAddress {
     }
 }
 
+pub fn derive_mailbox_tag(ed25519_pk: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"FSMP-MBOX-TAG-v1");
+    hasher.update(ed25519_pk);
+    *hasher.finalize().as_bytes()
+}
+
 pub fn label_skeleton(s: &str) -> String {
-    s.trim()
+    let filtered: String = s
+        .trim()
         .to_ascii_lowercase()
         .bytes()
         .filter(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         .map(char::from)
-        .collect()
+        .collect();
+    filtered
+        .replace('0', "o")
+        .replace('1', "l")
+        .replace("rn", "m")
 }
 
 fn is_valid_label(s: &str) -> bool {
@@ -121,6 +136,7 @@ fn is_valid_label(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
         && !s.starts_with('.')
         && !s.ends_with('.')
+        && !s.contains("..")
         && !label_skeleton(s).is_empty()
 }
 
@@ -382,7 +398,7 @@ impl OrgRootClaim {
 
         let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| IdentityError::InvalidSignature)?;
         let sig = Signature::from_bytes(&sig_arr);
-        vk.verify(&hash, &sig)
+        vk.verify_strict(&hash, &sig)
             .map_err(|_| IdentityError::InvalidSignature)?;
         Ok(hash)
     }
@@ -647,7 +663,7 @@ fn verify_ed25519_hex(digest: &[u8; 32], pk_hex: &str, sig_hex: &str) -> Result<
         .map_err(|_| IdentityError::InvalidSignature)?;
     let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| IdentityError::InvalidSignature)?;
     let sig = Signature::from_bytes(&sig_arr);
-    vk.verify(digest, &sig)
+    vk.verify_strict(digest, &sig)
         .map_err(|_| IdentityError::InvalidSignature)
 }
 
@@ -670,6 +686,9 @@ pub fn verify_org_delegation_cert_meta(
         let expires_at_ms: u64 = parts[1]
             .parse()
             .map_err(|_| IdentityError::InvalidSignature)?;
+        if max_epoch < 1 {
+            return Err(IdentityError::InvalidSignature);
+        }
         let sig_hex = parts[2];
         let digest = compute_org_cert_v2_digest(
             address,
@@ -703,6 +722,9 @@ pub fn verify_org_delegation_cert_meta(
         let expires_at_ms: u64 = parts[2]
             .parse()
             .map_err(|_| IdentityError::InvalidSignature)?;
+        if max_epoch < 1 || expires_at_ms == 0 {
+            return Err(IdentityError::InvalidSignature);
+        }
         let grant_sig_hex = parts[3];
         let bind_sig_hex = parts[4];
 
@@ -740,6 +762,9 @@ pub fn verify_org_delegation_cert_meta(
         let expires_at_ms: u64 = parts[1]
             .parse()
             .map_err(|_| IdentityError::InvalidSignature)?;
+        if expires_at_ms == 0 {
+            return Err(IdentityError::InvalidSignature);
+        }
         let grant_sig_hex = parts[2];
         let bind_sig_hex = parts[3];
 
@@ -965,6 +990,14 @@ impl NameClaim {
     }
 
     pub fn verify(&self, required_pow_bits: u32) -> Result<[u8; 32], IdentityError> {
+        self.verify_at(required_pow_bits, None)
+    }
+
+    pub fn verify_at(
+        &self,
+        required_pow_bits: u32,
+        now_ms: Option<u64>,
+    ) -> Result<[u8; 32], IdentityError> {
         let addr = FsmpAddress::parse(&self.address)?;
         EnterprisePolicy::from_policy_tag(&self.policy_tag)?;
         let hash = self.claim_hash()?;
@@ -975,16 +1008,24 @@ impl NameClaim {
             hex::decode(&self.ed25519_pk_hex).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
         let sig_bytes =
             hex::decode(&self.sig_hex).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+        let tag_bytes = hex::decode(&self.mailbox_tag_hex)
+            .map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
         let pk_arr: [u8; 32] = pk_bytes
             .try_into()
             .map_err(|_| IdentityError::InvalidSignature)?;
+        let tag_arr: [u8; 32] = tag_bytes
+            .try_into()
+            .map_err(|_| IdentityError::InvalidSignature)?;
+        if tag_arr != derive_mailbox_tag(&pk_arr) {
+            return Err(IdentityError::InvalidSignature);
+        }
         let sig_arr: [u8; 64] = sig_bytes
             .try_into()
             .map_err(|_| IdentityError::InvalidSignature)?;
 
         let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| IdentityError::InvalidSignature)?;
         let sig = Signature::from_bytes(&sig_arr);
-        vk.verify(&hash, &sig)
+        vk.verify_strict(&hash, &sig)
             .map_err(|_| IdentityError::InvalidSignature)?;
 
         if self.org_root_pk_hex.is_some() || self.org_cert_sig_hex.is_some() {
@@ -1005,6 +1046,11 @@ impl NameClaim {
             )?;
             if let Some(max_epoch) = meta.max_epoch {
                 if self.epoch > max_epoch {
+                    return Err(IdentityError::InvalidSignature);
+                }
+            }
+            if let (Some(now), Some(exp)) = (now_ms, meta.expires_at_ms) {
+                if now > exp {
                     return Err(IdentityError::InvalidSignature);
                 }
             }
@@ -1379,13 +1425,14 @@ mod tests {
     #[test]
     fn mines_and_verifies_name_claim_pow() {
         let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let mbox_tag = derive_mailbox_tag(&sk.verifying_key().to_bytes());
         let addr = FsmpAddress::parse("p:alice").unwrap();
         let claim = NameClaim::mine_and_sign(
             &addr,
             &sk,
             &[1u8; 32],
             &[2u8; 1184],
-            &[3u8; 32],
+            &mbox_tag,
             &EnterprisePolicy::ModelAPureZk,
             1,
             10,
@@ -1403,6 +1450,7 @@ mod tests {
         assert!(org_claim.verify(10).is_ok());
 
         let emp_sk = SigningKey::from_bytes(&[11u8; 32]);
+        let emp_mbox_tag = derive_mailbox_tag(&emp_sk.verifying_key().to_bytes());
         let emp_addr = FsmpAddress::parse("o:info@acme-corp").unwrap();
         let emp_pk_hex = hex::encode(emp_sk.verifying_key().to_bytes());
         let (root_pk_hex, cert_sig_hex) =
@@ -1413,7 +1461,7 @@ mod tests {
             &emp_sk,
             &[1u8; 32],
             &[2u8; 1184],
-            &[3u8; 32],
+            &emp_mbox_tag,
             &EnterprisePolicy::ModelAPureZk,
             1,
             10,
@@ -1436,6 +1484,7 @@ mod tests {
         let addr = FsmpAddress::parse("o:laura@acme-corp").unwrap();
         let invite_pk_hex = hex::encode(invite_sk.verifying_key().to_bytes());
         let emp_pk_hex = hex::encode(emp_sk.verifying_key().to_bytes());
+        let emp_mbox_tag = derive_mailbox_tag(&emp_sk.verifying_key().to_bytes());
         let expires_ms = 2_000_000_000_000u64;
 
         let (root_pk_hex, grant_sig_hex) =
@@ -1449,7 +1498,7 @@ mod tests {
             &emp_sk,
             &[1u8; 32],
             &[2u8; 1184],
-            &[3u8; 32],
+            &emp_mbox_tag,
             &EnterprisePolicy::ModelAPureZk,
             1,
             10,
@@ -1537,6 +1586,7 @@ mod tests {
         let inv_sk = SigningKey::from_bytes(&[33u8; 32]);
         let addr = FsmpAddress::parse("o:bob.rossi@acme-corp").unwrap();
         let emp_pk = hex::encode(emp_sk.verifying_key().to_bytes());
+        let emp_mbox_tag = derive_mailbox_tag(&emp_sk.verifying_key().to_bytes());
         let inv_pk = hex::encode(inv_sk.verifying_key().to_bytes());
 
         let (root_pk, cert2) =
@@ -1547,7 +1597,7 @@ mod tests {
             &emp_sk,
             &[1u8; 32],
             &[2u8; 1184],
-            &[3u8; 32],
+            &emp_mbox_tag,
             &EnterprisePolicy::ModelAPureZk,
             2,
             8,
@@ -1561,7 +1611,7 @@ mod tests {
             &emp_sk,
             &[1u8; 32],
             &[2u8; 1184],
-            &[3u8; 32],
+            &emp_mbox_tag,
             &EnterprisePolicy::ModelAPureZk,
             3,
             8,
@@ -1587,7 +1637,7 @@ mod tests {
             &emp_sk,
             &[1u8; 32],
             &[2u8; 1184],
-            &[3u8; 32],
+            &emp_mbox_tag,
             &EnterprisePolicy::ModelAPureZk,
             1,
             8,
@@ -1698,5 +1748,65 @@ mod tests {
             &proof_3_10,
         )
         .is_err());
+    }
+
+    #[test]
+    fn audit_rejects_unbound_mailbox_tag_zero_invite_and_detects_homoglyphs() {
+        let sk = SigningKey::from_bytes(&[71u8; 32]);
+        let addr = FsmpAddress::parse("p:alice").unwrap();
+        let bogus_claim = NameClaim::mine_and_sign(
+            &addr,
+            &sk,
+            &[1u8; 32],
+            &[2u8; 1184],
+            &[99u8; 32],
+            &EnterprisePolicy::ModelAPureZk,
+            1,
+            8,
+        )
+        .unwrap();
+        assert!(bogus_claim.verify(8).is_err());
+
+        let org_sk = SigningKey::from_bytes(&[72u8; 32]);
+        let inv_sk = SigningKey::from_bytes(&[73u8; 32]);
+        let emp_sk = SigningKey::from_bytes(&[74u8; 32]);
+        let oaddr = FsmpAddress::parse("o:carol@acme-corp").unwrap();
+        let inv_pk = hex::encode(inv_sk.verifying_key().to_bytes());
+        let emp_pk = hex::encode(emp_sk.verifying_key().to_bytes());
+        let (_, cert_zero) = sign_org_delegation_cert_v2(&org_sk, &oaddr, &emp_pk, "model-a", 1, 0).unwrap();
+        let ok_meta = verify_org_delegation_cert_meta(
+            &oaddr,
+            &emp_pk,
+            &hex::encode(org_sk.verifying_key().to_bytes()),
+            "model-a",
+            &cert_zero,
+        )
+        .unwrap();
+        assert_eq!(ok_meta.expires_at_ms, None);
+        assert!(sign_org_delegation_cert_v2(&org_sk, &oaddr, &emp_pk, "model-a", 0, 0).is_err());
+        let cert_bad_epoch = format!("cert2:0:0:{}", "aa".repeat(64));
+        assert!(verify_org_delegation_cert_meta(
+            &oaddr,
+            &emp_pk,
+            &hex::encode(org_sk.verifying_key().to_bytes()),
+            "model-a",
+            &cert_bad_epoch,
+        )
+        .is_err());
+
+        let (_, grant_zero) = issue_org_invite_grant_v2(&org_sk, &oaddr, &inv_pk, "model-a", 1, 0).unwrap();
+        let cert_zero = bind_org_invite_voucher_v2(&inv_sk, &oaddr, &emp_pk, 1, 0, &grant_zero).unwrap();
+        assert!(verify_org_delegation_cert_meta(
+            &oaddr,
+            &emp_pk,
+            &hex::encode(org_sk.verifying_key().to_bytes()),
+            "model-a",
+            &cert_zero
+        )
+        .is_err());
+
+        assert_eq!(label_skeleton("al1ce0"), label_skeleton("allceo"));
+        assert_eq!(label_skeleton("arnanda"), label_skeleton("amanda"));
+        assert!(FsmpAddress::parse("o:alice@a..b").is_err());
     }
 }

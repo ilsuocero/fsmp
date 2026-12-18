@@ -87,22 +87,105 @@ export function concatBytes(parts) {
   return out;
 }
 
-export function normalizeAddress(raw) {
-  const trimmed = String(raw || '').trim().toLowerCase();
-  if (!trimmed.startsWith('p:') && !trimmed.startsWith('o:')) {
-    throw new Error('Address must start with p: or o:');
+export function verifyEd25519Strict(sigBytes, msgBytes, pkBytes) {
+  try {
+    if (
+      !(sigBytes instanceof Uint8Array) ||
+      sigBytes.length !== 64 ||
+      !(pkBytes instanceof Uint8Array) ||
+      pkBytes.length !== 32
+    ) {
+      return false;
+    }
+    return ed25519.verify(sigBytes, msgBytes, pkBytes, { zip215: false });
+  } catch {
+    return false;
   }
-  if (trimmed.length < 3 || trimmed.length > 160) {
-    throw new Error('Invalid address length');
+}
+
+export function deriveMailboxTagHex(ed25519PkBytes) {
+  if (!(ed25519PkBytes instanceof Uint8Array) || ed25519PkBytes.length !== 32) {
+    throw new Error('ed25519Pk must be 32 bytes');
   }
-  return trimmed;
+  return bytesToHex(blake3(concatBytes([utf8('FSMP-MBOX-TAG-v1'), ed25519PkBytes])));
 }
 
 export function labelSkeleton(s) {
   return String(s || '')
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
+    .replace(/[^a-z0-9]/g, '')
+    .replace(/0/g, 'o')
+    .replace(/1/g, 'l')
+    .replace(/rn/g, 'm');
+}
+
+export function isValidLabel(s) {
+  return (
+    typeof s === 'string' &&
+    s.length >= 1 &&
+    s.length <= 64 &&
+    /^[a-z0-9._-]+$/.test(s) &&
+    !s.startsWith('.') &&
+    !s.endsWith('.') &&
+    !s.includes('..') &&
+    labelSkeleton(s).length > 0
+  );
+}
+
+export function normalizeOrgName(org) {
+  if (typeof org !== 'string') throw new Error('Organization name must be a string');
+  const trimmed = org.trim().toLowerCase();
+  if (!isValidLabel(trimmed)) {
+    throw new Error('Invalid organization name');
+  }
+  if (trimmed.includes('.')) {
+    const parts = trimmed.split('.');
+    if (parts.length < 2 || parts.some((seg) => !isValidLabel(seg))) {
+      throw new Error('Invalid domain organization name');
+    }
+  }
+  return trimmed;
+}
+
+export function normalizeAddress(raw) {
+  if (typeof raw !== 'string') throw new Error('Address must be a string');
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed.startsWith('p:') && !trimmed.startsWith('o:')) {
+    throw new Error('Address must start with p: or o:');
+  }
+  if (trimmed.length < 3 || trimmed.length > 160) {
+    throw new Error('Invalid address length');
+  }
+  if (trimmed.startsWith('p:')) {
+    const rest = trimmed.slice(2);
+    const hashIdx = rest.indexOf('#');
+    if (hashIdx >= 0) {
+      if (rest.indexOf('#', hashIdx + 1) >= 0) {
+        throw new Error('Invalid p: address tag delimiter');
+      }
+      const alias = rest.slice(0, hashIdx);
+      const tag = rest.slice(hashIdx + 1);
+      if (!isValidLabel(alias) || !/^[a-z0-9]{4,16}$/.test(tag)) {
+        throw new Error('Invalid p: address alias or tag');
+      }
+    } else if (!isValidLabel(rest)) {
+      throw new Error('Invalid p: address handle');
+    }
+    return trimmed;
+  }
+  const rest = trimmed.slice(2);
+  const atIdx = rest.indexOf('@');
+  if (atIdx <= 0 || rest.indexOf('@', atIdx + 1) >= 0) {
+    throw new Error('o: address must have exact handle@org structure');
+  }
+  const handle = rest.slice(0, atIdx);
+  const org = rest.slice(atIdx + 1);
+  if (!isValidLabel(handle)) {
+    throw new Error('Invalid o: address handle');
+  }
+  normalizeOrgName(org);
+  return trimmed;
 }
 
 export function confusableAddressSkeleton(rawAddr) {
@@ -152,8 +235,13 @@ export function verifyPrekeyRecord(rec, expectedMailboxTagHex, ownerEd25519PkHex
   if (xPk.length !== 32 || mlPk.length !== 1184) {
     throw new Error('Invalid prekey public key length');
   }
-  const canon = `FSMP-PREKEY-v1|${expectedMailboxTagHex.toLowerCase()}|${rec.prekeyId}|${rec.kind}|${bytesToHex(xPk)}|${bytesToHex(mlPk)}|${rec.expiresAtMs}`;
-  if (!ed25519.verify(hexToBytes(rec.sigHex), blake3(utf8(canon)), hexToBytes(ownerEd25519PkHex))) {
+  const ownerPk = hexToBytes(ownerEd25519PkHex);
+  const normTag = String(expectedMailboxTagHex || '').trim().toLowerCase();
+  if (deriveMailboxTagHex(ownerPk) !== normTag) {
+    throw new Error('mailboxTagHex does not match owner Ed25519 public key');
+  }
+  const canon = `FSMP-PREKEY-v1|${normTag}|${rec.prekeyId}|${rec.kind}|${bytesToHex(xPk)}|${bytesToHex(mlPk)}|${rec.expiresAtMs}`;
+  if (!verifyEd25519Strict(hexToBytes(rec.sigHex), blake3(utf8(canon)), ownerPk)) {
     throw new Error('Invalid prekey Ed25519 signature');
   }
   return { x25519Pk: xPk, mlkemEk: mlPk };
@@ -263,7 +351,11 @@ export function verifyClaimAndProof(claim, claimHashHex, proof, requiredPowBits 
   if (bytesToHex(hash) !== claimHashHex.toLowerCase()) {
     throw new Error('Claim hash mismatch');
   }
-  if (!ed25519.verify(hexToBytes(claim.sigHex), hash, hexToBytes(claim.ed25519PkHex))) {
+  const edPk = hexToBytes(claim.ed25519PkHex);
+  if (String(claim.mailboxTagHex || '').trim().toLowerCase() !== deriveMailboxTagHex(edPk)) {
+    throw new Error('Claim mailboxTagHex does not match Ed25519 public key');
+  }
+  if (!verifyEd25519Strict(hexToBytes(claim.sigHex), hash, edPk)) {
     throw new Error('Invalid claim Ed25519 signature');
   }
   const addrHash = addressHash(claim.address);
@@ -446,7 +538,7 @@ export function verifyDeliveryReceipt(receipt) {
     pk,
     receipt.deliveredAtUtc,
   );
-  if (!ed25519.verify(sig, digest, pk)) {
+  if (!verifyEd25519Strict(sig, digest, pk)) {
     throw new Error('Delivery receipt Ed25519 verification failed');
   }
   return true;
@@ -513,7 +605,9 @@ export function sealEnvelopeFrame({
     deliveryReceipt,
     identityAttestation,
     complianceAudited: isModelB,
-    complianceNotice: isModelB ? `Model B Legal Continuity Active (${recipientClaim.policyTag})` : null,
+    complianceNotice: isModelB
+      ? `Model B Legal Continuity Active (${recipientClaim.policyTag.split(':').slice(0, 2).join(':')})`
+      : null,
   };
 
   const recipX = hexToBytes(recipientPrekey?.x25519PkHex ?? recipientClaim.x25519PkHex);
@@ -580,16 +674,6 @@ export function sealEnvelopeFrame({
   new DataView(plaintext.buffer).setUint16(1, jsonBytes.length, false);
   plaintext.set(jsonBytes, 3);
 
-  const headerAad = frame.subarray(0, HEADER_AAD_LEN);
-  const ciphertext = xchacha20poly1305(contentKey, contentNonce, headerAad).encrypt(plaintext);
-
-  frame.set(ephemPk, 80);
-  frame.set(mlkemCt, 112);
-  frame.set(keyNonce, 1200);
-  frame.set(wrappedKey, 1224);
-  frame.set(contentNonce, 1272);
-  frame.set(ciphertext, 1296);
-
   if (escrow) {
     const esc = xwingEncapsulate(escrow.exPk, escrow.emPk);
     const eNonce = randomBytes(24);
@@ -599,6 +683,18 @@ export function sealEnvelopeFrame({
     frame.set(eNonce, 4024);
     frame.set(eWrapped, 4048);
   }
+
+  const headerAad = escrow
+    ? concatBytes([frame.subarray(0, HEADER_AAD_LEN), blake3(frame.subarray(2904, FRAME_SIZE))])
+    : frame.subarray(0, HEADER_AAD_LEN);
+  const ciphertext = xchacha20poly1305(contentKey, contentNonce, headerAad).encrypt(plaintext);
+
+  frame.set(ephemPk, 80);
+  frame.set(mlkemCt, 112);
+  frame.set(keyNonce, 1200);
+  frame.set(wrappedKey, 1224);
+  frame.set(contentNonce, 1272);
+  frame.set(ciphertext, 1296);
 
   if (!blindPass && stampPowBits > 0) {
     const payloadDigest = blake3(frame.subarray(HEADER_SIZE));
@@ -661,10 +757,13 @@ export function openAsymmetricFrame(frame, recipientIdentity, extraPrekeys = [])
   }
 
   let plaintext;
+  let isModelBWire = false;
   try {
     plaintext = xchacha20poly1305(contentKey, contentNonce, headerAad).decrypt(frame.subarray(1296, 4096));
   } catch {
-    plaintext = xchacha20poly1305(contentKey, contentNonce, headerAad).decrypt(frame.subarray(1296, 2904));
+    isModelBWire = true;
+    const modelBAad = concatBytes([headerAad, blake3(frame.subarray(2904, FRAME_SIZE))]);
+    plaintext = xchacha20poly1305(contentKey, contentNonce, modelBAad).decrypt(frame.subarray(1296, 2904));
   }
 
   const kind = plaintext[0];
@@ -676,6 +775,9 @@ export function openAsymmetricFrame(frame, recipientIdentity, extraPrekeys = [])
     throw new Error('Truncated inner FSMP02 envelope');
   }
   const wireEnv = JSON.parse(decoder.decode(plaintext.subarray(3, 3 + jsonLen)));
+  if (Boolean(wireEnv?.content?.complianceAudited) !== isModelBWire) {
+    throw new Error('Model A/B wire escrow mode mismatches complianceAudited flag');
+  }
 
   const digest = computeContentDigest(wireEnv.content);
   const proofBytes = hexToBytes(wireEnv.authProofHex);
@@ -691,7 +793,7 @@ export function openAsymmetricFrame(frame, recipientIdentity, extraPrekeys = [])
     verified = constantTimeEq(expected, proofBytes);
   } else if (wireEnv.authMode === 'SignedNonRepudiable' || wireEnv.authMode === 'SignedPecGrade') {
     const senderPk = hexToBytes(wireEnv.content.senderEd25519PkHex);
-    verified = ed25519.verify(proofBytes, digest, senderPk);
+    verified = verifyEd25519Strict(proofBytes, digest, senderPk);
   } else {
     throw new Error(`Unsupported envelope authMode: ${wireEnv.authMode}`);
   }
@@ -741,11 +843,17 @@ function gfInv(a) {
 }
 
 export function splitSecret(secret, threshold, total) {
+  if (!(secret instanceof Uint8Array) || secret.length === 0) {
+    throw new Error('Secret must be a non-empty byte array');
+  }
+  if (!Number.isInteger(threshold) || !Number.isInteger(total) || threshold < 2 || threshold > total || total > 255) {
+    throw new Error(`Invalid Shamir parameters (${threshold} of ${total})`);
+  }
   const commitment = blake3(concatBytes([utf8('FSMP-VSS-v1'), secret]));
   const coeffs = Array.from(secret, (b) => {
     const poly = new Uint8Array(threshold);
     poly[0] = b;
-    if (threshold > 1) poly.set(randomBytes(threshold - 1), 1);
+    poly.set(randomBytes(threshold - 1), 1);
     return poly;
   });
 
@@ -775,22 +883,48 @@ export function splitSecret(secret, threshold, total) {
 }
 
 export function recoverSecret(shares) {
-  if (!shares.length) throw new Error('No shares provided');
-  const threshold = shares[0].threshold;
+  if (!Array.isArray(shares) || shares.length === 0) {
+    throw new Error('No shares provided');
+  }
+  const threshold = Number(shares[0]?.threshold);
+  const total = Number(shares[0]?.total);
+  if (!Number.isInteger(threshold) || threshold < 2 || !Number.isInteger(total) || total < threshold) {
+    throw new Error(`Invalid share threshold ${shares[0]?.threshold}`);
+  }
   if (shares.length < threshold) throw new Error(`Need ${threshold} shares`);
   const active = shares.slice(0, threshold);
   const commitment = hexToBytes(active[0].commitmentHex);
+  const commitmentHex = bytesToHex(commitment);
   const secretLen = hexToBytes(active[0].dataHex).length;
+  if (secretLen === 0) {
+    throw new Error('Empty share data');
+  }
 
+  const seenIndices = new Set();
   const parsed = active.map((s) => {
-    const data = hexToBytes(s.dataHex);
-    const mac = blake3(
-      concatBytes([utf8('FSMP-SHARE-v1'), commitment, new Uint8Array([s.index, s.threshold]), data]),
-    );
-    if (bytesToHex(mac) !== s.shareMacHex) {
-      throw new Error(`Corrupted share #${s.index}`);
+    const idx = Number(s?.index);
+    if (!Number.isInteger(idx) || idx < 1 || idx > 255 || seenIndices.has(idx)) {
+      throw new Error(`Invalid or duplicate share index #${s?.index}`);
     }
-    return { index: s.index, data };
+    seenIndices.add(idx);
+    if (
+      Number(s?.threshold) !== threshold ||
+      Number(s?.total) !== total ||
+      String(s?.commitmentHex || '').trim().toLowerCase() !== commitmentHex
+    ) {
+      throw new Error('Mismatched Shamir share metadata or commitment');
+    }
+    const data = hexToBytes(s.dataHex);
+    if (data.length !== secretLen) {
+      throw new Error(`Mismatched share payload length on #${idx}`);
+    }
+    const mac = blake3(
+      concatBytes([utf8('FSMP-SHARE-v1'), commitment, new Uint8Array([idx, threshold]), data]),
+    );
+    if (bytesToHex(mac) !== String(s.shareMacHex || '').trim().toLowerCase()) {
+      throw new Error(`Corrupted share #${idx}`);
+    }
+    return { index: idx, data };
   });
 
   const lagrange = parsed.map((sj, j) => {
@@ -861,7 +995,7 @@ export function verifyKtSth(sth) {
     throw new Error('Empty KT tree root mismatch');
   }
   const digest = blake3(utf8(`FSMP-KT-STH-v1|${sth.treeSize}|${bytesToHex(root)}|${sth.timestampMs}`));
-  if (!ed25519.verify(hexToBytes(sth.sigHex), digest, hexToBytes(sth.relayKtPkHex))) {
+  if (!verifyEd25519Strict(hexToBytes(sth.sigHex), digest, hexToBytes(sth.relayKtPkHex))) {
     throw new Error('Invalid STH Ed25519 signature');
   }
   return root;

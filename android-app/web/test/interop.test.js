@@ -6,7 +6,9 @@ import {
   deriveIdentityFromSeed,
   deriveMnemonicTag,
   hexToBytes,
+  labelSkeleton,
   mineAndSignClaim,
+  normalizeAddress,
   openAsymmetricFrame,
   prefixBucketHex,
   randomBytes,
@@ -161,6 +163,31 @@ test('Android Core Unit: IETF X-Wing PQ, FSMP02 frames, 2-DH Deniable anti-spoof
   assert.ok(red2.fsmpOrgCert.includes(':invite2:'));
   const pre2 = issuePreconfiguredMailbox(vault, 'dave', { claimEpoch: 2, policyMode: 'model-b' });
   assert.ok(pre2.fsmpOrgCert.includes(':cert2:2:'));
+
+  // Audit v0.8.1 Phase 3: M-01 Model B AAD tamper, M-05 Shamir validation, H-04 homoglyphs, C-01 tag mismatch
+  const escrowFrame = sealEnvelopeFrame({
+    senderIdentity: alice,
+    recipientClaim: {
+      ...bobClaim,
+      policyTag: escPol.policyTag,
+    },
+    subject: 'Model B Escrowed',
+    bodyMarkdown: 'Audited body',
+    stampPowBits: 0,
+  }).frame;
+  const tamperedEscrow = new Uint8Array(escrowFrame);
+  tamperedEscrow[2905] ^= 0xff;
+  assert.throws(() => openAsymmetricFrame(tamperedEscrow, bob));
+
+  assert.throws(() => splitSecret(randomBytes(32), 1, 3));
+  const validShares = splitSecret(randomBytes(32), 2, 3);
+  assert.throws(() => recoverSecret([validShares[0], validShares[0]]));
+  assert.throws(() => recoverSecret([validShares[0], { ...validShares[1], index: 0 }]));
+
+  assert.equal(labelSkeleton('al1ce0'), labelSkeleton('allceo'));
+  assert.equal(labelSkeleton('arnanda'), labelSkeleton('amanda'));
+  assert.throws(() => normalizeAddress('o:bad@a..b'));
+  assert.throws(() => verifyClaimAndProof({ ...aliceClaim, mailboxTagHex: 'aa'.repeat(32) }, '00'.repeat(32), { siblings: [], rootHex: '00'.repeat(32) }, 0));
 });
 
 test(
