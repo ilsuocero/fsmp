@@ -635,13 +635,19 @@ fn strip_basic_html(html: &str) -> String {
     out.trim().to_string()
 }
 
+const MAX_MIME_DEPTH: usize = 16;
+
 fn walk_mime_part(
     headers: &[(String, String)],
     body_bytes: &[u8],
     plain_body: &mut Option<String>,
     html_fallback: &mut Option<String>,
     attachments: &mut Vec<OutgoingAttachment>,
+    depth: usize,
 ) {
+    if depth > MAX_MIME_DEPTH {
+        return;
+    }
     let ct_full = header_full_value(headers, "content-type").unwrap_or("text/plain");
     let mime_type = {
         let base = header_base_value(headers, "content-type");
@@ -660,7 +666,14 @@ fn walk_mime_part(
             for part_raw in split_multipart_parts(body_bytes, &boundary) {
                 let (part_hdrs_raw, part_body) = split_headers_body_bytes(part_raw);
                 let part_hdrs = unfold_headers(&String::from_utf8_lossy(part_hdrs_raw));
-                walk_mime_part(&part_hdrs, part_body, plain_body, html_fallback, attachments);
+                walk_mime_part(
+                    &part_hdrs,
+                    part_body,
+                    plain_body,
+                    html_fallback,
+                    attachments,
+                    depth + 1,
+                );
             }
             return;
         }
@@ -713,6 +726,7 @@ pub fn parse_rfc5322_full_bytes(raw_bytes: &[u8]) -> (String, String, Vec<Outgoi
         &mut plain_body,
         &mut html_fallback,
         &mut attachments,
+        0,
     );
 
     let body = plain_body.or(html_fallback).unwrap_or_default();
@@ -788,5 +802,16 @@ Content-Transfer-Encoding: base64\r\n\
         assert_eq!(atts[0].filename, "contract_final.pdf");
         assert_eq!(atts[0].mime_type, "application/pdf");
         assert_eq!(atts[0].data.as_slice(), pdf_bytes);
+    }
+
+    #[test]
+    fn stops_excessively_nested_multipart_mime_without_stack_overflow() {
+        let mut raw = "Content-Type: text/plain\r\n\r\nDeep leaf\r\n".to_string();
+        for lvl in (0..32).rev() {
+            let b = format!("B{lvl}");
+            raw = format!("Content-Type: multipart/mixed; boundary=\"{b}\"\r\n\r\n--{b}\r\n{raw}--{b}--\r\n");
+        }
+        let (_subj, body, _atts) = parse_rfc5322_full(&raw);
+        assert!(body.is_empty());
     }
 }

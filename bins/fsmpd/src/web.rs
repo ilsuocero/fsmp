@@ -4,7 +4,7 @@ use crate::registry::{
 use crate::state::{AppState, OutgoingAttachment};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
@@ -15,7 +15,7 @@ use fsmp_crdt::{CrdtMutation, DeviceRevocation, Folder, StoredMessage};
 use fsmp_identity::EnterprisePolicy;
 use fsmp_recovery::{
     export_shamir_share_kit, parse_any_shamir_share_json, recover_from_shamir_share_files,
-    SovereignShamirShareFile,
+    SovereignShamirShareFile, UsbQuestionInput,
 };
 use fsmp_wire::{
     decrypt_any_vault_or_cert, encrypt_multi_account_vault, encrypt_sovereign_cert,
@@ -191,28 +191,35 @@ fn extract_host_only(raw: &str) -> String {
     }
 }
 
-fn is_allowed_local_host(host: &str, bind_addr: &str) -> bool {
+fn is_allowed_local_host_with_flag(host: &str, bind_addr: &str, allow_lab_hosts: bool) -> bool {
     if host.is_empty() {
         return false;
     }
-    if matches!(
-        host,
-        "127.0.0.1"
-            | "localhost"
-            | "::1"
-            | "alice-pc"
-            | "alice-phone"
-            | "bob-acme"
-            | "fsmp-alice-pc"
-            | "fsmp-alice-phone"
-            | "fsmp-bob-acme"
-    ) {
+    if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    if allow_lab_hosts
+        && matches!(
+            host,
+            "alice-pc"
+                | "alice-phone"
+                | "bob-acme"
+                | "fsmp-alice-pc"
+                | "fsmp-alice-phone"
+                | "fsmp-bob-acme"
+        )
+    {
         return true;
     }
     let bind_host = extract_host_only(bind_addr);
     !bind_host.is_empty()
         && !matches!(bind_host.as_str(), "0.0.0.0" | "::" | "*")
         && host == bind_host
+}
+
+fn is_allowed_local_host(host: &str, bind_addr: &str) -> bool {
+    let allow_lab = std::env::var("FSMP_ALLOW_LAB_HOSTS").ok().as_deref() == Some("1");
+    is_allowed_local_host_with_flag(host, bind_addr, allow_lab)
 }
 
 fn extract_origin_host(origin: &str) -> Option<String> {
@@ -265,6 +272,7 @@ async fn security_middleware(
     }
 
     let path = req.uri().path();
+    let is_index_html = path == "/" || path == "/index.html";
     if path.starts_with("/api/") {
         if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
             if sfs.trim().eq_ignore_ascii_case("cross-site") {
@@ -299,7 +307,33 @@ async fn security_middleware(
         }
     }
 
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    let resp_headers = resp.headers_mut();
+    resp_headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp_headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    if is_index_html {
+        resp_headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'",
+            ),
+        );
+    }
+    resp
 }
 
 pub fn build_router(registry: Arc<AccountRegistry>) -> Router {
@@ -340,6 +374,7 @@ pub fn build_router(registry: Arc<AccountRegistry>) -> Router {
         )
         .route("/api/recovery/shamir-kit", post(post_shamir_kit))
         .route("/api/recovery/shamir-verify", post(post_shamir_verify))
+        .route("/api/recovery/usb-legacy-export", post(post_usb_legacy_export))
         .route("/api/contacts", get(get_contacts))
         .route("/api/contacts/trust", post(post_trust_contact))
         .route("/api/contacts/policy", post(post_inbound_policy))
@@ -1655,6 +1690,37 @@ async fn post_shamir_verify(
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsbLegacyExportRequest {
+    qa_list: Vec<UsbQuestionInput>,
+}
+
+#[allow(deprecated)]
+async fn post_usb_legacy_export(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<AccountQuery>,
+    headers: HeaderMap,
+    Json(req): Json<UsbLegacyExportRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let state = resolve_target_state(&registry, &q, &headers).await?;
+    let addr = state.config.address.canonical();
+    let relays = state.active_relays().await;
+    let vault = fsmp_recovery::create_personal_usb_recovery(
+        &addr,
+        &state.config.self_sync_seed,
+        relays,
+        &req.qa_list,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    Ok(Json(serde_json::to_value(vault).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?))
+}
+
 const DASHBOARD_HTML: &str = include_str!("../ui/index.html");
 const CERT_JS: &str = include_str!("../ui/fsmp-cert.js");
 
@@ -1664,8 +1730,10 @@ mod tests {
 
     #[test]
     fn host_and_origin_guards_reject_rebinding_and_external_sites() {
-        assert!(is_allowed_local_host("127.0.0.1", "127.0.0.1:7780"));
-        assert!(is_allowed_local_host("localhost", "127.0.0.1:7780"));
+        assert!(is_allowed_local_host_with_flag("127.0.0.1", "127.0.0.1:7780", false));
+        assert!(is_allowed_local_host_with_flag("localhost", "127.0.0.1:7780", false));
+        assert!(!is_allowed_local_host_with_flag("alice-pc", "127.0.0.1:7780", false));
+        assert!(is_allowed_local_host_with_flag("alice-pc", "127.0.0.1:7780", true));
         assert!(!is_allowed_local_host("evil.rebind.invalid", "127.0.0.1:7780"));
         assert_eq!(extract_host_only("127.0.0.1:7780"), "127.0.0.1");
         assert_eq!(extract_host_only("[::1]:7780"), "::1");

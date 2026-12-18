@@ -43,9 +43,179 @@ const SENTINEL_BODY_MIME: &str = "application/x.fsmp-body-markdown";
 const SENTINEL_MANIFEST_MIME: &str = "application/x.fsmp-manifest+json";
 const MAX_FANOUT_RELAYS: usize = 3;
 const MAX_KNOWN_RELAYS: usize = 16;
+const MAX_ATTACHMENT_LOCATORS: usize = 105;
+const MAX_SENTINEL_MANIFEST_BYTES: usize = 256 * 1024;
+const UNDECRYPTABLE_GRACE_MS: u64 = 300_000;
 const BLOB_UPLOAD_CONCURRENCY: usize = 6;
 const BLOB_UPLOAD_MAX_ATTEMPTS: u32 = 3;
 const FRAME_POST_MAX_ATTEMPTS: u32 = 2;
+
+fn is_valid_locator_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224
+}
+
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_non_public_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ipv4(v4);
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return is_non_public_ipv4(v4);
+            }
+            let s = v6.segments();
+            // ULA fc00::/7
+            if (s[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            // Link-local fe80::/10
+            if (s[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // NAT64 64:ff9b::/96
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                );
+                return is_non_public_ipv4(v4);
+            }
+            // 6to4 2002::/16
+            if s[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (s[1] >> 8) as u8,
+                    s[1] as u8,
+                    (s[2] >> 8) as u8,
+                    s[2] as u8,
+                );
+                return is_non_public_ipv4(v4);
+            }
+            // Teredo 2001:0000::/32 or documentation 2001:0db8::/32
+            if s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8) {
+                return true;
+            }
+            // Discard 100::/64
+            if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+struct ValidatedEndpoint {
+    clean_url: String,
+    host: String,
+    pinned_addr: Option<std::net::SocketAddr>,
+}
+
+async fn validate_remote_endpoint(
+    raw_url: &str,
+    allow_private: bool,
+    is_direct_p2p: bool,
+) -> Result<ValidatedEndpoint, String> {
+    let clean = raw_url.trim().trim_end_matches('/').to_string();
+    let parsed = reqwest::Url::parse(&clean).map_err(|_| "invalid endpoint URL".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("unsupported endpoint scheme".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("endpoint URL must not contain credentials".to_string());
+    }
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "endpoint URL missing host".to_string())?;
+    let host = host_raw.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let port = parsed.port_or_known_default().unwrap_or(0);
+    if is_direct_p2p && matches!(port, 7780 | 1143 | 1025) {
+        return Err("blocked local daemon port on direct endpoint".to_string());
+    }
+    let mut pinned_addr: Option<std::net::SocketAddr> = None;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !allow_private && is_non_public_ip(ip) {
+            return Err(format!("blocked non-public IP endpoint {host}"));
+        }
+    } else if !allow_private {
+        if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
+            return Err(format!("blocked private/local host {host}"));
+        }
+        let addrs = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
+        let mut any = false;
+        for addr in addrs {
+            any = true;
+            if is_non_public_ip(addr.ip()) {
+                return Err(format!("blocked DNS resolution to private IP for {host}"));
+            }
+            if pinned_addr.is_none() {
+                pinned_addr = Some(addr);
+            }
+        }
+        if !any {
+            return Err(format!("no addresses resolved for {host}"));
+        }
+    } else if is_direct_p2p {
+        let mut addrs = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
+        pinned_addr = Some(
+            addrs
+                .next()
+                .ok_or_else(|| format!("no addresses resolved for {host}"))?,
+        );
+    }
+    Ok(ValidatedEndpoint {
+        clean_url: clean,
+        host,
+        pinned_addr,
+    })
+}
+
+fn is_verified_same_org(
+    my_addr: &FsmpAddress,
+    my_org_root_pk_hex: Option<&str>,
+    sender_addr: &FsmpAddress,
+    sender_org_root_pk_hex: Option<&str>,
+) -> bool {
+    match (my_addr, sender_addr, my_org_root_pk_hex, sender_org_root_pk_hex) {
+        (
+            FsmpAddress::Organizational { org: my_org, .. },
+            FsmpAddress::Organizational { org: sender_org, .. },
+            Some(my_pk),
+            Some(sender_pk),
+        ) => {
+            !my_pk.trim().is_empty()
+                && my_org.eq_ignore_ascii_case(sender_org)
+                && my_pk.trim().eq_ignore_ascii_case(sender_pk.trim())
+        }
+        _ => false,
+    }
+}
 
 fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error()
@@ -111,6 +281,27 @@ pub struct PinnedRelaySth {
     pub tree_size: u64,
     pub root_hex: String,
     pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedOrgRoot {
+    pub org_root_pk_hex: String,
+    pub epoch: u64,
+    pub anchor_tier: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayOrgLookupResponse {
+    org_claim: OrgRootClaim,
+    claim_hash_hex: String,
+    #[serde(default)]
+    anchor_tier: Option<String>,
+    #[serde(default)]
+    sth: Option<SignedTreeHead>,
+    #[serde(default)]
+    kt_proof: Option<KtInclusionProof>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,6 +479,8 @@ struct PersistedSyncState {
     verified_claims: HashMap<String, CachedVerifiedClaim>,
     #[serde(default)]
     pinned_relay_sths: HashMap<String, PinnedRelaySth>,
+    #[serde(default)]
+    pinned_org_roots: HashMap<String, PinnedOrgRoot>,
     crdt: MailboxCrdtEngine,
     #[serde(default)]
     legacy_outbox: Vec<LegacyOutboxItem>,
@@ -325,10 +518,11 @@ pub struct AppState {
     pub known_relays: RwLock<Vec<String>>,
     pub verified_claims: RwLock<HashMap<String, CachedVerifiedClaim>>,
     pub pinned_relay_sths: RwLock<HashMap<String, PinnedRelaySth>>,
+    pub pinned_org_roots: RwLock<HashMap<String, PinnedOrgRoot>>,
     pub prekeys: RwLock<LocalPrekeyVault>,
     pub mail_cursors: RwLock<HashMap<String, u64>>,
     pub crdt_cursors: RwLock<HashMap<String, u64>>,
-    pub undecryptable_polls: RwLock<HashMap<(String, u64), u8>>,
+    pub undecryptable_polls: RwLock<HashMap<(String, u64), (u32, u64)>>,
     pub contact_passes: RwLock<HashMap<String, Vec<[u8; 32]>>>,
     pub issued_pass_commitments: RwLock<HashSet<String>>,
     pub inbound_policy: RwLock<String>,
@@ -340,8 +534,8 @@ pub struct AppState {
 
 impl AppState {
     pub async fn init(config: DaemonConfig) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
-        std::fs::create_dir_all(&config.data_dir)?;
-        std::fs::create_dir_all(config.data_dir.join("attachments"))?;
+        crate::registry::ensure_private_dir(&config.data_dir)?;
+        crate::registry::ensure_private_dir(&config.data_dir.join("attachments"))?;
 
         let master_sk_bytes = derive_key(b"FSMP-MASTER-SK-v1", &config.self_sync_seed);
         let master_sk = SigningKey::from_bytes(&master_sk_bytes);
@@ -440,7 +634,9 @@ impl AppState {
                 issued_at,
                 0,
             ));
-            std::fs::write(&device_path, serde_json::to_vec_pretty(&persisted_dev)?)?;
+            let dev_bytes = serde_json::to_vec_pretty(&persisted_dev)?;
+            crate::registry::write_private_file(&device_path, &dev_bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         }
         let local_grant = persisted_dev.grant.clone().unwrap();
 
@@ -455,6 +651,7 @@ impl AppState {
                 crdt_cursors_by_relay: HashMap::new(),
                 verified_claims: HashMap::new(),
                 pinned_relay_sths: HashMap::new(),
+                pinned_org_roots: HashMap::new(),
                 crdt: MailboxCrdtEngine::new(persisted_dev.device_id, now_ms),
                 legacy_outbox: Vec::new(),
                 inbound_policy: Some(config.default_inbound_policy.clone()),
@@ -501,6 +698,7 @@ impl AppState {
         }
 
         let mut client_builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(6))
             .timeout(std::time::Duration::from_secs(45));
         for res_spec in &config.relay_resolve {
@@ -542,6 +740,7 @@ impl AppState {
             known_relays: RwLock::new(initial_relays),
             verified_claims: RwLock::new(persisted_state.verified_claims),
             pinned_relay_sths: RwLock::new(persisted_state.pinned_relay_sths),
+            pinned_org_roots: RwLock::new(persisted_state.pinned_org_roots),
             prekeys: RwLock::new(prekey_vault),
             mail_cursors: RwLock::new(persisted_state.mail_cursors_by_relay),
             crdt_cursors: RwLock::new(persisted_state.crdt_cursors_by_relay),
@@ -568,6 +767,7 @@ impl AppState {
         let crdt_cursors_by_relay = self.crdt_cursors.read().await.clone();
         let verified_claims = self.verified_claims.read().await.clone();
         let pinned_relay_sths = self.pinned_relay_sths.read().await.clone();
+        let pinned_org_roots = self.pinned_org_roots.read().await.clone();
         let legacy_outbox = self.legacy_outbox.read().await.clone();
         let inbound_policy = self.inbound_policy.read().await.clone();
         let issued_pass_commitments = self.issued_pass_commitments.read().await.clone();
@@ -591,17 +791,15 @@ impl AppState {
             crdt_cursors_by_relay,
             verified_claims,
             pinned_relay_sths,
+            pinned_org_roots,
             crdt,
             legacy_outbox,
             inbound_policy: Some(inbound_policy),
             issued_pass_commitments,
         };
         if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-            let tmp = self.config.data_dir.join("mailbox.json.tmp");
             let dst = self.config.data_dir.join("mailbox.json");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(tmp, dst);
-            }
+            let _ = crate::registry::write_private_file(&dst, &bytes);
         }
     }
 
@@ -754,6 +952,8 @@ impl AppState {
 
     pub async fn refresh_peers(&self) {
         let current = self.active_relays().await;
+        let allow_private =
+            std::env::var("FSMP_ALLOW_PRIVATE_PEERS").ok().as_deref() == Some("1");
         let mut discovered: Vec<String> = Vec::new();
         for relay in &current {
             let url = format!("{relay}/api/v1/peers");
@@ -761,12 +961,12 @@ impl AppState {
                 if resp.status().is_success() {
                     if let Ok(body) = resp.json::<RelayPeersResponse>().await {
                         for p in body.peers {
-                            let clean = p.trim().trim_end_matches('/').to_string();
-                            if (clean.starts_with("http://") || clean.starts_with("https://"))
-                                && !clean.contains("127.0.0.1")
-                                && !discovered.contains(&clean)
+                            if let Ok(ep) =
+                                validate_remote_endpoint(&p, allow_private, false).await
                             {
-                                discovered.push(clean);
+                                if !discovered.contains(&ep.clean_url) {
+                                    discovered.push(ep.clean_url);
+                                }
                             }
                         }
                     }
@@ -866,16 +1066,8 @@ impl AppState {
 
     fn persist_prekeys_vault(&self, vault: &LocalPrekeyVault) {
         let dst = self.config.data_dir.join("prekeys.json");
-        let tmp = self.config.data_dir.join("prekeys.json.tmp");
         if let Ok(bytes) = serde_json::to_vec_pretty(vault) {
-            if std::fs::write(&tmp, bytes).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                }
-                let _ = std::fs::rename(&tmp, &dst);
-            }
+            let _ = crate::registry::write_private_file(&dst, &bytes);
         }
     }
 
@@ -1151,6 +1343,100 @@ impl AppState {
         None
     }
 
+    async fn verify_and_pin_org_root(
+        &self,
+        relay: &str,
+        org: &str,
+    ) -> Result<OrgRootClaim, String> {
+        let clean_org = org.trim().to_ascii_lowercase();
+        let url = format!("{relay}/api/v1/ledger/org/{clean_org}");
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("org lookup failed ({relay}/{clean_org}): {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "org lookup ({clean_org}) returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let body: RelayOrgLookupResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid org lookup json ({clean_org}): {e}"))?;
+        let sth = body
+            .sth
+            .as_ref()
+            .ok_or_else(|| format!("SECURITY: relay {relay} omitted KT STH on org lookup"))?;
+        self.verify_and_pin_relay_sth(relay, sth).await?;
+        let ktp = body
+            .kt_proof
+            .as_ref()
+            .ok_or_else(|| format!("SECURITY: relay {relay} omitted KT proof for org:{clean_org}"))?;
+        if !body.org_claim.org.eq_ignore_ascii_case(&clean_org) {
+            return Err(format!("org claim name mismatch for {clean_org}"));
+        }
+        let min_pow = self.effective_claim_pow_bits().await + 2;
+        let computed_org_hash = body
+            .org_claim
+            .verify(min_pow)
+            .map_err(|e| format!("org claim verification failed for {clean_org}: {e}"))?;
+        if !hex::encode(computed_org_hash).eq_ignore_ascii_case(&body.claim_hash_hex) {
+            return Err(format!("org claim hash mismatch for {clean_org}"));
+        }
+        verify_kt_inclusion_proof(ktp, sth)
+            .map_err(|e| format!("org KT inclusion proof invalid for {clean_org}: {e}"))?;
+        if ktp.entry.subject != format!("org:{clean_org}")
+            || !ktp
+                .entry
+                .claim_hash_hex
+                .eq_ignore_ascii_case(&body.claim_hash_hex)
+            || !ktp
+                .entry
+                .pk_hex
+                .eq_ignore_ascii_case(&body.org_claim.org_root_pk_hex)
+            || ktp.entry.epoch != body.org_claim.epoch
+        {
+            return Err(format!("org KT entry metadata mismatch for {clean_org}"));
+        }
+
+        let tier = body
+            .anchor_tier
+            .clone()
+            .unwrap_or_else(|| "sovereign-pow".to_string());
+        let pk_lower = body.org_claim.org_root_pk_hex.to_ascii_lowercase();
+        {
+            let mut pins = self.pinned_org_roots.write().await;
+            if let Some(existing) = pins.get(&clean_org) {
+                if existing.org_root_pk_hex != pk_lower {
+                    let dns_upgrade =
+                        tier == "dns-verified" && existing.anchor_tier != "dns-verified";
+                    if !dns_upgrade {
+                        return Err(format!(
+                            "SECURITY: pinned org root key changed for {clean_org}"
+                        ));
+                    }
+                } else if body.org_claim.epoch < existing.epoch {
+                    return Err(format!(
+                        "SECURITY: org root epoch rollback rejected for {clean_org}"
+                    ));
+                }
+            }
+            pins.insert(
+                clean_org,
+                PinnedOrgRoot {
+                    org_root_pk_hex: pk_lower,
+                    epoch: body.org_claim.epoch,
+                    anchor_tier: tier,
+                },
+            );
+        }
+        self.persist_state().await;
+        Ok(body.org_claim)
+    }
+
     /// Resolves a recipient using 16-bit prefix-bucket k-anonymity + Merkle inclusion proof check
     /// + KT STH consistency pinning + Client-side Key Pinning cache across all known relays.
     pub async fn resolve_k_anon(
@@ -1161,9 +1447,11 @@ impl AppState {
         let canonical = target.canonical();
         let relays = self.active_relays().await;
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let min_pow_bits = self.effective_claim_pow_bits().await.min(self.config.claim_pow_bits);
 
         let mut any_relay_responded = false;
         let mut last_err = String::from("no relays configured");
+        let mut verification_err: Option<String> = None;
 
         for relay in relays {
             let url = format!("{relay}/api/v1/ledger/bucket/{prefix}");
@@ -1185,51 +1473,112 @@ impl AppState {
                     continue;
                 }
             };
-            if let Some(ref sth) = bucket.sth {
-                if let Err(e) = self.verify_and_pin_relay_sth(&relay, sth).await {
-                    last_err = e;
-                    continue;
-                }
+            let Some(ref sth) = bucket.sth else {
+                last_err = format!("SECURITY: relay {relay} omitted mandatory KT STH");
+                warn!("{last_err}");
+                continue;
+            };
+            if let Err(e) = self.verify_and_pin_relay_sth(&relay, sth).await {
+                last_err = e;
+                continue;
             }
             any_relay_responded = true;
 
             let mut target_claim: Option<NameClaim> = None;
+            let mut verified_candidates: Vec<NameClaim> = Vec::new();
+            for entry in bucket.entries {
+                let Ok(computed_hash) = entry.claim.verify_at(min_pow_bits, Some(now_ms)) else {
+                    continue;
+                };
+                if !hex::encode(computed_hash).eq_ignore_ascii_case(&entry.claim_hash_hex) {
+                    continue;
+                }
+                if entry.claim.address.starts_with("o:")
+                    && (entry.claim.org_root_pk_hex.is_none()
+                        || entry.claim.org_cert_sig_hex.is_none())
+                {
+                    continue;
+                }
+                if verify_merkle_proof(&entry.claim.address, &entry.claim_hash_hex, &entry.proof)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Some(ref ktp) = entry.kt_proof else {
+                    continue;
+                };
+                if verify_kt_inclusion_proof(ktp, sth).is_err()
+                    || ktp.entry.subject != entry.claim.address
+                    || !ktp
+                        .entry
+                        .claim_hash_hex
+                        .eq_ignore_ascii_case(&entry.claim_hash_hex)
+                    || !ktp
+                        .entry
+                        .pk_hex
+                        .eq_ignore_ascii_case(&entry.claim.ed25519_pk_hex)
+                    || ktp.entry.epoch != entry.claim.epoch
+                {
+                    continue;
+                }
+
+                if entry.claim.address == canonical {
+                    target_claim = Some(entry.claim.clone());
+                }
+                if !entry.claim.address.starts_with("o:") || entry.claim.address == canonical {
+                    verified_candidates.push(entry.claim);
+                }
+            }
+
+            if let Some(ref claim) = target_claim {
+                if let FsmpAddress::Organizational { org, .. } = target {
+                    let org_claim = match self.verify_and_pin_org_root(&relay, org).await {
+                        Ok(oc) => oc,
+                        Err(e) => {
+                            last_err = e;
+                            verification_err = Some(last_err.clone());
+                            continue;
+                        }
+                    };
+                    if !claim
+                        .org_root_pk_hex
+                        .as_deref()
+                        .is_some_and(|pk| pk.eq_ignore_ascii_case(&org_claim.org_root_pk_hex))
+                    {
+                        last_err = format!(
+                            "SECURITY: claim {} orgRootPkHex does not match verified org {org}",
+                            claim.address
+                        );
+                        warn!("{last_err}");
+                        verification_err = Some(last_err.clone());
+                        continue;
+                    }
+                    if org_claim.default_policy_tag.starts_with("model-b:")
+                        && claim.policy_tag != org_claim.default_policy_tag
+                    {
+                        last_err = format!(
+                            "SECURITY: claim {} stripped mandatory org Model B policy",
+                            claim.address
+                        );
+                        warn!("{last_err}");
+                        verification_err = Some(last_err.clone());
+                        continue;
+                    }
+                }
+            }
+
             let mut cache_updated = false;
             {
                 let mut cache = self.verified_claims.write().await;
-                for entry in bucket.entries {
-                    if entry.claim.verify(self.config.claim_pow_bits).is_err() {
-                        continue;
-                    }
-                    if entry.claim.address.starts_with("o:")
-                        && (entry.claim.org_root_pk_hex.is_none()
-                            || entry.claim.org_cert_sig_hex.is_none())
-                    {
-                        continue;
-                    }
-                    if verify_merkle_proof(&entry.claim.address, &entry.claim_hash_hex, &entry.proof)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    if let (Some(ref sth), Some(ref ktp)) = (&bucket.sth, &entry.kt_proof) {
-                        if verify_kt_inclusion_proof(ktp, sth).is_err()
-                            || !ktp
-                                .entry
-                                .claim_hash_hex
-                                .eq_ignore_ascii_case(&entry.claim_hash_hex)
-                        {
-                            continue;
-                        }
-                    }
-                    if let Some(existing) = cache.get(&entry.claim.address) {
-                        if existing.claim.ed25519_pk_hex != entry.claim.ed25519_pk_hex {
-                            let valid_org_rotation = entry.claim.address.starts_with("o:")
-                                && entry.claim.epoch > existing.claim.epoch
+                for c in verified_candidates {
+                    if let Some(existing) = cache.get(&c.address) {
+                        if existing.claim.ed25519_pk_hex != c.ed25519_pk_hex {
+                            let valid_org_rotation = c.address.starts_with("o:")
+                                && c.epoch > existing.claim.epoch
                                 && existing.claim.org_root_pk_hex.is_some()
-                                && existing.claim.org_root_pk_hex == entry.claim.org_root_pk_hex;
+                                && existing.claim.org_root_pk_hex == c.org_root_pk_hex;
                             if !valid_org_rotation {
-                                if entry.claim.address == canonical {
+                                if c.address == canonical {
                                     return Err(format!(
                                         "key-pinning mismatch for {canonical}: relay returned differing Ed25519 public key"
                                     ));
@@ -1237,11 +1586,11 @@ impl AppState {
                                 continue;
                             }
                         }
-                        if entry.claim.epoch >= existing.claim.epoch {
+                        if c.epoch >= existing.claim.epoch {
                             cache.insert(
-                                entry.claim.address.clone(),
+                                c.address.clone(),
                                 CachedVerifiedClaim {
-                                    claim: entry.claim.clone(),
+                                    claim: c,
                                     verified_at_ms: now_ms,
                                 },
                             );
@@ -1249,17 +1598,13 @@ impl AppState {
                         }
                     } else {
                         cache.insert(
-                            entry.claim.address.clone(),
+                            c.address.clone(),
                             CachedVerifiedClaim {
-                                claim: entry.claim.clone(),
+                                claim: c,
                                 verified_at_ms: now_ms,
                             },
                         );
                         cache_updated = true;
-                    }
-
-                    if entry.claim.address == canonical {
-                        target_claim = Some(entry.claim);
                     }
                 }
             }
@@ -1286,6 +1631,10 @@ impl AppState {
             return Err(last_err);
         }
 
+        if let Some(err) = verification_err {
+            return Err(err);
+        }
+
         Err(format!("address {canonical} not found in ledger"))
     }
 
@@ -1308,9 +1657,8 @@ impl AppState {
         let mut out = Vec::with_capacity(24 + ct.len());
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
-        let tmp = path.with_extension("enc.tmp");
-        std::fs::write(&tmp, out).map_err(|e| format!("write attachment cache failed: {e}"))?;
-        std::fs::rename(tmp, path).map_err(|e| format!("rename attachment cache failed: {e}"))?;
+        crate::registry::write_private_file(&path, &out)
+            .map_err(|e| format!("write attachment cache failed: {e}"))?;
         Ok(())
     }
 
@@ -1327,13 +1675,26 @@ impl AppState {
     }
 
     pub async fn fetch_blob_chunks_any_relay(&self, locators: &[String]) -> Result<Vec<Vec<u8>>, String> {
+        if locators.len() > MAX_ATTACHMENT_LOCATORS {
+            return Err(format!(
+                "locator count {} exceeds max {MAX_ATTACHMENT_LOCATORS}",
+                locators.len()
+            ));
+        }
         let relays = self.active_relays().await;
         let mut chunks = Vec::with_capacity(locators.len());
-        for loc in locators {
+        for raw_loc in locators {
+            let loc = raw_loc.trim().to_ascii_lowercase();
+            if !is_valid_locator_hex(&loc) {
+                return Err(format!("invalid blob locator format: {raw_loc}"));
+            }
             let local_p2p = self.config.p2p_blobs_dir.join(format!("{loc}.bin"));
             if let Ok(bytes) = std::fs::read(&local_p2p) {
-                chunks.push(bytes);
-                continue;
+                if hex::encode(blake3_hash(&bytes)) == loc {
+                    chunks.push(bytes);
+                    continue;
+                }
+                warn!("SECURITY: P2P blob {loc} failed BLAKE3 integrity check; ignoring");
             }
             let mut got: Option<Vec<u8>> = None;
             for relay in &relays {
@@ -1341,21 +1702,32 @@ impl AppState {
                 if let Ok(r) = self.http.get(&url).send().await {
                     if r.status().is_success() {
                         if let Ok(bytes) = r.bytes().await {
-                            got = Some(bytes.to_vec());
-                            break;
+                            let vec_bytes = bytes.to_vec();
+                            if hex::encode(blake3_hash(&vec_bytes)) == loc {
+                                got = Some(vec_bytes);
+                                break;
+                            }
+                            warn!(
+                                "SECURITY: Relay {relay} returned blob {loc} with mismatched BLAKE3 hash"
+                            );
                         }
                     }
                 }
             }
             match got {
                 Some(c) => chunks.push(c),
-                None => return Err(format!("blob locator {loc} unavailable on relays")),
+                None => return Err(format!("blob locator {loc} unavailable or invalid hash on relays")),
             }
         }
         Ok(chunks)
     }
 
     pub async fn load_attachment_bytes(&self, meta: &StoredAttachmentMeta) -> Result<Vec<u8>, String> {
+        if meta.locators.len() > MAX_ATTACHMENT_LOCATORS {
+            return Err(format!(
+                "attachment locators exceed max {MAX_ATTACHMENT_LOCATORS}"
+            ));
+        }
         if let Some(cached) = self.read_local_attachment(&meta.k_blob) {
             if meta.plaintext_blake3 == [0u8; 32] || blake3_hash(&cached) == meta.plaintext_blake3 {
                 return Ok(cached);
@@ -1572,6 +1944,7 @@ impl AppState {
 
     async fn upload_blob_chunks_to_base_url(
         &self,
+        http_client: &reqwest::Client,
         base_url: &str,
         chunks: &[([u8; 32], Vec<u8>)],
         direct_p2p: bool,
@@ -1589,7 +1962,7 @@ impl AppState {
 
         let stamp_pow_bits = self.effective_stamp_pow_bits().await;
         for (loc, chunk) in chunks.iter() {
-            let http = self.http.clone();
+            let http = http_client.clone();
             let ep = endpoint.clone();
             let nonce = mine_blob_stamp(loc, stamp_pow_bits);
             let data = chunk.clone();
@@ -1645,12 +2018,13 @@ impl AppState {
 
     async fn post_frame_single_url(
         &self,
+        http_client: &reqwest::Client,
         url: &str,
         frame: &[u8; FRAME_SIZE],
         fallback: Option<&[u8; FRAME_SIZE]>,
     ) -> Result<(reqwest::StatusCode, String), String> {
         let send_one = |f: &[u8; FRAME_SIZE]| {
-            self.http
+            http_client
                 .post(url)
                 .header("Content-Type", "application/octet-stream")
                 .body(f.to_vec())
@@ -1708,35 +2082,60 @@ impl AppState {
         }
 
         if let Some(ref direct_ep) = direct_endpoint {
-            let ep_clean = direct_ep.trim_end_matches('/');
-            if self
-                .upload_blob_chunks_to_base_url(ep_clean, chunks, true)
-                .await
-                .is_ok()
-                && self
-                    .post_frame_single_url(
-                        &format!("{ep_clean}/fsmp/v1/direct-frame"),
-                        frame,
-                        fallback_frame_without_pass,
-                    )
-                    .await
-                    .is_ok()
-            {
-                return Ok("direct-p2p".to_string());
+            let allow_private =
+                std::env::var("FSMP_ALLOW_PRIVATE_PEERS").ok().as_deref() == Some("1");
+            if let Ok(ep) = validate_remote_endpoint(direct_ep, allow_private, true).await {
+                let p2p_http = match ep.pinned_addr {
+                    Some(addr) => reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(std::time::Duration::from_secs(6))
+                        .timeout(std::time::Duration::from_secs(45))
+                        .resolve(&ep.host, addr)
+                        .build()
+                        .ok(),
+                    None => Some(self.http.clone()),
+                };
+                if let Some(client) = p2p_http {
+                    if self
+                        .upload_blob_chunks_to_base_url(&client, &ep.clean_url, chunks, true)
+                        .await
+                        .is_ok()
+                        && self
+                            .post_frame_single_url(
+                                &client,
+                                &format!("{}/fsmp/v1/direct-frame", ep.clean_url),
+                                frame,
+                                fallback_frame_without_pass,
+                            )
+                            .await
+                            .is_ok()
+                    {
+                        return Ok("direct-p2p".to_string());
+                    }
+                }
+                warn!(
+                    "Direct P2P delivery to {} unavailable; falling back to single relay",
+                    ep.clean_url
+                );
+            } else {
+                warn!("SECURITY: Blocked unsafe direct P2P endpoint {direct_ep}");
             }
-            warn!("Direct P2P delivery to {ep_clean} unavailable; falling back to single relay");
         }
 
         let mut ordered = live_relays;
         ordered.extend(other_relays);
         let mut last_err = String::from("no relays available");
         for relay in ordered {
-            if let Err(e) = self.upload_blob_chunks_to_base_url(&relay, chunks, false).await {
+            if let Err(e) = self
+                .upload_blob_chunks_to_base_url(&self.http, &relay, chunks, false)
+                .await
+            {
                 last_err = e;
                 continue;
             }
             match self
                 .post_frame_single_url(
+                    &self.http,
                     &format!("{relay}/api/v1/relay/frame"),
                     frame,
                     fallback_frame_without_pass,
@@ -2480,27 +2879,53 @@ impl AppState {
             if let Some(receipt) = authed.content.delivery_receipt {
                 if receipt.recipient_address == sender_addr.canonical()
                     && receipt.recipient_ed25519_pk == authed.content.sender_ed25519_pk
+                    && !receipt.msg_id.is_empty()
+                    && receipt.msg_id.len() <= 128
                 {
-                    let _ = self
-                        .apply_and_broadcast_mutation(CrdtMutation::RecordDeliveryReceipt {
-                            msg_id: receipt.msg_id.clone(),
-                            receipt,
-                        })
-                        .await;
-                    return Ok(IngestOutcome::IngestedNew);
+                    self.poll_crdt_queue().await;
+                    let admit_receipt = {
+                        let crdt = self.crdt.read().await;
+                        if crdt.shredded_ids.contains(&receipt.msg_id) {
+                            false
+                        } else if let Some(m) = crdt.messages.get(&receipt.msg_id) {
+                            m.folder == Folder::Sent
+                                && m.to
+                                    .split(',')
+                                    .any(|a| a.trim().eq_ignore_ascii_case(&sender_addr.canonical()))
+                                && m.content_digest_hex
+                                    .as_deref()
+                                    .is_some_and(|d| d.eq_ignore_ascii_case(&receipt.content_digest_hex))
+                        } else {
+                            true
+                        }
+                    };
+                    if admit_receipt {
+                        let _ = self
+                            .apply_and_broadcast_mutation(CrdtMutation::RecordDeliveryReceipt {
+                                msg_id: receipt.msg_id.clone(),
+                                receipt,
+                            })
+                            .await;
+                        return Ok(IngestOutcome::IngestedNew);
+                    }
+                    warn!(
+                        "SECURITY: Dropped spoofed/mismatched delivery receipt for msg_id {} from {}",
+                        receipt.msg_id,
+                        sender_addr
+                    );
                 }
             }
             return Ok(IngestOutcome::HandledNoOp);
         }
 
-        // Anti-Spam Screening: same-org, trusted allowlist, or registered Blind Contact Pass -> Inbox
-        let is_same_org = match (&self.config.address, &sender_addr) {
-            (
-                FsmpAddress::Organizational { org: my_org, .. },
-                FsmpAddress::Organizational { org: sender_org, .. },
-            ) => my_org == sender_org,
-            _ => false,
-        };
+        // Anti-Spam Screening: same-org (with matching org_root_pk_hex), trusted allowlist, or registered Blind Contact Pass -> Inbox
+        let my_org_root_pk = self.own_org_root_pk_hex().await;
+        let is_same_org = is_verified_same_org(
+            &self.config.address,
+            my_org_root_pk.as_deref(),
+            &sender_addr,
+            sender_claim.org_root_pk_hex.as_deref(),
+        );
         let is_trusted = self
             .crdt
             .read()
@@ -2538,24 +2963,36 @@ impl AppState {
             .position(|a| a.mime_type == SENTINEL_MANIFEST_MIME)
         {
             let mp = raw_pointers.remove(manifest_idx);
-            if let Ok(chunks) = self.fetch_blob_chunks_any_relay(&mp.locators).await {
-                if let Ok(plain) = fsmp_wire::decrypt_blob_chunks(&mp.k_blob, &chunks) {
-                    let digest_ok = mp.plaintext_blake3 == [0u8; 32]
-                        || blake3_hash(&plain) == mp.plaintext_blake3;
-                    if digest_ok {
-                        if let Ok(manifest) = serde_json::from_slice::<OverflowManifest>(&plain) {
-                            body_text = manifest.body_markdown;
-                            raw_pointers = manifest.attachments;
-                        }
-                    } else {
-                        warn!("SECURITY: Dropped overflow manifest with BLAKE3 digest mismatch");
-                    }
-                }
+            if mp.plaintext_blake3 == [0u8; 32] || mp.locators.len() > MAX_ATTACHMENT_LOCATORS {
+                warn!("SECURITY: Dropped inbound overflow manifest missing BLAKE3 digest or exceeding locator limit");
+                return Ok(IngestOutcome::HandledNoOp);
             }
+            let Ok(chunks) = self.fetch_blob_chunks_any_relay(&mp.locators).await else {
+                warn!("SECURITY: Failed fetching inbound overflow manifest blobs");
+                return Ok(IngestOutcome::HandledNoOp);
+            };
+            let Ok(plain) = fsmp_wire::decrypt_blob_chunks(&mp.k_blob, &chunks) else {
+                warn!("SECURITY: Failed decrypting inbound overflow manifest");
+                return Ok(IngestOutcome::HandledNoOp);
+            };
+            if plain.len() > MAX_SENTINEL_MANIFEST_BYTES || blake3_hash(&plain) != mp.plaintext_blake3 {
+                warn!("SECURITY: Dropped overflow manifest with invalid size or BLAKE3 digest mismatch");
+                return Ok(IngestOutcome::HandledNoOp);
+            }
+            let Ok(manifest) = serde_json::from_slice::<OverflowManifest>(&plain) else {
+                warn!("SECURITY: Dropped malformed overflow manifest JSON");
+                return Ok(IngestOutcome::HandledNoOp);
+            };
+            body_text = manifest.body_markdown;
+            raw_pointers = manifest.attachments;
         }
 
         let mut stored_attachments = Vec::new();
         for att in &raw_pointers {
+            if att.plaintext_blake3 == [0u8; 32] || att.locators.len() > MAX_ATTACHMENT_LOCATORS {
+                warn!("SECURITY: Dropped inbound attachment pointer missing BLAKE3 digest or exceeding locator limit");
+                return Ok(IngestOutcome::HandledNoOp);
+            }
             let is_sentinel_body = att.mime_type == SENTINEL_BODY_MIME
                 || (body_text.is_empty()
                     && att.filename == "body.md"
@@ -2564,7 +3001,12 @@ impl AppState {
             if is_sentinel_body {
                 if let Ok(chunks) = self.fetch_blob_chunks_any_relay(&att.locators).await {
                     if let Ok(plain) = fsmp_wire::decrypt_blob_chunks(&att.k_blob, &chunks) {
-                        body_text = String::from_utf8_lossy(&plain).to_string();
+                        if blake3_hash(&plain) == att.plaintext_blake3 {
+                            body_text = String::from_utf8_lossy(&plain).to_string();
+                        } else {
+                            warn!("SECURITY: Dropped sentinel body with BLAKE3 digest mismatch");
+                            return Ok(IngestOutcome::HandledNoOp);
+                        }
                     }
                 }
             } else {
@@ -2858,10 +3300,11 @@ impl AppState {
                     }
                     Ok(IngestOutcome::Undecryptable) | Err(_) => {
                         if let Some(s) = f.seq {
+                            let now_poll_ms = Utc::now().timestamp_millis().max(0) as u64;
                             let mut polls = self.undecryptable_polls.write().await;
-                            let count = polls.entry((relay.clone(), s)).or_insert(0);
-                            *count = count.saturating_add(1);
-                            if *count >= 3 {
+                            let entry = polls.entry((relay.clone(), s)).or_insert((0, now_poll_ms));
+                            entry.0 = entry.0.saturating_add(1);
+                            if entry.0 >= 3 && now_poll_ms.saturating_sub(entry.1) >= UNDECRYPTABLE_GRACE_MS {
                                 polls.remove(&(relay.clone(), s));
                                 ack_seqs.push(s);
                                 if !blocked {
@@ -2978,6 +3421,25 @@ impl AppState {
         }
     }
 
+    async fn own_org_root_pk_hex(&self) -> Option<String> {
+        let FsmpAddress::Organizational { org: my_org, .. } = &self.config.address else {
+            return None;
+        };
+        if let Some((rpk, _)) = &self.config.org_cert {
+            return Some(rpk.clone());
+        }
+        if let Some(root_seed) = self.config.org_root_seed {
+            let root_sk =
+                SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &root_seed));
+            return Some(hex::encode(root_sk.verifying_key().to_bytes()));
+        }
+        self.pinned_org_roots
+            .read()
+            .await
+            .get(&my_org.to_ascii_lowercase())
+            .map(|p| p.org_root_pk_hex.clone())
+    }
+
     pub async fn send_cover_traffic_once(&self) {
         // Target own mailbox_tag so the active client drains & ACKs cover traffic immediately (zero relay orphans)
         let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 1) as u16;
@@ -2999,4 +3461,40 @@ fn derive_key(domain_sep: &[u8], seed: &[u8; 32]) -> [u8; 32] {
     h.update(domain_sep);
     h.update(seed);
     *h.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_locators_and_private_ip_ssrf_guards() {
+        assert!(is_valid_locator_hex(&"ab".repeat(32)));
+        assert!(!is_valid_locator_hex("../etc/passwd"));
+        assert!(!is_valid_locator_hex(&"AB".repeat(32)));
+
+        assert!(is_non_public_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_non_public_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_non_public_ip("::1".parse().unwrap()));
+        assert!(is_non_public_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(is_non_public_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(is_non_public_ip("fe80::1".parse().unwrap()));
+        assert!(!is_non_public_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_non_public_ip("2606:4700:4700::1111".parse().unwrap()));
+
+        let bob = FsmpAddress::parse("o:bob@acme").unwrap();
+        let alice_org = FsmpAddress::parse("o:alice@acme").unwrap();
+        let carol_other = FsmpAddress::parse("o:carol@other").unwrap();
+        let pk_a = "aa".repeat(32);
+        let pk_b = "bb".repeat(32);
+        assert!(is_verified_same_org(
+            &bob,
+            Some(&pk_a),
+            &alice_org,
+            Some(&pk_a.to_uppercase()),
+        ));
+        assert!(!is_verified_same_org(&bob, Some(&pk_a), &alice_org, Some(&pk_b)));
+        assert!(!is_verified_same_org(&bob, None, &alice_org, Some(&pk_a)));
+        assert!(!is_verified_same_org(&bob, Some(&pk_a), &carol_other, Some(&pk_a)));
+    }
 }

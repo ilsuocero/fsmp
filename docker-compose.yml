@@ -37,6 +37,8 @@ services:
       FSMP_COVER_SECS: "45"
       FSMP_LOCAL_PASSWORD: "lab-local-pass-alice-128bit"
       FSMP_ADMIN_TOKEN: "lab-admin-token-alice-0123456789abcdef"
+      FSMP_ALLOW_LAB_HOSTS: "1"
+      FSMP_ALLOW_PRIVATE_PEERS: "1"
     ports:
       - "127.0.0.1:7780:7780"
       - "127.0.0.1:1143:1143"
@@ -65,6 +67,8 @@ services:
       FSMP_COVER_SECS: "45"
       FSMP_LOCAL_PASSWORD: "lab-local-pass-alice-128bit"
       FSMP_ADMIN_TOKEN: "lab-admin-token-alice-0123456789abcdef"
+      FSMP_ALLOW_LAB_HOSTS: "1"
+      FSMP_ALLOW_PRIVATE_PEERS: "1"
     ports:
       - "127.0.0.1:7781:7780"
     volumes:
@@ -95,6 +99,8 @@ services:
       FSMP_ADMIN_TOKEN: "lab-admin-token-bob-0123456789abcdef"
       FSMP_P2P_ADDR: "0.0.0.0:7790"
       FSMP_DIRECT_ENDPOINT: "http://fsmp-bob-acme:7790"
+      FSMP_ALLOW_LAB_HOSTS: "1"
+      FSMP_ALLOW_PRIVATE_PEERS: "1"
     ports:
       - "127.0.0.1:7782:7780"
       - "127.0.0.1:7792:7790"

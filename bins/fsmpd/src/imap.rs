@@ -110,16 +110,26 @@ fn format_imap_internaldate(rfc3339: &str) -> String {
     "16-Dec-2026 12:00:00 +0000".to_string()
 }
 
+fn sanitize_header_val(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
 fn build_prepared_mime_with_resolver(
     msg: &StoredMessage,
     resolved_attachments: Vec<Vec<u8>>,
 ) -> PreparedMimeMessage {
-    let from_bridge = FsmpAddress::parse(&msg.from)
-        .map(|a| a.to_bridge_email())
-        .unwrap_or_else(|_| msg.from.clone());
-    let to_bridge = FsmpAddress::parse(&msg.to)
-        .map(|a| a.to_bridge_email())
-        .unwrap_or_else(|_| msg.to.clone());
+    let from_bridge = sanitize_header_val(
+        &FsmpAddress::parse(&msg.from)
+            .map(|a| a.to_bridge_email())
+            .unwrap_or_else(|_| msg.from.clone()),
+    );
+    let to_bridge = sanitize_header_val(
+        &FsmpAddress::parse(&msg.to)
+            .map(|a| a.to_bridge_email())
+            .unwrap_or_else(|_| msg.to.clone()),
+    );
     let auth_hdr = match msg.auth_mode {
         AuthMode::SignedNonRepudiable => "SignedNonRepudiable",
         AuthMode::DeniableConfidential => "DeniableConfidential",
@@ -127,15 +137,23 @@ fn build_prepared_mime_with_resolver(
 
     let mut hdr = String::new();
     if let Some(notice) = &msg.compliance_notice {
-        hdr.push_str(&format!("X-FSMP-Compliance: {notice}\r\n"));
+        hdr.push_str(&format!(
+            "X-FSMP-Compliance: {}\r\n",
+            sanitize_header_val(notice)
+        ));
     }
     if let Some(digest_hex) = &msg.content_digest_hex {
-        hdr.push_str(&format!("X-FSMP-Content-Digest: {digest_hex}\r\n"));
+        hdr.push_str(&format!(
+            "X-FSMP-Content-Digest: {}\r\n",
+            sanitize_header_val(digest_hex)
+        ));
     }
     if let Some(receipt) = &msg.delivery_receipt {
         hdr.push_str(&format!(
             "X-FSMP-Delivery-Receipt: recipient={}; delivered_at={}; sig={}\r\n",
-            receipt.recipient_address, receipt.delivered_at_utc, receipt.sig_hex
+            sanitize_header_val(&receipt.recipient_address),
+            sanitize_header_val(&receipt.delivered_at_utc),
+            sanitize_header_val(&receipt.sig_hex)
         ));
     }
     hdr.push_str(&format!(
@@ -147,10 +165,10 @@ Message-ID: <{}@fsmp>\r\n\
 MIME-Version: 1.0\r\n\
 X-FSMP-Sender: {}\r\n\
 X-FSMP-Auth: {auth_hdr}\r\n",
-        msg.subject.replace(['\r', '\n'], " "),
-        msg.sent_at_utc,
-        msg.msg_id,
-        msg.from
+        sanitize_header_val(&msg.subject),
+        sanitize_header_val(&msg.sent_at_utc),
+        sanitize_header_val(&msg.msg_id),
+        sanitize_header_val(&msg.from)
     ));
 
     let text_body_crlf = format!("{}\r\n", msg.body_markdown.replace("\r\n", "\n").replace('\n', "\r\n"));
@@ -181,7 +199,10 @@ X-FSMP-Auth: {auth_hdr}\r\n",
         };
     }
 
-    let boundary = format!("----FSMP-MIXED-{}", &msg.msg_id.replace('-', "")[..16.min(msg.msg_id.len())]);
+    let boundary = format!(
+        "----FSMP-MIXED-{}",
+        &hex::encode(fsmp_wire::blake3_hash(msg.msg_id.as_bytes()))[..24]
+    );
     hdr.push_str(&format!(
         "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
     ));
@@ -204,18 +225,17 @@ X-FSMP-Auth: {auth_hdr}\r\n",
     for (idx, meta) in msg.attachments.iter().enumerate() {
         let raw_bytes = resolved_attachments.get(idx).cloned().unwrap_or_default();
         let b64_body = wrap_base64_76(&raw_bytes);
-        let safe_name = meta.filename.replace(['\r', '\n', '"'], "_");
+        let safe_name = sanitize_header_val(&meta.filename).replace('"', "_");
+        let safe_mime = sanitize_header_val(&meta.mime_type);
         let part_hdrs = format!(
-            "Content-Type: {}; name=\"{safe_name}\"\r\n\
+            "Content-Type: {safe_mime}; name=\"{safe_name}\"\r\n\
 Content-Disposition: attachment; filename=\"{safe_name}\"; size={}\r\n\
 Content-Transfer-Encoding: base64\r\n\r\n",
-            meta.mime_type,
             meta.real_size
         )
         .into_bytes();
 
-        let (m_type, m_sub) = meta
-            .mime_type
+        let (m_type, m_sub) = safe_mime
             .split_once('/')
             .unwrap_or(("application", "octet-stream"));
         let type_up = imap_quote(&m_type.to_ascii_uppercase());
@@ -811,6 +831,12 @@ async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                 let (mb_token, after_mb) = split_first_imap_token(&effective_rest);
                 let target_folder = parse_folder(&mb_token);
                 let (lit_len, is_literal_plus) = parse_imap_literal(after_mb);
+                if lit_len > MAX_IMAP_APPEND_BYTES {
+                    let _ = writer
+                        .write_all(format!("{tag} NO [TOOBIG] APPEND exceeds 35 MiB limit\r\n").as_bytes())
+                        .await;
+                    break;
+                }
 
                 if !is_literal_plus {
                     let _ = writer.write_all(b"+ Ready for literal data\r\n").await;
@@ -937,6 +963,8 @@ fn parse_list_pattern(rest: &str) -> String {
     let (pat, _) = split_first_imap_token(after_ref);
     pat
 }
+
+const MAX_IMAP_APPEND_BYTES: usize = 35 * 1024 * 1024;
 
 fn parse_imap_literal(s: &str) -> (usize, bool) {
     if let Some(open) = s.rfind('{') {
@@ -1065,5 +1093,47 @@ mod tests {
             extract_plain_credentials(&plain_b64),
             Some(("alice.smith@p.fsmp".to_string(), "strong-pass".to_string()))
         );
+    }
+
+    #[test]
+    fn sanitizes_injected_headers_and_handles_multibyte_short_msg_id() {
+        let mut msg = StoredMessage {
+            msg_id: "à-🔥".to_string(),
+            thread_id: "thr-1".to_string(),
+            from: "p:alice".to_string(),
+            to: "o:bob@acme".to_string(),
+            subject: "Sub\r\nBcc: evil@attacker".to_string(),
+            body_markdown: "Hi".to_string(),
+            sent_at_utc: "2026-12-18T00:00:00Z\r\nX-Injected: yes".to_string(),
+            auth_mode: AuthMode::SignedNonRepudiable,
+            compliance_audited: false,
+            compliance_notice: Some("ok\r\nEvil: true".to_string()),
+            folder: Folder::Inbox,
+            read: false,
+            starred: false,
+            labels: BTreeSet::new(),
+            legacy_downgraded: false,
+            shredded: false,
+            content_digest_hex: Some("aa\r\nEvil: 1".to_string()),
+            request_delivery_receipt: false,
+            delivery_receipt: None,
+            trusted_pass: false,
+            delivery_transport: None,
+            attachments: vec![StoredAttachmentMeta {
+                filename: "x\r\ny.txt".to_string(),
+                mime_type: "text/plain\r\nEvil: 2".to_string(),
+                real_size: 2,
+                k_blob: [1u8; 32],
+                plaintext_blake3: [2u8; 32],
+                locators: vec!["00".repeat(32)],
+            }],
+        };
+        msg.labels.clear();
+        let pm = build_prepared_mime_with_resolver(&msg, vec![b"ok".to_vec()]);
+        let raw = String::from_utf8_lossy(&pm.full_rfc5322);
+        assert!(!raw.contains("\r\nBcc:"));
+        assert!(!raw.contains("\r\nX-Injected:"));
+        assert!(!raw.contains("\r\nEvil:"));
+        assert!(raw.contains("----FSMP-MIXED-"));
     }
 }

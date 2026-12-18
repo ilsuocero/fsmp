@@ -804,7 +804,7 @@ if [ -d "server-node/node_modules/@noble/curves" ] && command -v node >/dev/null
   RELAY_URL="${RELAY_URL}" node --input-type=module - <<'JS'
 import crypto from 'node:crypto';
 import { ed25519 } from './server-node/node_modules/@noble/curves/ed25519.js';
-import { blake3, bytesToHex, computeClaimHash, hasLeadingZeroBits, utf8 } from './server-node/src/crypto.js';
+import { blake3, bytesToHex, computeClaimHash, deriveMailboxTagHex, hasLeadingZeroBits } from './server-node/src/crypto.js';
 
 const relayUrl = process.env.RELAY_URL;
 const health = await (await fetch(`${relayUrl}/health`)).json();
@@ -816,7 +816,7 @@ const base = {
   ed25519PkHex: bytesToHex(edPk),
   x25519PkHex: bytesToHex(crypto.randomBytes(32)),
   mlkem768PkHex: bytesToHex(crypto.randomBytes(1184)),
-  mailboxTagHex: bytesToHex(blake3(utf8('box:intruder@acme'))),
+  mailboxTagHex: deriveMailboxTagHex(edPk),
   policyTag: 'model-a',
   epoch: 1,
   powNonce: 0,
@@ -1055,7 +1055,7 @@ const base = {
   ed25519PkHex: bytesToHex(edPk),
   x25519PkHex: bytesToHex(crypto.randomBytes(32)),
   mlkem768PkHex: bytesToHex(crypto.randomBytes(1184)),
-  mailboxTagHex: bytesToHex(blake3(utf8('FSMP-MBOX-TAG-v1' + bytesToHex(edPk)))),
+  mailboxTagHex: bytesToHex(blake3(Buffer.concat([Buffer.from('FSMP-MBOX-TAG-v1', 'utf8'), Buffer.from(edPk)]))),
   policyTag: 'model-a',
   epoch: 1,
   powNonce: 0,
