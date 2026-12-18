@@ -1,59 +1,55 @@
-# The FSMP Manifesto
+# The FSMP Manifesto (`v0.9.0`)
 
 **Free Sovereign Mail Protocol (`FSMP`)**  
-*Private, authentic, metadata-shielded correspondence is a universal human right for the new millennium.*
+*Open, end-to-end encrypted, post-quantum correspondence without mail-server plaintext custody.*
+
+> **Alpha Disclaimer:** FSMP specifications and reference implementations are experimental (`v0.9.0`) and have not yet received an independent cryptographic audit. Every principle below states both what is **implemented today** and what remains **Future work**.
 
 ---
 
-## Why We Are Replacing Legacy Email
+## Why We Are Building an Open Alternative to Legacy Email
 
-Traditional email (`SMTP`, `IMAP`, `DNS-MX`) was designed in a smaller, friendlier internet. Half a century later, that architecture has turned personal and institutional correspondence into an open surveillance surface:
+Traditional email (`SMTP`, `IMAP`, `DNS-MX`) still drives the web, yet it embeds structural weaknesses half a century old:
 
-- **Your identity is rented, not owned.** Domain registrars, ICANN gatekeepers, and cloud mail providers can revoke, suspend, or silently redirect your address overnight.
-- **Metadata is exposed in clear text.** Even when users bolt on PGP, relays and providers still log *who* wrote to *whom*, *when*, *how often*, and *how large* the attachments were—giving mass-surveillance engines and adversarial AI traffic-analysis models a live map of society.
-- **Encryption belongs to yesterday's mathematics.** RSA and classic Diffie-Hellman exchanges captured today can be stored and broken tomorrow (*Harvest Now, Decrypt Later*).
-- **Inbox state lives on someone else's server.** Multi-device synchronization still assumes a central stateful IMAP database holding your folders, drafts, and read history.
+- **Providers custody plaintext inboxes.** Third-party mail servers store folders, attachments, and metadata in readable form unless users coordinate fragile PGP overlays.
+- **Identity rests solely on rented DNS/registrars.** Providers and registrars can seize or reassign accounts without cryptographic continuity.
+- **Transport uses classical cryptography.** Passive collectors can capture TLS/PGP traffic today and decrypt RSA or ECDH keys later (*Harvest Now, Decrypt Later*).
+- **Sync assumes server-side folder state.** Traditional IMAP keeps a mutable state database on a single mail provider.
 
-We do not need another walled-garden messaging app controlled by a single company. We need a **public, open, vendor-neutral Internet standard** built for the realities of the 21st century—and built with complete transparency about what is already shipped versus what remains on the research roadmap.
+FSMP defines a **vendor-neutral open standard (`CC0-1.0`)** backed by dual-licensed (`MIT OR Apache-2.0`) reference crates and relays, separating naming truth from blind mail transport while staying candid about remaining gaps.
 
 ---
 
-## The 7 Inviolable Principles of FSMP
+## The 7 Principles of FSMP
 
-### 1. Self-Sovereign Human-Readable Identity (`p:` and `o:`)
-Every person (`p:alice` or `p:alice#vela42`) and every organization (`o:bob@acme`) derives its authority from cryptography, never solely from recurring domain rent.
-- **Implemented (`v0.7.0`):** `BLAKE3` PoW claims verified via compact Merkle inclusion proofs, RFC 6962 append-only Key Transparency (`STH` + client consistency-proof pinning), Unicode confusable skeleton rejection, and Dual-Tier `o:` binding (`sovereign-pow` or optional cryptographic `.well-known` + DNS TXT anchoring).
-- **Roadmap:** Cross-relay witness co-signing of Key Transparency tree heads.
+### 1. Cryptographic Domains Without a Central Gatekeeper (`*.fsmp`)
+Rather than attempting a leaderless global namespace of individual aliases or trusting rented webmail providers forever, FSMP `v0.9.0` anchors names at the domain level:
+- **Implemented (`v0.9.0`):** Universal `<local>@<domain>.fsmp` addresses across two syntactically disjoint classes: **Sovereign Cryptographic Domains** (`<base>-<tag4>.fsmp` where `tag4` binds 20 bits of `BLAKE3("FSMP-DOM-TAG-v1" || domain_pk)` and `base` is checked against 3,099 homoglyph-folded reserved brand skeletons), and **DNS-Anchored Domains** (`<fqdn>.fsmp`, verified via `_fsmp.<fqdn>` DNS TXT + `https://<fqdn>/.well-known/fsmp-domain.json`). On `mode = "open"` sovereign domains, the origin CDS signs only genesis (`epoch = 1`); users control `epoch > 1` rotations and `AddressRedirect` migrations even when a founder server goes offline (`frozen`).
+- **Future work:** External Sigsum-style Key Transparency witness cosigning of root and domain checkpoints.
 
-### 2. Zero-Coin Fairness, Zero Speculation
-Communication is a civic right, not a financial token. Name registration and first-contact anti-spam defenses use CPU/memory-hard primitives (`BLAKE3` Proof-of-Work stamps and single-use Blind Contact Passes), `Ed25519`-authenticated relay queues (`FSMP-RELAY-AUTH-v2`), and recipient `Requests` quarantine folders—with **no cryptocurrency, no wallets, no gas fees, and no financial speculation**.
+### 2. Zero-Coin Anti-Spam Fairness
+Communication access must never depend on speculative tokens or financial gas fees:
+- **Implemented (`v0.9.0`):** Domain roots and mailbox claims use `BLAKE3` micro-Proof-of-Work; relays isolate `priority` frames (authenticated via single-use Blind Contact Passes registered under `FSMP-RELAY-AUTH-v2`) from cold-contact `pow` frames (`FSMP-STAMP-v2`); unknown senders land in `Folder::Requests`.
+- **Honest limit:** Low-difficulty `BLAKE3` PoW raises marginal cost for opportunistic bots but does **not** out-price dedicated GPU botnets; per-IP sliding rate limits, mailbox caps, pass lanes, and `1-Relay-1-CDS` probation are mandatory complements.
 
-### 3. Traffic-Analysis Resistance by Construction
-Modern AI surveillance rarely breaks modern AEAD ciphers directly; instead, it fingerprints packet sizes, frame kinds, and attachment lengths.
-- **Implemented (`v0.7.0`):**
-  - All envelope, blob-manifest, delivery-receipt, CRDT, and cover-traffic frames are strictly fixed at **`4096` bytes (`FSMP02`)**, with `FrameKind` and inner length encrypted inside AEAD ciphertext and decoy-tag cover frames indistinguishable from real traffic.
-  - Attachments are padded via **`PADMÉ`** and split into uniform **`262,144`-byte (`256 KiB`)** encrypted chunks bound with per-chunk AAD (`FSMP-BLOB-CHUNK-v2`).
-  - Native Android clients enforce hardware screen-capture isolation (`FLAG_SECURE`).
-- **Roadmap:** Multi-hop **Sphinx / Nym Mixnet** routing with randomized inter-hop Poisson delays to defeat Global Passive Adversary timing correlation.
+### 3. Uniform Framing & Minimal Server Knowledge
+Traffic fingerprinting thrives on variable packet sizes and explicit plaintext frame headers:
+- **Implemented (`v0.9.0`):** All `FSMP02` network frames are strictly **`4096` bytes**, hiding `FrameKind` (`MailDirect`, `BlobManifest`, `DeliveryReceipt`, `CrdtDelta`, `CoverTraffic`) and inner length inside `XChaCha20-Poly1305` ciphertext (`0xFF` cover frames carry random decoy tags). Attachments use `PADMÉ` padding + uniform **`262,144`-byte (`256 KiB`)** encrypted chunks bound with per-chunk `FSMP-BLOB-CHUNK-v2` AAD.
+- **Future work:** Multi-hop **Sphinx / Nym mixnet** routing and randomized batching delays to defend against Global Passive Adversaries (GPAs) correlating ISP timing.
 
-### 4. Post-Quantum Hybrid Cryptography from Day One
-Correspondence captured today must not be readable by tomorrow's quantum computers.
-- **Implemented (`v0.7.0`):** Every asymmetric frame combines classical `X25519` with FIPS 203 **`ML-KEM-768`** using the **IETF CFRG `X-Wing`** combiner (`SHA3-256` with `\.//^\`), layered with **PQXDH signed rotating & one-time prekeys** (deleted immediately upon decryption for forward secrecy) and `XChaCha20-Poly1305` (`Argon2id` for local certificate backups).
-- **Roadmap:** Post-quantum hybrid identity/claim signatures (**`ML-DSA-65`** / `SLH-DSA`) paired with `Ed25519`.
+### 4. Post-Quantum Hybrid Confidentiality from Day One
+Correspondence encrypted today must remain confidential against future quantum cryptanalysis:
+- **Implemented (`v0.9.0`):** **IETF CFRG `X-Wing`** (`X25519` + FIPS 203 **`ML-KEM-768`** via `SHA3-256` with `\.//^\`) + rejecting all-zero `X25519` shared secrets, layered with **PQXDH signed & one-time prekeys** (deleted immediately on decrypt) and `XChaCha20-Poly1305` (`Argon2id` for backups).
+- **Future work:** Post-quantum hybrid **Ed25519 + `ML-DSA-65`** signatures once library ecosystems standardize across Rust/Web/mobile.
 
-### 5. Zero-Knowledge Infrastructure Without Hidden Backdoors
-Relays and Dead-Drop storage nodes are blind by construction: they route opaque tags and store ciphertext in SQLite WAL queues, preferring **Direct P2P → Zero-Disk Live Cut-Through → Single-Relay Offline Parking + Delete-on-ACK** so servers do not become permanent mail warehouses.
-- **Model A (Default — Pure Zero-Knowledge):** Individual mailboxes (`o:alice@org`) are decryptable exclusively by the recipient's authorized keys.
-- **Model B (Optional Legal Continuity — Transparent Threshold Escrow):** Where statutory law strictly mandates corporate continuity, an organization may declare an explicit threshold escrow key at the organization root (`OrgRootClaim`) rendered visibly to both sender and recipient. **Silent backdoors are impossible by protocol.**
-- **Roadmap:** **OpenMLS (RFC 9420)** departmental group mailboxes (`o:legal@org`) and **FROST (RFC 9591)** distributed org-root threshold signing.
+### 5. Split-Plane Blind Transport Without Silent Backdoors
+Identity servers must not track when mail moves, and mail relays must not hold plaintext:
+- **Implemented (`v0.9.0`):** **CDS** records are strictly prohibited from storing IPs or relay routing preferences; **Transport Relays** address queues only by 32-byte `mailbox_tag` (`HRW("FSMP-TRANSPORT-v1" || mailbox_tag)`), preferring **Direct P2P (`:7790`) -> Zero-Disk Live Cut-Through -> SQLite WAL Offline Parking + Delete-on-ACK**. Enterprise `org` domains default to **Model A** (zero escrow); statutory compliance uses opt-in **Model B** escrow (`complianceAudited = true` visibly disclosed on wire and UI).
+- **Future work:** **OpenMLS (RFC 9420)** team mailboxes (`team@company.it.fsmp`) and **FROST (RFC 9591)** threshold `K_domain` signing.
 
-### 6. Local-First Multi-Device Ownership & The Right to Shred
-Your mailbox state does not belong on an IMAP server. Your authorized devices synchronize via an encrypted, device-signed **Causal Merkle-DAG CRDT** governed by master-signed `DeviceGrant` and `DeviceRevocation` records (`v0.7.0`), preserving offline edits, folder moves, contact trust, and prekey synchronization. When you shred a message, **cryptographic shredding** destroys its per-message key material across devices and publishes a permanent tombstone so deleted mail stays gone.
-- **Roadmap:** Full **OpenMLS** self-sync group ratcheting and hardware Secure Element / TPM key binding.
+### 6. Local-First Multi-Device State & Right to Shred
+- **Implemented (`v0.9.0`):** Authorized personal devices converge via an encrypted, device-signed **Causal Merkle-DAG CRDT** governed by master-signed `DeviceGrant` and `DeviceRevocation` records, including PQXDH prekey seed synchronization and cryptographic `ShredMessage` tombstones.
+- **Future work:** Continuous `OpenMLS` self-sync ratcheting and hardware Secure Element / TPM key custody.
 
 ### 7. Eternal Public Commons
-The FSMP specification (`FSMP_MANIFESTO.md`, `DESIGN_DOC.md`, and `docs/rfcs/*`) is dedicated to the **Public Domain (`CC0 1.0`)**. Reference code is dual-licensed **`MIT OR Apache-2.0`**. Anyone may audit, implement, fork, or self-host FSMP forever.
-
----
-
-*Join the open effort to make private, honest, sovereign mail the default on Earth.*
+Protocol specifications (`FSMP_MANIFESTO.md`, `DESIGN_DOC.md`, `docs/adr/*`, `docs/rfcs/*`) are dedicated to the **Public Domain (`CC0 1.0`)**. Reference implementations (`crates/*`, `bins/*`, `server-node/`, `android-app/`, `desktop-tauri/`) are dual-licensed **`MIT OR Apache-2.0`**.

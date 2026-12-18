@@ -1,31 +1,44 @@
-# RFC-0004: Enterprise Zero-Knowledge Relay & Transparent Legal Governance
+# RFC-0004: Organizational Governance, Bounded Delegations & Transparent Escrow
 
-- **Status:** Draft `v0.7.0`
+- **Status:** Implemented in `v0.9.0` *(aligned with `RFC-0001` `.fsmp` domains)*
+- **Date:** 2026-12-18
 - **License:** CC0 1.0 Universal (Public Domain)
+- **Test Vectors:** [`tests/vectors/fsmp-v0.9-vectors.json`](../../tests/vectors/fsmp-v0.9-vectors.json) (`domainRootClaim`, `mailboxClaimsAndRedirects`)
 
-## 1. Organizational Authority, Bounded Delegations & Revocation
+---
 
-Organizational identities (`o:<handle>@<org>`) derive authority from an organization's root key `K_org_root`, held offline (and backed up via `Argon2id` `.fsmp-org` + `3-of-5` `.fsmp-share` Shamir kits):
+## 1. Organizational Domain Authority (`mode = "org"`)
 
-1. **Root Claim (`FSMP-ORG-ROOT-v1`):** Published to `POST /api/v1/ledger/org-claim` binding `<org>` to `orgRootPkHex` and its governance policy (`model-a` or `model-b:<threshold>-of-3:<escrow_pk_hex>`) with `claim_pow_bits + 2` PoW, recorded in `kt_log`.
-2. **Bounded Delegations (`cert2:` & `invite2:`):**
-   - Direct issuance (`cert2:<maxEpoch>:<expiresAtMs>:<sigHex>`) signs `FSMP-ORG-CERT-v2|<address>|<ed25519PkHex>|<orgRootPkHex>|<policyTag>|<maxEpoch>|<expiresAtMs>`.
-   - Zero-knowledge collaborator invites (`invite2:<invitePkHex>:<maxEpoch>:<expiresAtMs>:<grantSigHex>:<bindSigHex>`) allow an employee to generate their private mailbox seed locally while honoring the org's `maxEpoch` and expiration ceiling.
-   - Relays enforce expiration timestamps unconditionally on renewals and key rotations (retaining read support for legacy `v1` delegations during migration).
-3. **Explicit Revocation (`FSMP-ORG-REVOKE-v1`):** An org admin signs an `OrgMailboxRevocation` (`POST /api/v1/ledger/org-revoke`) specifying `minValidEpoch` and optional `revokedEd25519PkHex`. Relays immediately evict non-compliant claims, append a `kt_log` revocation entry, and block stale certificates below `minValidEpoch`.
+Organizations operate under `<local>@<base>-<tag4>.fsmp` or `<local>@<fqdn>.fsmp` (`mode = "org"` in `DomainRootClaim`), governed by an offline domain root key `K_domain` (`FSMP-ORG-ROOT-SK-v1` in `.fsmp-org` vaults, optionally split via `3-of-5` `.fsmp-share` Shamir recovery):
 
-## 2. Two Explicit Governance Models
+1. **Bounded Direct Delegation (`cert2:`):**
+   - Format: `cert2:<maxEpoch>:<expiresAtMs>:<sigHex>` signing `FSMP-ORG-CERT-v2|<address>|<ed25519PkHex>|<domainPkHex>|<policyTag>|<maxEpoch>|<expiresAtMs>`.
+2. **Non-Custodial Collaborator Invite (`invite2:`):**
+   - Admin issues `FSMP-ORG-INVITE-v2|<address>|<invitePkHex>|<domainPkHex>|<policyTag>|<maxEpoch>|<expiresAtMs>`.
+   - Collaborator generates a private 32-byte seed locally and binds `FSMP-INVITE-BIND-v2|<address>|<mailboxEd25519PkHex>|<invitePkHex>|<maxEpoch>|<expiresAtMs>`, submitting `invite2:<invitePk>:<maxEpoch>:<expiresAtMs>:<grantSig>:<bindSig>`. CDS relays mark redeemed invite keys single-use and reject replays (`409`/`403`).
+3. **Custodial Mailbox Revocation (`FSMP-ORG-REVOKE-v1`):**
+   - Admins revoke credentials via `DomainMailboxRevocation` (`POST /api/v1/cds/org-revoke` over `FSMP-ORG-REVOKE-v1|<address>|<domainPkHex>|<minValidEpoch>|<revokedPkOrStar>|<timestampMs>`).
+   - **Protocol Guard:** Relays and clients **MUST** reject (`403`) custodial revocation requests targeting `mode = "open"` domains.
 
-### 2.1 Model A: Pure Zero-Knowledge (Mandatory Default)
-- `policy_tag = "model-a"` in the signed `OrgRootClaim` and employee `NameClaim`.
-- Individual mailboxes (`o:bob@acme`) are strictly decryptable only by Bob's authorized devices.
+---
 
-### 2.2 Model B: Transparent Threshold Legal Escrow (Opt-In Only)
-Where statutory compliance requires organizational continuity:
-- The organization declares `policy_tag = "model-b:<threshold>-of-3:<escrow_xwing_pk_hex>"` on its `OrgRootClaim` and employee certificates.
-- Sending clients verify the policy and wrap a copy of the message's ephemeral `content_key` (`1192 B` escrow block inside `FSMP02`) to the declared org-level threshold escrow key.
-- **Mandatory UI Disclosure:** Both sender and recipient clients expose `compliance_audited = true` whenever Model B escrow applies. Silent backdoors are rejected at the protocol layer.
+## 2. Explicit Governance Models (`Model A` vs. `Model B`)
 
-## 3. Future Extensions
-- **OpenMLS (RFC 9420)** departmental shared mailboxes (`o:orders@acme`, `o:legal@acme`) with instant member removal commits.
-- **FROST (RFC 9591)** distributed `K_org_root` threshold signing without reconstructing the root seed on one device.
+- **Model A (`model-a`, default):** Strictly recipient-key decryption only.
+- **Model B (`model-b:<threshold>-of-<total>:<x25519_pk>:<mlkem768_pk>`):**
+  - Declared publicly on `DomainRootClaim.defaultPolicyTag` and verified on every `MailboxClaim` (`epoch` claims may not strip mandatory Model B policies).
+  - Sending clients wrap the ephemeral `content_key` (`FSMP02-ESCROW-KEYWRAP`) inside bytes `[2904..4096]` of `FSMP02`, bind `[2904..4096]` into AEAD AAD (`header || BLAKE3(frame[2904..4096])`), and set `complianceAudited = true` visibly in UI and IMAP headers.
+
+---
+
+## 3. Security Considerations
+
+1. **No Silent Escrow:** Because `header || BLAKE3(escrow_block)` is authenticated in the Model B AEAD AAD and verified against `complianceAudited`, an intermediary relay cannot inject or strip an escrow ciphertext block without breaking AEAD verification.
+2. **Invite Replay & Expiry:** CDS mirrors reject expired `cert2:`/`invite2:` vouchers and track redeemed `invite2:` `invitePkHex` values to prevent single-use token reuse.
+
+---
+
+## 4. Future Work
+
+- **OpenMLS (RFC 9420)** departmental shared team mailboxes (`sales@company.it.fsmp`) with forward-secret group member removal.
+- **FROST (RFC 9591)** distributed threshold signing of `K_domain` across multiple administrators so no single device ever holds `K_domain`.

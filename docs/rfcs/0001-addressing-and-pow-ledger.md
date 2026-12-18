@@ -1,9 +1,10 @@
 # RFC-0001: Universal `.fsmp` Addressing, Cryptographic Domain Servers (CDS) & Key Transparency
 
-- **Status:** Draft `v0.9.0` *(Supersedes `v0.7.0` flat `p:` / `o:` addressing)*
+- **Status:** Implemented in `v0.9.0` *(Supersedes `v0.7.0` flat `p:` / `o:` addressing)*
 - **Date:** 2026-12-18
 - **License:** CC0 1.0 Universal (Public Domain)
 - **Related ADR:** [ADR-0001](../adr/0001-cryptographic-domains-and-fsmp-addressing.md)
+- **Test Vectors:** [`tests/vectors/fsmp-v0.9-vectors.json`](../../tests/vectors/fsmp-v0.9-vectors.json)
 
 ---
 
@@ -116,7 +117,7 @@ Invariants enforced by every CDS, mirror, and client:
   - `DomainMailboxRevocation` (`FSMP-ORG-REVOKE-v1`) signed by `K_domain` is valid only for `mode = "org"` domains and raises `minValidEpoch` while evicting revoked keys.
 
 ### 3.3 Per-Domain Key Transparency (`DomainKtLog`) & Automatic Epidemic Mirroring
-- Every mutation inside `<domain>` (`genesis`, `rotation`, `redirect`, `org_revoke`) appends a leaf to that domain's **RFC 6962 `DomainKtLog`**, producing a signed `SignedTreeHead` (`FSMP-KT-STH-v1|<domain>|<tree_size>|<root_hex>|<timestamp_ms>|<signer_pk_hex>`).
+- Every mutation inside `<domain>` (`genesis`, `rotation`, `redirect`, `org_revoke`, `domain_claim`) appends a leaf (`0x00 || "FSMP-KT-LEAF-v1|<entryType>|<subject>|<pkHex>|<claimHashHex>|<epoch>|<timestampMs>"`) to that domain's **RFC 6962 `DomainKtLog`**, producing a signed `SignedTreeHead` (`FSMP-KT-STH-v2|<domain>|<tree_size>|<root_hex>|<timestamp_ms>` signed by the mirror's `relayKtPkHex`).
 - **Founder-Independent Mirroring via Rendezvous Hashing (HRW):**
   - Active public relays deterministically compute the `K = 5` primary mirrors for `<domain>` by sorting all active relays on `BLAKE3("FSMP-MIRROR-v1" || domain || relay_pk_bytes)` and selecting the top `K` belonging to **distinct `/24` IPv4 (or `/48` IPv6) subnets** (using all distinct-subnet relays when fewer than `K` exist).
   - Any relay selected as a mirror (and any voluntary caching mirror) pulls the domain's `DomainKtLog` entries, verifies every signature (`DomainRootClaim`, `cds_bind_sig_hex` / `prev_sig_hex` / `cert2:`), verifies the RFC 6962 consistency proof against its pinned STH, and serves read queries (`GET /api/v1/cds/domain/:domain/bucket/:prefix4hex`, `GET /api/v1/cds/domain/:domain/kt/sth`, `GET /api/v1/cds/domain/:domain/kt/consistency`).

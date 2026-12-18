@@ -44,7 +44,7 @@ To eliminate brand impersonation and reverse DNS collisions simultaneously witho
    - **Compiled Reserved Brand & System Skeleton Blocklist (`FSMP-RESERVED-SKELETONS-v1`):** Even with `-<tag4>`, attackers could try `gmail-k4m2.fsmp` or `un1cred1t-9x2p.fsmp` to phish non-technical recipients. Every node enforces a compiled homoglyph-folded (`label_skeleton`) blocklist covering major global domains/email providers, financial/institutional brands (`gmail`, `google`, `outlook`, `icloud`, `proton`, `unicredit`, `poste`, etc. — top 1,000–10,000 globally used domains/brands), ICANN TLDs, and reserved system terms (`admin`, `security`, `bank`, `banca`, `fsmp`, `support`).
 
 2. **DNS-Anchored Domains (`<fqdn>.fsmp`, 2+ labels before `.fsmp`):**
-   - Example: `info@unicredit.it.fsmp`, `roby@narrasite.com.fsmp`.
+   - Example: `info@unicredit.it.fsmp`, `alice@example.org.fsmp`.
    - Admitted **only** upon cryptographic verification of both DNS TXT `_fsmp.<fqdn>` and `https://<fqdn>/.well-known/fsmp-domain.json` signed by `K_domain`.
    - Organizations and individuals who own a real DNS domain get clean, tagless `<fqdn>.fsmp` addresses with cryptographic proof of domain control.
 

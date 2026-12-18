@@ -1,7 +1,7 @@
 # Free Sovereign Mail Protocol (`FSMP`)
 
-**Private, authentic, metadata-shielded correspondence is a universal human right for the new millennium.**  
-*Own your address. Encrypt against tomorrow's quantum computers. Leave zero plaintext on any server.*
+> **⚠️ Experimental Alpha — Not Independently Audited**  
+> The FSMP protocol specifications and this reference implementation (`v0.9.0`) have **not** yet undergone an independent cryptographic security audit. **Do not use FSMP for high-risk, confidential legal/medical, or life-safety communications.**
 
 [![CI](https://github.com/ilsuocero/fsmp/actions/workflows/ci.yml/badge.svg)](https://github.com/ilsuocero/fsmp/actions/workflows/ci.yml)
 [![Specs: CC0-1.0](https://img.shields.io/badge/specs-CC0%201.0-blue.svg)](LICENSE-SPEC-CC0)
@@ -9,101 +9,123 @@
 
 ---
 
-## Why FSMP?
+## 1. What Is FSMP (`v0.9.0`)?
 
-Legacy email (`SMTP / IMAP / DNS-MX`) was built 50 years ago. Today, it exposes who you talk to, stores your entire inbox on third-party servers, ties your identity to rented domains, and relies on pre-quantum encryption.
+FSMP is an asynchronous, post-quantum hybrid encrypted mail protocol and reference implementation (`Rust` crates + `fsmpd` daemon, `Node.js 22` SQLite relay/CDS, Android APK, and Tauri v2 desktop app) designed as an open alternative to plaintext `SMTP / IMAP / DNS-MX`.
 
-**FSMP replaces that stack cleanly without asking you to become a cryptographer:**
+In **`v0.9.0`**, FSMP introduces **universal RFC 5322 `.fsmp` cryptographic domain addresses** and a strict **split-plane architecture**:
 
-- **You Own Your Address (`p:alice` & `o:bob@acme`):** Claim personal or company addresses directly by cryptography—no domain landlord required (with optional DNS verification for businesses) and **zero coins, tokens, or fees**.
-- **Post-Quantum & Metadata-Blind by Design:** Every message uses hybrid `X-Wing` (`ML-KEM-768 + X25519`) encryption inside fixed **`4096`-byte** packets and uniform **`256 KiB`** chunks, so relays cannot read your mail or even tell a message apart from a receipt or decoy traffic.
-- **No Server Mailboxes:** Direct peer-to-peer and live zero-disk delivery come first. Relays only park ciphertext while a recipient is offline, then delete it on pickup.
-- **Multi-Mailbox, Blind Cloud Backup & 2-Second QR Sync:** Run personal and work mailboxes side by side, back them all up in one encrypted `.fsmp-vault` file (even Google Drive / iCloud see only random noise), and link Phone &harr; PC instantaneously via a Post-Quantum QR Code.
-- **Cryptographic Proof of Sender & Delivery:** Verified sender signatures and receipts signed by the **recipient's own device after decryption**—never merely by a server.
-
----
-
-## Quick Start (Up and Running in 60 Seconds)
-
-Download the latest binaries directly from [**GitHub Releases (`latest`)**](https://github.com/ilsuocero/fsmp/releases/latest) — every link below permanently resolves to the newest stable release without Docker, accounts, or manual setup.
-
-### Android ([`FSMP-Mail-latest.apk`](https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk))
-1. Download **[`FSMP-Mail-latest.apk`](https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk)** directly on your Android phone and tap the downloaded file from your browser or **Files** app:
-   - **No Developer Options or USB cable required.** On Android 8+, if prompted that your browser or Files app is not allowed to install unknown apps, tap **Settings &rarr; Allow from this source**, then go back and tap **Install**.
-   - If Google Play Protect warns about an app downloaded outside the Play Store, tap **More details &rarr; Install anyway**.
-   - **Upgrading an existing install:** simply tap the new APK and choose **Update** (or run `adb install -r FSMP-Mail-latest.apk` via USB) to upgrade safely without losing your keys.
-2. Open **FSMP Mail** and choose an address (e.g. `p:alice`), scan a **QR Code** from an existing device, or restore a `.fsmp-vault` / `.fsmpid` / `.fsmp-invite`.
-3. Compose, attach files (up to `25 MiB`), and read verified mail right inside the app—or back up all your mailboxes in 1 tap under **Backup**.
-
-### Desktop ([`fsmp-mail-latest_amd64.deb`](https://github.com/ilsuocero/fsmp/releases/latest/download/fsmp-mail-latest_amd64.deb) & Tauri v2)
-1. Download and install on Ubuntu / Debian (Windows & macOS bundles are built via [release-desktop.yml](.github/workflows/release-desktop.yml) on [GitHub Releases (`latest`)](https://github.com/ilsuocero/fsmp/releases/latest)):
-   ```bash
-   curl -fLo fsmp-mail-latest_amd64.deb https://github.com/ilsuocero/fsmp/releases/latest/download/fsmp-mail-latest_amd64.deb
-   sudo apt install ./fsmp-mail-latest_amd64.deb
-   fsmp-mail
-   ```
-2. On first launch, click **Show QR Code to Link This Device**, open **FSMP Mail** on your phone (**Identities &rarr; Send Mailboxes to Another Device**), and scan the QR code—all your `p:` and `o:` mailboxes appear on Desktop in 2 seconds.
-
-### Organizations (`#acme`)
-Companies and communities can initialize an organization (`o:member@acme`) locally in any browser using the **`/org`** portal on any FSMP relay (e.g. `https://fsmp.acme.example/org`), export `3-of-5` `.fsmp-share` admin shares, optionally bind their real DNS domain, and hand staff time-bounded `.fsmp-invite` vouchers where employees keep their own private decryption keys. See the [Enterprise Organization Guide](docs/ENTERPRISE_GUIDE.md).
+- **Universal `.fsmp` Addresses (1:1 Native == Bridge):**
+  - **Sovereign open/org domains (`1` label before `.fsmp`):** `<local>@<base>-<tag4>.fsmp` (for example, `alice@celeste-mja2.fsmp` or `bob@acme-dc73.fsmp`), where `tag4` is the first 20 bits (4 lowercase RFC 4648 base32 characters) of `BLAKE3("FSMP-DOM-TAG-v1" || domain_ed25519_pk)`. A 3,099-entry homoglyph-folded blocklist (`FSMP-RESERVED-SKELETONS-v1`) blocks impersonation of major email providers and brands on sovereign `.fsmp` domains.
+  - **DNS-anchored domains (`2+` labels before `.fsmp`):** `<local>@<fqdn>.fsmp` (for example, `info@company.it.fsmp`), verified via `_fsmp.<fqdn>` DNS TXT plus `https://<fqdn>/.well-known/fsmp-domain.json`.
+  - **Personal open-domain onboarding:** Clients fetch active `mode = "open"` domains (`GET /api/v1/cds/domains?mode=open&status=active`) so individuals can inspect the full catalog or pick a random open domain using CSPRNG selection. On `open` domains, the founder CDS countersigns only genesis (`epoch = 1`); users own all `epoch > 1` rotations and dual-signed `AddressRedirect` migrations even if the origin CDS vanishes (`frozen` domains remain alive on HRW mirrors).
+- **Split-Plane Separation (Identity/KT vs. Transport):**
+  - **Cryptographic Domain Servers (CDS) & HRW Mirrors:** Maintain Level-1 domain roots (`1 Relay = max 1 Sovereign Open CDS` with burn-in `probation` -> `active` -> `frozen` or `tombstoned`), per-domain **RFC 6962 Key Transparency (`FSMP-KT-STH-v2`)**, automatic `K = 5` Rendezvous Hashing (HRW) mirroring across distinct `/24` IPv4 (`/48` IPv6) subnets (`FSMP-MIRROR-v1`), and persistent conflict evidence (`/api/v1/cds/conflicts`). CDS records never store IP endpoints or transport routing metadata.
+  - **Blind Transport Relays (`mailbox_tag`):** Route strictly on opaque 32-byte `mailbox_tag` (`BLAKE3("FSMP-MBOX-TAG-v1" || ed25519_pk)`), selected via `HRW("FSMP-TRANSPORT-v1" || mailbox_tag)` or private `ContactPass` rendezvous. Relays serve `4096`-byte `FSMP02` frames (IETF **`X-Wing` = `X25519 + ML-KEM-768`** + `XChaCha20-Poly1305`) and **`262,144`-byte (`256 KiB`)** PADMÉ-padded attachment chunks (`25 MiB` max payload), preferring **Direct P2P (`:7790`) -> Zero-Disk Live Cut-Through -> Offline Parking + Delete-on-ACK**.
 
 ---
 
-## Connecting Traditional Clients (`Gmail`, `Mozilla Thunderbird`, `K-9 Mail`, `Outlook`)
+## 2. What Each Observer Sees (Honest Visibility Matrix)
 
-Prefer reading and writing FSMP mail inside the mail app you already use every day? **FSMP Mail** runs an authenticated multi-account local bridge (`127.0.0.1`) in parallel with its built-in interface.
+FSMP reduces server plaintext and structural exposure, **not** magic invisibility against network timing correlation. The table below states exactly what is hidden and what remains observable in `v0.9.0`:
 
-### Important: Address Format in Traditional Clients
-Classic email apps enforce standard `user@domain` syntax and do not understand `p:` or `o:` prefixes directly. Whenever you log in **or enter a recipient address** inside **Gmail**, **Mozilla Thunderbird**, **K-9 Mail**, or **Outlook**, use the `.fsmp` bridge address format:
-
-| Native FSMP Address | Address to Use in Gmail / Thunderbird / Outlook |
-| :--- | :--- |
-| `p:bob` | **`bob@p.fsmp`** |
-| `p:bob#stel42` | **`bob.stel42@p.fsmp`** |
-| `o:alice@acme` | **`alice@acme.o.fsmp`** |
-
-### Setup Steps
-1. **1-Click Import (Thunderbird & K-9 Mail):** Open **FSMP Mail &rarr; Bridge** and tap **Export All Active Mailboxes (.k9s)**, then import that file inside Thunderbird or K-9 Mail Settings.
-2. **Manual Setup (Gmail App, Thunderbird, Outlook):** Add an IMAP/SMTP account using the **Bridge Email** and **Bridge Password** shown per mailbox under **Identities** or **Bridge**:
-   - **Incoming (`IMAP`):** Server `127.0.0.1` &bull; Port `1143` &bull; Security `None` (local loopback only) &bull; Auth `Normal password`
-   - **Outgoing (`SMTP`):** Server `127.0.0.1` &bull; Port `1025` &bull; Security `None` (local loopback only) &bull; Auth `Normal password`
-
-*(FSMP Mail supports multiple personal `p:` and organizational `o:` accounts concurrently—each authenticates with its own Bridge Email and CSPRNG password.)*
+| Observer | What Is Hidden in `v0.9.0` | What Remains Observable / Linkable |
+| :--- | :--- | :--- |
+| **CDS / Domain Mirror** | Email bodies, subjects, attachments, timestamps of mail exchange, transport relay choice, online status, IP endpoints. | Domain root claims (`<domain>.fsmp`), public keys and addresses registered under that domain (`16`-bit prefix buckets allow prefix scanning of large domains), key rotation epochs, and `AddressRedirect` migrations. |
+| **Blind Transport Relay** | Message plaintext, subjects, sender identity inside encrypted `FSMP02` frames, `FrameKind` (`MailDirect` / `BlobManifest` / `DeliveryReceipt` / `CrdtDelta` / `CoverTraffic`), plaintext attachment names/sizes (within 4096 B frames and `PADMÉ` 256 KiB chunks). | Destination `mailbox_tag` (32 B), coarse 16-bit `ttl_days` bucket, arrival/pull timestamps, frame count per mailbox, blind-pass vs. `pow` lane bit, and connecting client IP addresses at transport time (unless routed through an external proxy/Tor; no built-in mixnet yet). |
+| **ISP / Local Network Observer** | Mail content, `FSMP02` payload structure (behind TLS + AEAD), key material. | Source/destination IP addresses (`:7700` relay or `:7790` direct P2P), TLS SNI/DNS lookups for relay hostnames, packet timing, and byte-volume bursts (e.g., uploading many 256 KiB attachment chunks). |
+| **Global Passive Adversary (GPA)** | Plaintext content and cryptographic authentication/AEAD keys. | End-to-end timing and volume correlation between sender uploads and recipient pulls across relays or direct P2P links. Defeating a GPA requires a multi-hop **Sphinx / Nym mixnet** (not implemented in `v0.9.0`; see [ROADMAP.md](ROADMAP.md)). |
 
 ---
 
-## Reference App Philosophy, iOS Roadmap & Call to Client Developers
+## 3. Project Status (`v0.9.0`)
 
-Let us be completely transparent: **writing an email client is not our goal.**
+Every feature listed in our architecture and [Threat Model](docs/SECURITY_AND_THREAT_MODEL.md) is tracked accurately below:
 
-Our mission is to specify the **FSMP** open standard (`CC0-1.0`) and maintain clean, auditable cryptographic libraries ([`crates/fsmp-*`](crates/)) that anyone can embed under **`MIT OR Apache-2.0`**. The **FSMP Mail** app bundled here is intentionally **simple and rustic**—it exists as a live working demonstrator and loopback bridge so people and organizations can test real post-quantum mail today without friction.
-
-- **On our roadmap:** An **iOS app** is currently planned so Apple users can join natively too.
-- **Open invitation:** We encourage developers and maintainers of **existing email clients** (Thunderbird, K-9 Mail, mobile & desktop mail apps, and webmail suites) to integrate the FSMP crates natively into their software—replacing the temporary loopback bridge with first-class `p:` / `o:` support.
+| Component / Guarantee | Status (`v0.9.0`) | Evidence / Notes |
+| :--- | :--- | :--- |
+| Universal `.fsmp` domains (`<base>-<tag4>.fsmp` & `<fqdn>.fsmp`) + 3,099 reserved skeletons | **Implemented** | [crates/fsmp-identity](crates/fsmp-identity/src/lib.rs), [RFC-0001](docs/rfcs/0001-addressing-and-pow-ledger.md) |
+| Split-plane CDS, `1-Relay-1-CDS`, probation/active/frozen/tombstoned lifecycle & `/24` HRW mirrors | **Implemented** | [server-node/src/server.js](server-node/src/server.js), [server-node/test/server.test.js](server-node/test/server.test.js) |
+| Per-domain RFC 6962 Key Transparency (`FSMP-KT-STH-v2`), consistency pinning & non-silent `/cds/conflicts` | **Implemented** | [bins/fsmpd/src/state.rs](bins/fsmpd/src/state.rs), [docs/SECURITY_INVARIANTS.md](docs/SECURITY_INVARIANTS.md) |
+| `4096 B` `FSMP02` frames, IETF `X-Wing` (`ML-KEM-768 + X25519`), PQXDH OTKs, `256 KiB` PADMÉ blobs | **Implemented** | [crates/fsmp-wire](crates/fsmp-wire/src/lib.rs), [tests/vectors/fsmp-v0.9-vectors.json](tests/vectors/fsmp-v0.9-vectors.json) |
+| `SignedNonRepudiable`, 2-DH `DeniableConfidential`, recipient `SignedDeliveryReceipt` | **Implemented** | [crates/fsmp-wire](crates/fsmp-wire/src/lib.rs), verified in Rust & JS interop tests |
+| Encrypted Causal Merkle-DAG CRDT (`fsmp-crdt`), `Right-to-Shred`, `X-Wing` QR device pairing | **Implemented** | [crates/fsmp-crdt](crates/fsmp-crdt/src/lib.rs), [crates/fsmp-wire](crates/fsmp-wire/src/lib.rs) |
+| `org` bounded delegations (`cert2:` / `invite2:`), `FSMP-ORG-REVOKE-v1`, opt-in Model B escrow | **Implemented** | [bins/fsmpd/src/bin/fsmp-org.rs](bins/fsmpd/src/bin/fsmp-org.rs), [server-node/src/org-portal.js](server-node/src/org-portal.js) |
+| `Argon2id` `.fsmpid`/`.fsmp-vault`/`.fsmp-org` + unified `3-of-5` `.fsmp-share` recovery + Android Keystore wrapping | **Implemented** | [crates/fsmp-recovery](crates/fsmp-recovery/src/lib.rs), [MainActivity.java](android-app/app/src/main/java/org/fsmp/mail/MainActivity.java) |
+| Cross-language Rust ↔ JS canonical test vectors & 4 `cargo-fuzz` harness targets | **Implemented** | [tests/vectors/fsmp-v0.9-vectors.json](tests/vectors/fsmp-v0.9-vectors.json), [fuzz/](fuzz/Cargo.toml) |
+| Android APK signing with offline release key & F-Droid reproducible metadata | **Partial** | Build script, checksums, and F-Droid recipe ready ([android-app/fdroid/](android-app/fdroid/org.fsmp.mail.yml)); public offline release key fingerprint & F-Droid inclusion pending release cut |
+| External independent KT witness cosigning (Sigsum-style) | **Future Roadmap** | Relays & clients cross-check HRW mirrors today; independent witness cosigning planned in M2 |
+| Hybrid `Ed25519 + ML-DSA-65` signatures & `FROST` threshold `K_domain` signing | **Future Roadmap** | Signatures currently use classical strict `Ed25519`; see [ROADMAP.md](ROADMAP.md) |
+| Multi-hop `Sphinx / Nym` mixnet routing, `OpenMLS` groups, `libp2p` DHT, `Loro/Peritext`, external SMTP/DKIM bridge | **Future Roadmap** | Explicit non-goals for `v0.9.0`; documented in [ROADMAP.md](ROADMAP.md) & RFCs |
 
 ---
 
-## Run the 4-Node Developer Lab (Docker)
+## 4. Quick Start & Verified Mail Clients
 
-Want to inspect packets, test multi-device sync, or run the automated 12-section end-to-end cryptographic test suite locally without installing Rust on your host?
+### Run the Local 4-Node Developer & E2E Lab (Docker)
+
+You do not need Rust installed on your host to run the full protocol lab (`server-node` CDS/relay on `127.0.0.1:7700` plus three `fsmpd` daemons for `alice-pc`, `alice-phone`, and `bob-acme`):
 
 ```bash
-docker compose up -d --build
-bash scripts/verify-lab.sh
+npm --prefix server-node ci
+npm --prefix android-app/web ci
+docker compose -p fsmp-lab up -d --build
+./scripts/verify-lab.sh
+# Tear down cleanly when finished:
+docker compose -p fsmp-lab down -v
 ```
 
-This spins up an isolated local `server-node` blind relay (`127.0.0.1:7700`) plus three `fsmpd` client nodes (`alice-pc`, `alice-phone`, `bob-acme`).
+### Connecting Verified Loopback Mail Clients (`127.0.0.1`)
+
+Because `v0.9.0` addresses use standard RFC 5322 syntax (`<local>@<domain>.fsmp`), your native FSMP address **is** your bridge email 1:1 (no prefix translation needed):
+
+- **Verified clients tested with `fsmpd` loopback (`127.0.0.1:1143` IMAP / `127.0.0.1:1025` SMTP):**
+  1. Built-in **FSMP Local Dashboard** (`http://127.0.0.1:7780` with `FSMP_ADMIN_TOKEN`), **Tauri Desktop** ([desktop-tauri/](desktop-tauri/src-tauri/src/main.rs)), and **Android App** ([android-app/](android-app/app/src/main/java/org/fsmp/mail/MainActivity.java)).
+  2. **Mozilla Thunderbird (Desktop)** and **Thunderbird for Android / K-9 Mail** (1-click `.k9s` export supported via `/api/bridge/export-k9` or manual `Normal password` IMAP/SMTP setup).
+  3. **Standard RFC 3501 (`IMAP4rev1`) / RFC 5321 (`ESMTP`) clients** (verified continuously via Python `imaplib` & `smtplib` in [scripts/verify-lab.sh](scripts/verify-lab.sh)).
+- **Other closed-source or cloud-proxied clients:** Apps that route credentials or mail through remote vendor clouds instead of direct loopback TCP connections to `127.0.0.1` are incompatible by design; clients not listed above have not been tested against `fsmpd`.
+
+| Setting | Value |
+| :--- | :--- |
+| **Bridge Username / Email** | Native `<local>@<domain>.fsmp` (e.g., `alice@celeste-mja2.fsmp`) |
+| **Bridge Password** | Per-account CSPRNG password from Dashboard / **Bridge** tab |
+| **Incoming (`IMAP4rev1`)** | `127.0.0.1`, port `1143`, Security `None` (loopback only), `PLAIN` / `LOGIN` |
+| **Outgoing (`ESMTP`)** | `127.0.0.1`, port `1025`, Security `None` (loopback only), `PLAIN` / `LOGIN` |
 
 ---
 
-## Deep-Dive Documentation & Notices
+## 5. Build, Verification & Supply Chain Integrity
 
-| Document | Audience & Scope |
+Never install unverified binaries or bypass Android security warnings. Verify release checksums and signing certificates before installing any artifact:
+
+- **Verify Release Checksums:**
+  ```bash
+  sha256sum -c SHA256SUMS.txt
+  # Or when signed with minisign / gpg:
+  minisign -Vm SHA256SUMS.txt -p fsmp-release.pub
+  ```
+- **Verify Android APK Signature (`apksigner`):**
+  ```bash
+  apksigner verify --verbose --print-certs FSMP-Mail-v0.9.0.apk
+  ```
+  Compare the printed certificate `SHA-256 digest` against the fingerprint published in the corresponding signed release tag on [GitHub Releases](https://github.com/ilsuocero/fsmp/releases). *(Note: running `./android-app/build-apk.sh` locally without `FSMP_RELEASE_KEYSTORE` creates a local development keystore strictly for personal testing; official release builds require `FSMP_RELEASE_MODE=1` and an offline release keystore.)*
+- **F-Droid / Reproducible Packaging:** Reproducible recipe and Fastlane metadata live in [android-app/fdroid/org.fsmp.mail.yml](android-app/fdroid/org.fsmp.mail.yml) and [fastlane/metadata/android/en-US/](fastlane/metadata/android/en-US/short_description.txt).
+- **Generate Checksums:** Maintainers run [`scripts/release-checksums.sh`](scripts/release-checksums.sh) on built `dist/` bundles.
+
+---
+
+## 6. Documentation Map
+
+| Document | Scope |
 | :--- | :--- |
-| [FSMP_MANIFESTO.md](FSMP_MANIFESTO.md) | Vision and the 7 Inviolable Principles (`CC0-1.0`) |
-| [docs/MAILBOX_WORKFLOWS.md](docs/MAILBOX_WORKFLOWS.md) | Personal `p:` & organizational `o:` onboarding, `.fsmp-vault`, QR pairing, `3-of-5` `.fsmp-share` |
-| [docs/ENTERPRISE_GUIDE.md](docs/ENTERPRISE_GUIDE.md) | Founding `#org`, bounded `cert2:` / `invite2:`, revocation, `Model B` escrow & DNS anchoring |
-| [server-node/deploy/DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md) | Deploying a federated blind ZK-relay with Nginx or Apache 2.4 & mandatory security rules |
-| [docs/SECURITY_AND_THREAT_MODEL.md](docs/SECURITY_AND_THREAT_MODEL.md) | Deep cryptographic breakdown, Implemented vs. Roadmap matrix, Threat Model & legal positioning |
-| [DESIGN_DOC.md](DESIGN_DOC.md) & [docs/rfcs/](docs/rfcs/0001-addressing-and-pow-ledger.md) | Wire-format engineering design & formal RFCs `0001`–`0005` (`CC0-1.0`) |
-| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Full open-source credits, attributions & `BSD-3-Clause` / `MIT` / `Apache-2.0` dependency notices |
+| [DESIGN_DOC.md](DESIGN_DOC.md) | Engineering architecture across CDS, Wire, CRDT, Escrow, and Bridge |
+| [docs/SECURITY_AND_THREAT_MODEL.md](docs/SECURITY_AND_THREAT_MODEL.md) | Threat model, honest anti-spam & KT bounds, and eIDAS/PEC legal comparison |
+| [docs/SECURITY_INVARIANTS.md](docs/SECURITY_INVARIANTS.md) | Numbered security invariants mapped directly to Rust, Node, Web & Lab tests |
+| [docs/adr/0001-cryptographic-domains-and-fsmp-addressing.md](docs/adr/0001-cryptographic-domains-and-fsmp-addressing.md) | ADR-0001: Rationale for `.fsmp` cryptographic & DNS-anchored domains |
+| [docs/rfcs/0001–0005](docs/rfcs/0001-addressing-and-pow-ledger.md) | Formal `CC0-1.0` specifications & [canonical v0.9.0 test vectors](tests/vectors/fsmp-v0.9-vectors.json) |
+| [docs/MAILBOX_WORKFLOWS.md](docs/MAILBOX_WORKFLOWS.md) | Personal open-domain onboarding, `.fsmp-vault`, QR pairing, `AddressRedirect`, Shamir `3-of-5` |
+| [docs/ENTERPRISE_GUIDE.md](docs/ENTERPRISE_GUIDE.md) | Org domain setup (`acme-dc73.fsmp` / `company.it.fsmp`), `cert2:`/`invite2:`, revocation, Model B |
+| [server-node/deploy/DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md) | Deploying a blind transport relay or `1-Relay-1-CDS` behind Nginx / Apache 2.4 |
+| [docs/FAQ.md](docs/FAQ.md) | Candid answers comparing Delta Chat, Signal, Matrix, Proton, Zooko's triangle & PoW |
+| [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [GOVERNANCE.md](GOVERNANCE.md), [ROADMAP.md](ROADMAP.md) | Contributor quickstart, disclosure policy, CC0 vs. MIT/Apache-2.0 governance & M1–M5 roadmap |
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Open-source cryptographic and dependency notices |
