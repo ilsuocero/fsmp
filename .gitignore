@@ -3,6 +3,9 @@
 **/target/
 Cargo.lock
 **/Cargo.lock
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
 
 # Desktop Tauri build artifacts (bundles go to Releases)
 desktop-tauri/src-tauri/target/
@@ -30,6 +33,12 @@ data/
 
 # Android APK build artifacts & signing keys (binary APKs go to Releases)
 dist/
+*.apk
+*.idsig
+*.jks
+*.keystore
+SHA256SUMS.txt.minisig
+SHA256SUMS.txt.sig
 .android-build/
 android-app/keystore/
 android-app/app/build/

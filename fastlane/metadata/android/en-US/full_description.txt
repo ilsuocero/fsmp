@@ -1,0 +1,10 @@
+FSMP Mail runs the local Rust FSMP v0.9.0 daemon (fsmpd) on Android, giving you end-to-end encrypted .fsmp email with an authenticated localhost IMAP4rev1/ESMTP bridge for K-9 Mail and Thunderbird for Android.
+
+Security highlights:
+- Universal .fsmp cryptographic domains (<local>@<base>-<tag4>.fsmp) and DNS-anchored .fsmp domains.
+- Fixed 4096-byte FSMP02 wire frames with IETF X-Wing (ML-KEM-768 + X25519) + XChaCha20-Poly1305.
+- Both Ed25519 SignedNonRepudiable and 2-DH DeniableConfidential authentication modes.
+- Per-domain Key Transparency monitoring with rollback and split-view conflict alerts.
+- Android Keystore AES-256-GCM wrapped node secrets, Argon2id backups, and 3-of-5 Shamir recovery.
+
+Experimental Alpha: Protocol and code have not yet undergone an independent cryptographic audit.

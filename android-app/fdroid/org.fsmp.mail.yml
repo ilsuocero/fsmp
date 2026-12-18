@@ -1,0 +1,58 @@
+Categories:
+  - Email
+  - Internet
+  - Security
+License: MIT OR Apache-2.0
+AuthorName: FSMP Open Standard
+WebSite: https://github.com/ilsuocero/fsmp
+SourceCode: https://github.com/ilsuocero/fsmp
+IssueTracker: https://github.com/ilsuocero/fsmp/issues
+
+AutoName: FSMP Mail
+Summary: Sovereign post-quantum FSMP mail node and loopback IMAP/SMTP bridge
+
+Description: |-
+  FSMP Mail runs a local Rust daemon (fsmpd) implementing the Federated
+  Sovereign Mail Protocol (FSMP v0.9.0) directly on your Android device.
+
+  Features:
+  * Universal .fsmp cryptographic domain addresses (<local>@<base>-<tag4>.fsmp
+    and DNS-anchored <local>@<fqdn>.fsmp).
+  * End-to-end encrypted 4096-byte FSMP02 frames sealed with IETF X-Wing
+    hybrid post-quantum KEM (ML-KEM-768 + X25519) and XChaCha20-Poly1305.
+  * Localhost IMAP4rev1 (127.0.0.1:1143) and ESMTP (127.0.0.1:1025) bridge
+    for K-9 Mail and Thunderbird for Android.
+  * Per-domain Key Transparency verification, offline Argon2id vaults, and
+    3-of-5 Shamir key recovery.
+
+  WARNING: Experimental alpha protocol and reference implementation; not yet
+  independently audited. Do not use for high-risk or life-safety needs.
+
+RepoType: git
+Repo: https://github.com/ilsuocero/fsmp
+
+Builds:
+  - versionName: 0.9.0
+    versionCode: 20
+    commit: v0.9.0
+    output: dist/FSMP-Mail-v0.9.0.apk
+    srclibs:
+      - rustup@1.27.1
+    ndk: r26d
+    build:
+      - cmp -s bins/fsmpd/ui/index.html android-app/app/src/main/assets/www/index.html
+      - cmp -s bins/fsmpd/ui/fsmp-cert.js android-app/app/src/main/assets/www/fsmp-cert.js
+      - rustup target add aarch64-linux-android
+      - export TOOLCHAIN="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+      - export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+      - export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+      - export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+      - cargo build --release --target aarch64-linux-android -p fsmpd --locked
+      - mkdir -p android-app/app/build/jni/lib/arm64-v8a
+      - "$TOOLCHAIN/llvm-strip" target/aarch64-linux-android/release/fsmpd -o android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
+      - ./android-app/build-apk.sh
+
+AutoUpdateMode: Version v%v
+UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
+CurrentVersion: 0.9.0
+CurrentVersionCode: 20

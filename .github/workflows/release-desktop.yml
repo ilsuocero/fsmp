@@ -45,6 +45,21 @@ jobs:
           test -n "$DEB_FILE"
           cp -f "$DEB_FILE" desktop-tauri/src-tauri/target/release/bundle/deb/fsmp-mail-latest_amd64.deb
 
+      - name: Generate SHA256SUMS.txt for Release Bundles
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, pathlib
+          root = pathlib.Path("desktop-tauri/src-tauri/target/release/bundle")
+          lines = []
+          for p in sorted(root.rglob("*")):
+              if p.is_file() and p.name != "SHA256SUMS.txt":
+                  h = hashlib.sha256(p.read_bytes()).hexdigest()
+                  lines.append(f"{h}  {p.relative_to(root).as_posix()}")
+          (root / "SHA256SUMS.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+          print((root / "SHA256SUMS.txt").read_text(encoding="utf-8"))
+          PY
+
       - name: Upload Desktop Bundle Artifacts
         uses: actions/upload-artifact@v4
         with:

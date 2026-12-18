@@ -55,22 +55,51 @@ docker run --rm \
     ls -lh /work/android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
   '
 
-echo "=== 3. Generating alpha signing keystore (if missing) ==="
-if [[ ! -f "${KEYSTORE_DIR}/fsmp-alpha.jks" ]]; then
-  docker run --rm -v "${KEYSTORE_DIR}:/ks" eclipse-temurin:17-jdk-jammy \
-    keytool -genkeypair -v \
-      -keystore /ks/fsmp-alpha.jks \
-      -storepass fsmpalpha2026 \
-      -keypass fsmpalpha2026 \
-      -alias fsmpalpha \
-      -keyalg RSA -keysize 2048 -validity 3650 \
-      -dname "CN=FSMP Alpha, O=FSMP Open Standard, C=IT"
+echo "=== 3. Resolving APK signing keystore ==="
+RELEASE_MODE="${FSMP_RELEASE_MODE:-0}"
+KEYSTORE_FILE="${FSMP_RELEASE_KEYSTORE:-}"
+KEY_ALIAS="${FSMP_RELEASE_KEY_ALIAS:-}"
+KS_PASS="${FSMP_RELEASE_KS_PASS:-}"
+KEY_PASS="${FSMP_RELEASE_KEY_PASS:-}"
+
+if [[ -n "${KEYSTORE_FILE}" ]]; then
+  if [[ ! -f "${KEYSTORE_FILE}" || -z "${KEY_ALIAS}" || -z "${KS_PASS}" || -z "${KEY_PASS}" ]]; then
+    echo "ERROR: FSMP_RELEASE_KEYSTORE requires readable keystore file plus FSMP_RELEASE_KEY_ALIAS, FSMP_RELEASE_KS_PASS, and FSMP_RELEASE_KEY_PASS." >&2
+    exit 1
+  fi
+  mkdir -p "${BUILD_DIR}"
+  cp -f "${KEYSTORE_FILE}" "${BUILD_DIR}/signing-keystore.jks"
+  CONTAINER_KS="/work/android-app/app/build/signing-keystore.jks"
+else
+  if [[ "${RELEASE_MODE}" == "1" ]]; then
+    echo "ERROR: FSMP_RELEASE_MODE=1 forbids local dev/alpha keystore generation; supply FSMP_RELEASE_KEYSTORE." >&2
+    exit 1
+  fi
+  echo "WARNING: Using local development keystore (${KEYSTORE_DIR}/fsmp-alpha.jks); NOT for public releases."
+  if [[ ! -f "${KEYSTORE_DIR}/fsmp-alpha.jks" ]]; then
+    docker run --rm -v "${KEYSTORE_DIR}:/ks" eclipse-temurin:17-jdk-jammy \
+      keytool -genkeypair -v \
+        -keystore /ks/fsmp-alpha.jks \
+        -storepass fsmpalpha2026 \
+        -keypass fsmpalpha2026 \
+        -alias fsmpalpha \
+        -keyalg RSA -keysize 2048 -validity 3650 \
+        -dname "CN=FSMP Local Dev, O=FSMP Open Standard, C=IT"
+  fi
+  KEY_ALIAS="fsmpalpha"
+  KS_PASS="fsmpalpha2026"
+  KEY_PASS="fsmpalpha2026"
+  CONTAINER_KS="/work/android-app/keystore/fsmp-alpha.jks"
 fi
 
-echo "=== 4. Building & Signing FSMP-Mail-v0.8.1.apk ==="
+echo "=== 4. Building & Signing FSMP-Mail-v0.9.0.apk ==="
 docker run --rm \
   -v "${ROOT_DIR}:/work" \
   -v "${SDK_CACHE}:/sdk" \
+  -e SIGN_KS="${CONTAINER_KS}" \
+  -e SIGN_ALIAS="${KEY_ALIAS}" \
+  -e SIGN_KS_PASS="${KS_PASS}" \
+  -e SIGN_KEY_PASS="${KEY_PASS}" \
   eclipse-temurin:17-jdk-jammy \
   bash -euo pipefail -c '
     export DEBIAN_FRONTEND=noninteractive
@@ -121,18 +150,20 @@ docker run --rm \
 
     "${BT}/zipalign" -f -p 4 "${BLD}/with_bins.apk" "${BLD}/aligned.apk"
     "${BT}/apksigner" sign \
-      --ks /work/android-app/keystore/fsmp-alpha.jks \
-      --ks-pass pass:fsmpalpha2026 \
-      --key-pass pass:fsmpalpha2026 \
-      --ks-key-alias fsmpalpha \
+      --ks "${SIGN_KS}" \
+      --ks-pass "pass:${SIGN_KS_PASS}" \
+      --key-pass "pass:${SIGN_KEY_PASS}" \
+      --ks-key-alias "${SIGN_ALIAS}" \
       --out /work/dist/FSMP-Mail-v0.9.0.apk \
       "${BLD}/aligned.apk"
 
-    "${BT}/apksigner" verify --verbose /work/dist/FSMP-Mail-v0.9.0.apk
+    "${BT}/apksigner" verify --verbose --print-certs /work/dist/FSMP-Mail-v0.9.0.apk
     chown -R "$(stat -c %u:%g /work)" "${BLD}" /work/dist
   '
 
 cp -f "${APK_OUT}" "${APK_LATEST_OUT}"
+(cd "${DIST_DIR}" && sha256sum "$(basename "${APK_OUT}")" > "$(basename "${APK_OUT}").sha256")
 rm -rf "${BUILD_DIR}"
 rm -f "${ROOT_DIR}/Cargo.lock"
-ls -lh "${APK_OUT}" "${APK_LATEST_OUT}"
+ls -lh "${APK_OUT}" "${APK_OUT}.sha256" "${APK_LATEST_OUT}"
+cat "${APK_OUT}.sha256"
