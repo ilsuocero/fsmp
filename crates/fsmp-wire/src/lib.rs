@@ -305,7 +305,8 @@ impl TryFrom<WireAuthenticatedEnvelope> for AuthenticatedEnvelope {
 
     fn try_from(w: WireAuthenticatedEnvelope) -> Result<Self, Self::Error> {
         let c = w.content;
-        let sender_ed25519_pk = decode_fixed_hex::<32>(&c.sender_ed25519_pk_hex, "senderEd25519Pk")?;
+        let sender_ed25519_pk =
+            decode_fixed_hex::<32>(&c.sender_ed25519_pk_hex, "senderEd25519Pk")?;
         let sender_x25519_pk = decode_fixed_hex::<32>(&c.sender_x25519_pk_hex, "senderX25519Pk")?;
         let reply_pass_token = match c.reply_pass_token_hex {
             Some(ref h) => Some(decode_fixed_hex::<32>(h, "replyPassToken")?),
@@ -464,6 +465,7 @@ impl XWingKeyPair {
     }
 }
 
+#[allow(clippy::type_complexity)]
 pub fn xwing_encapsulate(
     recipient_x25519_pk: &[u8; 32],
     recipient_mlkem_ek: &[u8],
@@ -573,7 +575,11 @@ pub fn xwing_from_seed96(
     ml_z: [u8; 32],
 ) -> Result<XWingKeyPair, WireError> {
     let (ek, dk) = ml_kem_768::KG::keygen_from_seed(ml_d, ml_z);
-    XWingKeyPair::from_bytes(x25519_sk, dk.into_bytes().to_vec(), ek.into_bytes().to_vec())
+    XWingKeyPair::from_bytes(
+        x25519_sk,
+        dk.into_bytes().to_vec(),
+        ek.into_bytes().to_vec(),
+    )
 }
 
 pub fn compute_prekey_hint(ephem_x25519_pk: &[u8; 32], target_x25519_pk: &[u8; 32]) -> [u8; 4] {
@@ -811,8 +817,9 @@ pub fn verify_relay_auth(
     scope: &str,
 ) -> Result<(), WireError> {
     let pk_arr = decode_fixed_hex::<32>(pk_hex, "authPkHex")?;
-    let vk = VerifyingKey::from_bytes(&pk_arr)
-        .map_err(|_| WireError::AuthenticationFailed("invalid relay auth public key".to_string()))?;
+    let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| {
+        WireError::AuthenticationFailed("invalid relay auth public key".to_string())
+    })?;
     let sig_arr = decode_fixed_hex::<64>(sig_hex, "authSigHex")?;
     let sig = Signature::from_bytes(&sig_arr);
     let digest = compute_relay_auth_digest(action, mailbox_tag_hex, ts_ms, scope);
@@ -829,7 +836,11 @@ pub fn compute_frame_stamp_hash(frame: &[u8; FRAME_SIZE]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-fn finalize_frame_stamp(frame: &mut [u8; FRAME_SIZE], blind_pass: Option<[u8; 32]>, stamp_pow_bits: u32) {
+fn finalize_frame_stamp(
+    frame: &mut [u8; FRAME_SIZE],
+    blind_pass: Option<[u8; 32]>,
+    stamp_pow_bits: u32,
+) {
     if blind_pass.is_none() && stamp_pow_bits > 0 {
         let mut nonce: u64 = 0;
         loop {
@@ -845,6 +856,7 @@ fn finalize_frame_stamp(frame: &mut [u8; FRAME_SIZE], blind_pass: Option<[u8; 32
 
 /// Seals and packs an `AuthenticatedEnvelope` directly into an opaque 4096-byte `FSMP02` frame
 /// (`FrameKind::MailDirect` by default; use `seal_envelope_with_kind` for manifests/receipts).
+#[allow(clippy::too_many_arguments)]
 pub fn seal_envelope(
     content: EnvelopeContent,
     auth_mode: AuthMode,
@@ -1211,8 +1223,9 @@ pub fn open_asymmetric_frame(
     if 3 + json_len > plaintext.len() {
         return Err(WireError::Cbor("invalid inner envelope length".to_string()));
     }
-    let wire_authed: WireAuthenticatedEnvelope = serde_json::from_slice(&plaintext[3..3 + json_len])
-        .map_err(|e| WireError::Cbor(e.to_string()))?;
+    let wire_authed: WireAuthenticatedEnvelope =
+        serde_json::from_slice(&plaintext[3..3 + json_len])
+            .map_err(|e| WireError::Cbor(e.to_string()))?;
     let authed: AuthenticatedEnvelope = wire_authed.try_into()?;
     if authed.content.compliance_audited != is_model_b_wire {
         return Err(WireError::AuthenticationFailed(
@@ -1223,13 +1236,12 @@ pub fn open_asymmetric_frame(
     let digest = compute_content_digest(&authed.content);
     match authed.auth_mode {
         AuthMode::SignedNonRepudiable => {
-            let vk = VerifyingKey::from_bytes(&authed.content.sender_ed25519_pk)
-                .map_err(|_| WireError::AuthenticationFailed("invalid sender ed25519 pk".to_string()))?;
-            let sig_arr: [u8; 64] = authed
-                .auth_proof
-                .as_slice()
-                .try_into()
-                .map_err(|_| WireError::AuthenticationFailed("invalid signature length".to_string()))?;
+            let vk = VerifyingKey::from_bytes(&authed.content.sender_ed25519_pk).map_err(|_| {
+                WireError::AuthenticationFailed("invalid sender ed25519 pk".to_string())
+            })?;
+            let sig_arr: [u8; 64] = authed.auth_proof.as_slice().try_into().map_err(|_| {
+                WireError::AuthenticationFailed("invalid signature length".to_string())
+            })?;
             let sig = Signature::from_bytes(&sig_arr);
             vk.verify_strict(&digest, &sig).map_err(|_| {
                 WireError::AuthenticationFailed("Ed25519 signature verification failed".to_string())
@@ -1329,8 +1341,9 @@ pub fn open_asymmetric_frame_with_escrow(
     if 3 + json_len > plaintext.len() {
         return Err(WireError::Cbor("invalid inner envelope length".to_string()));
     }
-    let wire_authed: WireAuthenticatedEnvelope = serde_json::from_slice(&plaintext[3..3 + json_len])
-        .map_err(|e| WireError::Cbor(e.to_string()))?;
+    let wire_authed: WireAuthenticatedEnvelope =
+        serde_json::from_slice(&plaintext[3..3 + json_len])
+            .map_err(|e| WireError::Cbor(e.to_string()))?;
     let authed: AuthenticatedEnvelope = wire_authed.try_into()?;
     if !authed.content.compliance_audited {
         return Err(WireError::AuthenticationFailed(
@@ -1500,9 +1513,8 @@ fn blob_chunk_aad(idx: u32, total_chunks: u32) -> [u8; 26] {
     aad
 }
 
-pub fn encrypt_blob_chunks(
-    data: &[u8],
-) -> Result<([u8; 32], Vec<([u8; 32], Vec<u8>)>), WireError> {
+#[allow(clippy::type_complexity)]
+pub fn encrypt_blob_chunks(data: &[u8]) -> Result<([u8; 32], Vec<([u8; 32], Vec<u8>)>), WireError> {
     let mut k_blob = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut k_blob);
     let cipher = XChaCha20Poly1305::new((&k_blob).into());
@@ -1557,10 +1569,7 @@ pub fn encrypt_blob_chunks(
     Ok((k_blob, out))
 }
 
-pub fn decrypt_blob_chunks(
-    k_blob: &[u8; 32],
-    chunks: &[Vec<u8>],
-) -> Result<Vec<u8>, WireError> {
+pub fn decrypt_blob_chunks(k_blob: &[u8; 32], chunks: &[Vec<u8>]) -> Result<Vec<u8>, WireError> {
     let cipher = XChaCha20Poly1305::new(k_blob.into());
     let total_chunks: u32 = chunks
         .len()
@@ -1784,7 +1793,9 @@ pub fn derive_cert_key_argon2id(
         || !(1..=10).contains(&t_cost)
         || !(1..=4).contains(&p_cost)
     {
-        return Err(WireError::Kdf("Argon2id parameters out of safe bounds".to_string()));
+        return Err(WireError::Kdf(
+            "Argon2id parameters out of safe bounds".to_string(),
+        ));
     }
     let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
         .map_err(|e| WireError::Kdf(e.to_string()))?;
@@ -1914,7 +1925,10 @@ pub fn decrypt_sovereign_cert<T: for<'de> Deserialize<'de>>(
             cipher
                 .decrypt(
                     XNonce::from_slice(&nonce),
-                    Payload { msg: &ct, aad: &aad },
+                    Payload {
+                        msg: &ct,
+                        aad: &aad,
+                    },
                 )
                 .map_err(|_| WireError::Aead)?
         }
@@ -1969,7 +1983,11 @@ pub fn redeem_org_invite_file(
 
     Ok((
         addr,
-        format!("{}:{}", invite.org_root_pk_hex.to_ascii_lowercase(), chained_cert),
+        format!(
+            "{}:{}",
+            invite.org_root_pk_hex.to_ascii_lowercase(),
+            chained_cert
+        ),
     ))
 }
 
@@ -2030,14 +2048,13 @@ pub fn decrypt_any_vault_or_cert(
 }
 
 const RECOVERY_WORDS: [&str; 64] = [
-    "amber", "anchor", "atlas", "aurora", "beacon", "birch", "breeze", "bridge",
-    "canyon", "cedar", "cipher", "cloud", "cobalt", "comet", "compass", "coral",
-    "cosmos", "crystal", "cypress", "dawn", "delta", "dune", "ember", "falcon",
-    "fjord", "forest", "galaxy", "glacier", "granite", "harbor", "hazel", "horizon",
-    "indigo", "island", "jasper", "juniper", "lagoon", "lantern", "laurel", "lotus",
-    "meadow", "meteor", "mist", "nebula", "oak", "obsidian", "onyx", "orchid",
-    "osprey", "pebble", "phoenix", "pine", "prism", "quartz", "raven", "redwood",
-    "ridge", "river", "saffron", "sage", "sequoia", "sierra", "silver", "velvet",
+    "amber", "anchor", "atlas", "aurora", "beacon", "birch", "breeze", "bridge", "canyon", "cedar",
+    "cipher", "cloud", "cobalt", "comet", "compass", "coral", "cosmos", "crystal", "cypress",
+    "dawn", "delta", "dune", "ember", "falcon", "fjord", "forest", "galaxy", "glacier", "granite",
+    "harbor", "hazel", "horizon", "indigo", "island", "jasper", "juniper", "lagoon", "lantern",
+    "laurel", "lotus", "meadow", "meteor", "mist", "nebula", "oak", "obsidian", "onyx", "orchid",
+    "osprey", "pebble", "phoenix", "pine", "prism", "quartz", "raven", "redwood", "ridge", "river",
+    "saffron", "sage", "sequoia", "sierra", "silver", "velvet",
 ];
 
 /// Generates a CSPRNG memorable 5-word + hex suffix recovery passphrase (>= 28 chars, > 45 bits entropy).
@@ -2246,9 +2263,9 @@ pub struct ParsedQrPairingUri {
 
 pub fn parse_qr_pairing_uri(raw: &str) -> Result<ParsedQrPairingUri, WireError> {
     let trimmed = raw.trim();
-    let query = trimmed
-        .strip_prefix("fsmp-pair://v1?")
-        .ok_or_else(|| WireError::AuthenticationFailed("URI must start with fsmp-pair://v1?".to_string()))?;
+    let query = trimmed.strip_prefix("fsmp-pair://v1?").ok_or_else(|| {
+        WireError::AuthenticationFailed("URI must start with fsmp-pair://v1?".to_string())
+    })?;
 
     let mut relay_url: Option<String> = None;
     let mut session_id: Option<[u8; 16]> = None;
@@ -2257,7 +2274,9 @@ pub fn parse_qr_pairing_uri(raw: &str) -> Result<ParsedQrPairingUri, WireError> 
 
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').ok_or_else(|| {
-            WireError::AuthenticationFailed("malformed query parameter in QR pairing URI".to_string())
+            WireError::AuthenticationFailed(
+                "malformed query parameter in QR pairing URI".to_string(),
+            )
         })?;
         match k {
             "r" => {
@@ -2311,7 +2330,9 @@ pub fn parse_qr_pairing_uri(raw: &str) -> Result<ParsedQrPairingUri, WireError> 
             WireError::AuthenticationFailed("missing auth secret in QR pairing URI".to_string())
         })?,
         pk_tag_16: pk_tag_16.ok_or_else(|| {
-            WireError::AuthenticationFailed("missing X-Wing public key tag in QR pairing URI".to_string())
+            WireError::AuthenticationFailed(
+                "missing X-Wing public key tag in QR pairing URI".to_string(),
+            )
         })?,
     })
 }
@@ -2456,10 +2477,15 @@ mod tests {
         let (_, _, escrow_kp) = test_keys(33);
         let sender_x_pub = XPublicKey::from(&XStaticSecret::from(sender_x_sk)).to_bytes();
 
-        for escrow in [None, Some((&escrow_kp.x25519_pk, escrow_kp.mlkem_ek.as_slice()))] {
-            for mode in [AuthMode::SignedNonRepudiable, AuthMode::DeniableConfidential] {
-                let mut content =
-                    base_content(sender_ed.verifying_key().to_bytes(), sender_x_pub);
+        for escrow in [
+            None,
+            Some((&escrow_kp.x25519_pk, escrow_kp.mlkem_ek.as_slice())),
+        ] {
+            for mode in [
+                AuthMode::SignedNonRepudiable,
+                AuthMode::DeniableConfidential,
+            ] {
+                let mut content = base_content(sender_ed.verifying_key().to_bytes(), sender_x_pub);
                 if escrow.is_some() {
                     content.compliance_audited = true;
                     content.compliance_notice = Some("Model-B archival".to_string());
@@ -2557,8 +2583,7 @@ mod tests {
         let (_, _, kp) = test_keys(44);
         let sync_key = [55u8; 32];
         let payload = b"cbor-crdt-delta-bytes";
-        let frame =
-            pack_crdt_frame([3u8; 32], &sync_key, payload, None, 19500, 0).unwrap();
+        let frame = pack_crdt_frame([3u8; 32], &sync_key, payload, None, 19500, 0).unwrap();
         let (tag, decoded) = unpack_crdt_frame(&frame, &sync_key).unwrap();
         assert_eq!(tag, [3u8; 32]);
         assert_eq!(decoded, payload);
@@ -2672,7 +2697,9 @@ mod tests {
         let decoded: MailboxCertPayload =
             decrypt_sovereign_cert(&env, "luna-bosco-fiume-sole-2026").unwrap();
         assert_eq!(decoded.address, "alice.smith@celeste-aaaa.fsmp");
-        assert!(decrypt_sovereign_cert::<MailboxCertPayload>(&env, "wrong-pass-at-least-16").is_err());
+        assert!(
+            decrypt_sovereign_cert::<MailboxCertPayload>(&env, "wrong-pass-at-least-16").is_err()
+        );
 
         // Cross-language Argon2id test vector matching @noble/hashes in Node/Web
         let vec_key =
@@ -2758,9 +2785,14 @@ mod tests {
         let mut bad_rec = rec_otk.clone();
         bad_rec.x25519_pk_hex = hex::encode([0x99u8; 32]);
         assert!(verify_prekey_record(&bad_rec, &bob_tag_hex, &bob_pk_hex, now_ms).is_err());
-        assert!(verify_prekey_record(&rec_otk, &bob_tag_hex, &bob_pk_hex, now_ms + 90_000_000).is_err());
+        assert!(
+            verify_prekey_record(&rec_otk, &bob_tag_hex, &bob_pk_hex, now_ms + 90_000_000).is_err()
+        );
 
-        for mode in [AuthMode::SignedNonRepudiable, AuthMode::DeniableConfidential] {
+        for mode in [
+            AuthMode::SignedNonRepudiable,
+            AuthMode::DeniableConfidential,
+        ] {
             let content = base_content(alice_sk.verifying_key().to_bytes(), alice_kp.x25519_pk);
             let frame = seal_envelope(
                 content,
@@ -2781,7 +2813,10 @@ mod tests {
                 open_asymmetric_frame_any_key(&frame, &[&bob_static_kp, &spk, &otk]).unwrap();
             assert_eq!(matched_idx, 2);
             assert!(opened.auth_verified);
-            assert_eq!(opened.envelope.unwrap().content.subject, "FSMP02 Sovereign Test");
+            assert_eq!(
+                opened.envelope.unwrap().content.subject,
+                "FSMP02 Sovereign Test"
+            );
 
             // Once one-time prekey secret material is destroyed, even static+signed prekeys cannot open it
             assert!(open_asymmetric_frame_any_key(&frame, &[&bob_static_kp, &spk]).is_err());
@@ -2844,7 +2879,8 @@ mod tests {
 
     #[test]
     fn xwing_qr_pairing_roundtrip_and_mitm_rejection() {
-        let receiver = QrPairingReceiver::generate("https://relay-b.acme.example", 1_797_500_000_000).unwrap();
+        let receiver =
+            QrPairingReceiver::generate("https://relay-b.acme.example", 1_797_500_000_000).unwrap();
         let uri = receiver.pairing_uri();
         assert!(uri.starts_with("fsmp-pair://v1?"));
 

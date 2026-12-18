@@ -1,6 +1,7 @@
 use ed25519_dalek::SigningKey;
 use fsmp_identity::{
-    sign_org_delegation_cert_v2, FsmpAddress, OrgMailboxRevocation, OrgRootClaim,
+    derive_sovereign_domain, sign_org_delegation_cert_v2, DomainMailboxRevocation, DomainMode,
+    DomainRootClaim, FsmpAddress,
 };
 use fsmp_recovery::{split_secret, VerifiableShare};
 use fsmp_wire::{derive_org_escrow_xwing, derive_org_model_b_policy};
@@ -11,15 +12,15 @@ use std::path::PathBuf;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OrgRootVault {
-    org: String,
+    domain: String,
     relay_url: String,
     default_policy_tag: String,
     org_root_seed_hex: String,
-    org_root_pk_hex: String,
+    domain_pk_hex: String,
     shamir_3_of_5_shares: Vec<VerifiableShare>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     escrow_shamir_3_of_5_shares: Vec<VerifiableShare>,
-    org_claim: OrgRootClaim,
+    domain_claim: DomainRootClaim,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -73,9 +74,9 @@ fn get_arg(args: &[String], flag: &str) -> Option<String> {
 
 fn print_usage() {
     eprintln!(
-        "FSMP Organizational Authority Tool\n\
+        "FSMP Organizational Domain Authority Tool (v0.9.0)\n\
          Usage:\n  \
-           fsmp-org init --org <org> --relay <url> --vault <path.json> [--pow-bits 16] [--policy model-a|model-b]\n  \
+           fsmp-org init --org <base-or-fqdn> --relay <url> --vault <path.json> [--pow-bits 16] [--policy model-a|model-b] [--origin-relay-pk <64hex>]\n  \
            fsmp-org issue --vault <path.json> --handle <handle> [--policy model-a] [--max-epoch 1] [--valid-days 365] [--mailbox-pubkey-hex <64hex>] [--out <mailbox.json>]\n  \
            fsmp-org revoke --vault <path.json> --handle <handle> --min-epoch <n> [--revoked-pubkey-hex <64hex>]"
     );
@@ -102,9 +103,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn cmd_init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let org = get_arg(args, "--org")
-        .ok_or("missing --org")?
+    let raw_dom = get_arg(args, "--org")
+        .or_else(|| get_arg(args, "--domain"))
+        .ok_or("missing --org / --domain")?
         .trim()
+        .trim_end_matches(".fsmp")
         .to_lowercase();
     let relay = get_arg(args, "--relay")
         .ok_or("missing --relay")?
@@ -120,15 +123,6 @@ async fn cmd_init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (seed, shares) = if vault_path.exists() {
         let raw = std::fs::read(&vault_path)?;
         let existing: OrgRootVault = serde_json::from_slice(&raw)?;
-        if existing.org != org {
-            return Err(format!(
-                "vault at {} belongs to '{}', not '{}'",
-                vault_path.display(),
-                existing.org,
-                org
-            )
-            .into());
-        }
         (
             parse_hex32(&existing.org_root_seed_hex, "orgRootSeedHex")?,
             existing.shamir_3_of_5_shares,
@@ -151,31 +145,54 @@ async fn cmd_init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let root_sk = SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &seed));
-    let org_claim = OrgRootClaim::mine_and_sign(&org, &root_sk, &default_policy, 1, pow_bits)?;
+    let domain_pk_bytes = root_sk.verifying_key().to_bytes();
+    let domain = if raw_dom.contains('.') {
+        raw_dom.clone()
+    } else {
+        derive_sovereign_domain(&raw_dom, &domain_pk_bytes)?
+    };
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()?;
+    let origin_relay_pk = if let Some(pk) = get_arg(args, "--origin-relay-pk") {
+        pk.trim().to_ascii_lowercase()
+    } else {
+        hex::encode(domain_pk_bytes)
+    };
+
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let domain_claim = DomainRootClaim::mine_and_sign(
+        &domain,
+        &root_sk,
+        DomainMode::Org,
+        &default_policy,
+        &origin_relay_pk,
+        1,
+        now_ms,
+        pow_bits,
+    )?;
+
     let resp = client
-        .post(format!("{relay}/api/v1/ledger/org-claim"))
-        .json(&org_claim)
+        .post(format!("{relay}/api/v1/cds/domain-claim"))
+        .json(&domain_claim)
         .send()
         .await?;
     let status = resp.status();
     let body_text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("relay rejected org-claim ({status}): {body_text}").into());
+        return Err(format!("relay rejected domain-claim ({status}): {body_text}").into());
     }
 
     let vault = OrgRootVault {
-        org: org.clone(),
+        domain: domain.clone(),
         relay_url: relay.clone(),
         default_policy_tag: default_policy,
         org_root_seed_hex: hex::encode(seed),
-        org_root_pk_hex: org_claim.org_root_pk_hex.clone(),
+        domain_pk_hex: domain_claim.domain_pk_hex.clone(),
         shamir_3_of_5_shares: shares,
         escrow_shamir_3_of_5_shares: escrow_shares,
-        org_claim,
+        domain_claim,
     };
     write_secret_json(&vault_path, &vault)?;
 
@@ -183,8 +200,8 @@ async fn cmd_init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "status": "registered",
-            "org": org,
-            "orgRootPkHex": vault.org_root_pk_hex,
+            "domain": domain,
+            "domainPkHex": vault.domain_pk_hex,
             "relayUrl": relay,
             "vaultPath": vault_path.display().to_string(),
         }))?
@@ -217,7 +234,7 @@ fn cmd_issue(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let seed = parse_hex32(&vault.org_root_seed_hex, "orgRootSeedHex")?;
     let root_sk = SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &seed));
 
-    let address = FsmpAddress::parse(&format!("o:{handle}@{}", vault.org))?;
+    let address = FsmpAddress::parse(&format!("{handle}@{}.fsmp", vault.domain))?;
     let (mailbox_seed_hex, ed25519_pk_hex) = match get_arg(args, "--mailbox-pubkey-hex") {
         Some(pk_hex) => {
             let pk_bytes = parse_hex32(&pk_hex, "mailbox-pubkey-hex")?;
@@ -290,21 +307,16 @@ async fn cmd_revoke(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let vault: OrgRootVault = serde_json::from_slice(&raw)?;
     let seed = parse_hex32(&vault.org_root_seed_hex, "orgRootSeedHex")?;
     let root_sk = SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &seed));
-    let addr = FsmpAddress::parse(&format!("o:{handle}@{}", vault.org))?;
+    let addr = FsmpAddress::parse(&format!("{handle}@{}.fsmp", vault.domain))?;
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    let rev = OrgMailboxRevocation::sign(
-        &root_sk,
-        &addr,
-        min_epoch,
-        revoked_pk.as_deref(),
-        now_ms,
-    )?;
+    let rev =
+        DomainMailboxRevocation::sign(&root_sk, &addr, min_epoch, revoked_pk.as_deref(), now_ms)?;
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()?;
     let resp = client
-        .post(format!("{}/api/v1/ledger/org-revoke", vault.relay_url))
+        .post(format!("{}/api/v1/cds/org-revoke", vault.relay_url))
         .json(&rev)
         .send()
         .await?;

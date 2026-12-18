@@ -11,6 +11,9 @@ services:
       FSMP_STAMP_BITS: "12"
       FSMP_DATA_DIR: "/data"
       FSMP_ALLOW_PRIVATE_PEERS: "1"
+      FSMP_CDS_BASE: "celeste"
+      FSMP_CDS_SEED_HEX: "4444444444444444444444444444444444444444444444444444444444444444"
+      FSMP_DOMAIN_PROBATION_MS: "0"
     ports:
       - "127.0.0.1:7700:7700"
     volumes:
@@ -24,7 +27,7 @@ services:
     depends_on:
       - fsmp-relay
     environment:
-      FSMP_ADDRESS: "p:alice"
+      FSMP_ADDRESS: "alice@celeste-mja2.fsmp"
       FSMP_SELF_SYNC_SEED_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
       FSMP_RELAY_URL: "${FSMP_RELAY_URL:-http://fsmp-relay:7700}"
       FSMP_RELAYS: "${FSMP_RELAYS:-http://fsmp-relay:7700}"
@@ -54,7 +57,7 @@ services:
     depends_on:
       - fsmp-relay
     environment:
-      FSMP_ADDRESS: "p:alice"
+      FSMP_ADDRESS: "alice@celeste-mja2.fsmp"
       FSMP_SELF_SYNC_SEED_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
       FSMP_RELAY_URL: "${FSMP_RELAY_URL:-http://fsmp-relay:7700}"
       FSMP_RELAYS: "${FSMP_RELAYS:-http://fsmp-relay:7700}"
@@ -82,7 +85,7 @@ services:
     depends_on:
       - fsmp-relay
     environment:
-      FSMP_ADDRESS: "o:bob@acme"
+      FSMP_ADDRESS: "bob@acme-dc73.fsmp"
       FSMP_SELF_SYNC_SEED_HEX: "2222222222222222222222222222222222222222222222222222222222222222"
       FSMP_ORG_ROOT_SEED_HEX: "3333333333333333333333333333333333333333333333333333333333333333"
       FSMP_CLAIM_EPOCH: "2"

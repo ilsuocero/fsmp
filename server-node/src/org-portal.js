@@ -295,7 +295,7 @@ async function foundOrg() {
 
     const seedHex = FsmpCert.bytesToHex(FsmpCert.randomBytes(32));
     const mined = FsmpCert.mineOrgRootClaim(rawDomainInput, seedHex, domainPowBits, pol, {
-      originRelayPkHex: relayKtPkHex,
+      originRelayPkHex: '',
       mode: 'org',
     });
 

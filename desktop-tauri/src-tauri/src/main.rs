@@ -60,10 +60,7 @@ fn main() {
             .trim()
             .is_empty()
     {
-        std::env::set_var(
-            "FSMP_RELAYS",
-            "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com",
-        );
+        std::env::set_var("FSMP_RELAYS", "http://127.0.0.1:8787");
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()

@@ -21,7 +21,10 @@ const P2P_BLOB_MAX_AGE_SECS: u64 = 1800;
 pub async fn run_p2p_server(registry: Arc<AccountRegistry>, bind_addr: String) {
     let p2p_blobs_dir = registry.root_data_dir.join("p2p_blobs");
     if let Err(e) = std::fs::create_dir_all(&p2p_blobs_dir) {
-        warn!("Failed creating p2p_blobs dir {}: {e}", p2p_blobs_dir.display());
+        warn!(
+            "Failed creating p2p_blobs dir {}: {e}",
+            p2p_blobs_dir.display()
+        );
         return;
     }
 
@@ -75,10 +78,7 @@ fn prune_p2p_blobs(dir: &PathBuf) {
         if path.extension().and_then(|s| s.to_str()) != Some("bin") {
             continue;
         }
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(now);
+        let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(now);
         let age = now.duration_since(mtime).map(|d| d.as_secs()).unwrap_or(0);
         if age > P2P_BLOB_MAX_AGE_SECS {
             let _ = std::fs::remove_file(&path);
@@ -161,10 +161,17 @@ async fn get_direct_blob(
     Path(locator): Path<String>,
 ) -> impl IntoResponse {
     let clean = locator.trim().to_ascii_lowercase();
-    if clean.len() != 64 || !clean.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if clean.len() != 64
+        || !clean
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return (StatusCode::BAD_REQUEST, "Invalid locator").into_response();
     }
-    let blob_path = registry.root_data_dir.join("p2p_blobs").join(format!("{clean}.bin"));
+    let blob_path = registry
+        .root_data_dir
+        .join("p2p_blobs")
+        .join(format!("{clean}.bin"));
     match std::fs::read(&blob_path) {
         Ok(bytes) => (
             StatusCode::OK,
@@ -218,7 +225,10 @@ async fn post_direct_frame(
     let mut lane_is_priority = false;
     if !is_zero_pass {
         let pass_commit_hex = hex::encode(blake3_hash(blind_pass));
-        if target_state.consume_local_pass_commitment(&pass_commit_hex).await {
+        if target_state
+            .consume_local_pass_commitment(&pass_commit_hex)
+            .await
+        {
             lane_is_priority = true;
         }
     }
@@ -244,7 +254,9 @@ async fn post_direct_frame(
     if outcome == IngestOutcome::Undecryptable {
         return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "Recipient device lacks target prekey; retry via relay" })),
+            Json(
+                serde_json::json!({ "error": "Recipient device lacks target prekey; retry via relay" }),
+            ),
         ));
     }
 

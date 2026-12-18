@@ -14,10 +14,10 @@ use fsmp_crdt::{
     StoredMessage, SyncedPrekeySeed,
 };
 use fsmp_identity::{
-    derive_mnemonic_tag, parse_bridge_recipient, sign_org_delegation_cert_v2,
+    derive_domain_tag4, hrw_rank_relays, parse_bridge_recipient, sign_org_delegation_cert_v2,
     verify_kt_consistency_proof, verify_kt_inclusion_proof, verify_kt_sth, verify_merkle_proof,
-    EnterprisePolicy, FsmpAddress, InclusionProof, KtInclusionProof, NameClaim, OrgRootClaim,
-    RouteTarget, SignedTreeHead,
+    AddressRedirect, DomainMode, DomainRootClaim, EnterprisePolicy, FsmpAddress, FsmpDomain,
+    InclusionProof, KtInclusionProof, MailboxClaim, RelayCandidate, RouteTarget, SignedTreeHead,
 };
 use fsmp_recovery::{split_secret, VerifiableShare};
 use fsmp_wire::{
@@ -94,7 +94,8 @@ fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
                 return true;
             }
             // NAT64 64:ff9b::/96
-            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0
+            {
                 let v4 = std::net::Ipv4Addr::new(
                     (s[6] >> 8) as u8,
                     s[6] as u8,
@@ -149,7 +150,9 @@ async fn validate_remote_endpoint(
     let host_raw = parsed
         .host_str()
         .ok_or_else(|| "endpoint URL missing host".to_string())?;
-    let host = host_raw.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let host = host_raw
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     let port = parsed.port_or_known_default().unwrap_or(0);
     if is_direct_p2p && matches!(port, 7780 | 1143 | 1025) {
         return Err("blocked local daemon port on direct endpoint".to_string());
@@ -200,17 +203,18 @@ fn is_verified_same_org(
     my_addr: &FsmpAddress,
     my_org_root_pk_hex: Option<&str>,
     sender_addr: &FsmpAddress,
-    sender_org_root_pk_hex: Option<&str>,
+    sender_domain_pk_hex: Option<&str>,
+    sender_has_org_cert: bool,
 ) -> bool {
-    match (my_addr, sender_addr, my_org_root_pk_hex, sender_org_root_pk_hex) {
-        (
-            FsmpAddress::Organizational { org: my_org, .. },
-            FsmpAddress::Organizational { org: sender_org, .. },
-            Some(my_pk),
-            Some(sender_pk),
-        ) => {
+    if !sender_has_org_cert {
+        return false;
+    }
+    match (my_org_root_pk_hex, sender_domain_pk_hex) {
+        (Some(my_pk), Some(sender_pk)) => {
             !my_pk.trim().is_empty()
-                && my_org.eq_ignore_ascii_case(sender_org)
+                && my_addr
+                    .domain_str()
+                    .eq_ignore_ascii_case(&sender_addr.domain_str())
                 && my_pk.trim().eq_ignore_ascii_case(sender_pk.trim())
         }
         _ => false,
@@ -270,7 +274,7 @@ pub struct OutgoingAttachment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedVerifiedClaim {
-    pub claim: NameClaim,
+    pub claim: MailboxClaim,
     pub verified_at_ms: u64,
 }
 
@@ -289,19 +293,37 @@ pub struct PinnedOrgRoot {
     pub org_root_pk_hex: String,
     pub epoch: u64,
     pub anchor_tier: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsConflictAlert {
+    pub conflict_type: String,
+    pub domain: String,
+    pub subject: String,
+    pub local_hash_hex: String,
+    pub remote_hash_hex: String,
+    pub relay_url: String,
+    pub details: String,
+    pub detected_at_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RelayOrgLookupResponse {
-    org_claim: OrgRootClaim,
+struct RelayDomainLookupResponse {
+    domain_claim: DomainRootClaim,
     claim_hash_hex: String,
     #[serde(default)]
     anchor_tier: Option<String>,
     #[serde(default)]
-    sth: Option<SignedTreeHead>,
+    domains_sth: Option<SignedTreeHead>,
     #[serde(default)]
-    kt_proof: Option<KtInclusionProof>,
+    domains_kt_proof: Option<KtInclusionProof>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    sth: Option<SignedTreeHead>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -312,6 +334,8 @@ struct RelayClaimResponse {
     claim_hash_hex: String,
     proof: InclusionProof,
     #[serde(default)]
+    domain_claim: Option<DomainRootClaim>,
+    #[serde(default)]
     sth: Option<SignedTreeHead>,
     #[serde(default)]
     kt_proof: Option<KtInclusionProof>,
@@ -320,16 +344,22 @@ struct RelayClaimResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayBucketEntry {
-    claim: NameClaim,
+    claim: MailboxClaim,
     claim_hash_hex: String,
     proof: InclusionProof,
     #[serde(default)]
     kt_proof: Option<KtInclusionProof>,
+    #[serde(default)]
+    redirect: Option<AddressRedirect>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayBucketResponse {
+    #[serde(default)]
+    domain_claim: Option<DomainRootClaim>,
+    #[serde(default)]
+    anchor_tier: Option<String>,
     #[serde(default)]
     sth: Option<SignedTreeHead>,
     entries: Vec<RelayBucketEntry>,
@@ -339,6 +369,47 @@ struct RelayBucketResponse {
 #[serde(rename_all = "camelCase")]
 struct RelayKtConsistencyResponse {
     proof: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayOpenDomainSummary {
+    pub domain: String,
+    pub domain_pk_hex: String,
+    pub mode: String,
+    pub status: String,
+    pub anchor_tier: String,
+    pub default_policy_tag: String,
+    pub origin_relay_pk_hex: String,
+    #[serde(default)]
+    pub tree_size: u64,
+    #[serde(default)]
+    pub mailbox_count: u64,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayDomainsListResponse {
+    #[serde(default)]
+    domains: Vec<RelayOpenDomainSummary>,
+    #[serde(default)]
+    sth: Option<SignedTreeHead>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayBindResponse {
+    domain_pk_hex: String,
+    cds_bind_sig_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayConflictsApiResponse {
+    #[serde(default)]
+    conflicts: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,7 +428,10 @@ const MAX_CLIENT_STAMP_POW_BITS: u32 = 18;
 #[serde(rename_all = "camelCase")]
 struct RelayHealthResponse {
     claim_pow_bits: Option<u32>,
+    #[allow(dead_code)]
+    domain_pow_bits: Option<u32>,
     stamp_pow_bits: Option<u32>,
+    relay_kt_pk_hex: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -481,6 +555,8 @@ struct PersistedSyncState {
     pinned_relay_sths: HashMap<String, PinnedRelaySth>,
     #[serde(default)]
     pinned_org_roots: HashMap<String, PinnedOrgRoot>,
+    #[serde(default)]
+    cds_conflicts: Vec<CdsConflictAlert>,
     crdt: MailboxCrdtEngine,
     #[serde(default)]
     legacy_outbox: Vec<LegacyOutboxItem>,
@@ -519,6 +595,8 @@ pub struct AppState {
     pub verified_claims: RwLock<HashMap<String, CachedVerifiedClaim>>,
     pub pinned_relay_sths: RwLock<HashMap<String, PinnedRelaySth>>,
     pub pinned_org_roots: RwLock<HashMap<String, PinnedOrgRoot>>,
+    pub cds_conflicts: RwLock<Vec<CdsConflictAlert>>,
+    pub relay_pk_map: RwLock<HashMap<String, String>>,
     pub prekeys: RwLock<LocalPrekeyVault>,
     pub mail_cursors: RwLock<HashMap<String, u64>>,
     pub crdt_cursors: RwLock<HashMap<String, u64>>,
@@ -532,8 +610,18 @@ pub struct AppState {
     pub relay_stamp_pow_bits: RwLock<u32>,
 }
 
+type ResolveClaimFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<(MailboxClaim, EnterprisePolicy), String>>
+            + Send
+            + 'a,
+    >,
+>;
+
 impl AppState {
-    pub async fn init(config: DaemonConfig) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn init(
+        config: DaemonConfig,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         crate::registry::ensure_private_dir(&config.data_dir)?;
         crate::registry::ensure_private_dir(&config.data_dir.join("attachments"))?;
 
@@ -543,61 +631,65 @@ impl AppState {
         let ml_d = derive_key(b"FSMP-MLKEM-D-v1", &config.self_sync_seed);
         let ml_z = derive_key(b"FSMP-MLKEM-Z-v1", &config.self_sync_seed);
         let (ek, dk) = ml_kem_768::KG::keygen_from_seed(ml_d, ml_z);
-        let xwing_kp =
-            XWingKeyPair::from_bytes(x25519_sk, dk.into_bytes().to_vec(), ek.into_bytes().to_vec())?;
+        let xwing_kp = XWingKeyPair::from_bytes(
+            x25519_sk,
+            dk.into_bytes().to_vec(),
+            ek.into_bytes().to_vec(),
+        )?;
 
         let sync_key = derive_key(b"FSMP-SYNC-KEY-v1", &config.self_sync_seed);
-        let mailbox_tag = derive_key(
-            b"FSMP-MBOX-TAG-v1",
-            &master_sk.verifying_key().to_bytes(),
-        );
+        let mailbox_tag = derive_key(b"FSMP-MBOX-TAG-v1", &master_sk.verifying_key().to_bytes());
         let crdt_auth_sk_bytes = derive_key(b"FSMP-CRDT-AUTH-SK-v2", &sync_key);
         let crdt_auth_sk = SigningKey::from_bytes(&crdt_auth_sk_bytes);
         let crdt_sync_tag = derive_key(
             b"FSMP-MBOX-TAG-v1",
             &crdt_auth_sk.verifying_key().to_bytes(),
         );
-        let mnemonic_tag = derive_mnemonic_tag(&master_sk.verifying_key().to_bytes());
-
-        let (policy, model_b_trustee_shares) = if let Ok(explicit_pol) =
-            EnterprisePolicy::from_policy_tag(&config.org_policy_mode)
-        {
-            (explicit_pol, vec![])
-        } else if config.org_policy_mode == "model-b" {
-            if let Some(root_seed) = config.org_root_seed {
-                let (escrow_seed, kp) = derive_org_escrow_xwing(&root_seed)?;
-                let shares = split_secret(&escrow_seed, 3, 5)?;
-                (
-                    EnterprisePolicy::ModelBThresholdEscrow {
-                        threshold: 3,
-                        total: 5,
-                        escrow_x25519_pk_hex: hex::encode(kp.x25519_pk),
-                        escrow_mlkem768_pk_hex: hex::encode(kp.mlkem_ek),
-                    },
-                    shares,
-                )
-            } else {
-                let escrow_seed = derive_key(b"FSMP-MODEL-B-ESCROW", &config.self_sync_seed);
-                let ex_sk = XStaticSecret::from(derive_key(b"FSMP-ESCROW-X", &escrow_seed));
-                let ex_pk = XPublicKey::from(&ex_sk);
-                let (e_ek, _) = ml_kem_768::KG::keygen_from_seed(
-                    derive_key(b"FSMP-ESCROW-MLD", &escrow_seed),
-                    derive_key(b"FSMP-ESCROW-MLZ", &escrow_seed),
-                );
-                let shares = split_secret(&escrow_seed, 2, 3)?;
-                (
-                    EnterprisePolicy::ModelBThresholdEscrow {
-                        threshold: 2,
-                        total: 3,
-                        escrow_x25519_pk_hex: hex::encode(ex_pk.to_bytes()),
-                        escrow_mlkem768_pk_hex: hex::encode(e_ek.into_bytes()),
-                    },
-                    shares,
-                )
+        let mnemonic_tag = match &config.address.domain {
+            FsmpDomain::Sovereign { tag4, .. } => tag4.clone(),
+            FsmpDomain::DnsAnchored { .. } => {
+                derive_domain_tag4(&master_sk.verifying_key().to_bytes())
             }
-        } else {
-            (EnterprisePolicy::ModelAPureZk, vec![])
         };
+
+        let (policy, model_b_trustee_shares) =
+            if let Ok(explicit_pol) = EnterprisePolicy::from_policy_tag(&config.org_policy_mode) {
+                (explicit_pol, vec![])
+            } else if config.org_policy_mode == "model-b" {
+                if let Some(root_seed) = config.org_root_seed {
+                    let (escrow_seed, kp) = derive_org_escrow_xwing(&root_seed)?;
+                    let shares = split_secret(&escrow_seed, 3, 5)?;
+                    (
+                        EnterprisePolicy::ModelBThresholdEscrow {
+                            threshold: 3,
+                            total: 5,
+                            escrow_x25519_pk_hex: hex::encode(kp.x25519_pk),
+                            escrow_mlkem768_pk_hex: hex::encode(kp.mlkem_ek),
+                        },
+                        shares,
+                    )
+                } else {
+                    let escrow_seed = derive_key(b"FSMP-MODEL-B-ESCROW", &config.self_sync_seed);
+                    let ex_sk = XStaticSecret::from(derive_key(b"FSMP-ESCROW-X", &escrow_seed));
+                    let ex_pk = XPublicKey::from(&ex_sk);
+                    let (e_ek, _) = ml_kem_768::KG::keygen_from_seed(
+                        derive_key(b"FSMP-ESCROW-MLD", &escrow_seed),
+                        derive_key(b"FSMP-ESCROW-MLZ", &escrow_seed),
+                    );
+                    let shares = split_secret(&escrow_seed, 2, 3)?;
+                    (
+                        EnterprisePolicy::ModelBThresholdEscrow {
+                            threshold: 2,
+                            total: 3,
+                            escrow_x25519_pk_hex: hex::encode(ex_pk.to_bytes()),
+                            escrow_mlkem768_pk_hex: hex::encode(e_ek.into_bytes()),
+                        },
+                        shares,
+                    )
+                }
+            } else {
+                (EnterprisePolicy::ModelAPureZk, vec![])
+            };
 
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let device_path = config.data_dir.join("device.json");
@@ -619,10 +711,9 @@ impl AppState {
         let dev_signing = SigningKey::from_bytes(&persisted_dev.device_sk);
         let dev_pk_bytes = dev_signing.verifying_key().to_bytes();
         let master_pk_bytes = master_sk.verifying_key().to_bytes();
-        let needs_grant = persisted_dev
-            .grant
-            .as_ref()
-            .is_none_or(|g| g.verify(&master_pk_bytes, now_ms).is_err() || g.device_pk != dev_pk_bytes);
+        let needs_grant = persisted_dev.grant.as_ref().is_none_or(|g| {
+            g.verify(&master_pk_bytes, now_ms).is_err() || g.device_pk != dev_pk_bytes
+        });
         if needs_grant || !device_path.exists() {
             let issued_at = persisted_dev.created_at_ms.unwrap_or(now_ms);
             persisted_dev.created_at_ms = Some(issued_at);
@@ -636,7 +727,7 @@ impl AppState {
             ));
             let dev_bytes = serde_json::to_vec_pretty(&persisted_dev)?;
             crate::registry::write_private_file(&device_path, &dev_bytes)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                .map_err(std::io::Error::other)?;
         }
         let local_grant = persisted_dev.grant.clone().unwrap();
 
@@ -652,6 +743,7 @@ impl AppState {
                 verified_claims: HashMap::new(),
                 pinned_relay_sths: HashMap::new(),
                 pinned_org_roots: HashMap::new(),
+                cds_conflicts: Vec::new(),
                 crdt: MailboxCrdtEngine::new(persisted_dev.device_id, now_ms),
                 legacy_outbox: Vec::new(),
                 inbound_policy: Some(config.default_inbound_policy.clone()),
@@ -714,7 +806,7 @@ impl AppState {
         let http = client_builder.build()?;
 
         let initial_relays = if config.relay_urls.is_empty() {
-            vec!["http://127.0.0.1:7700".to_string()]
+            vec!["http://127.0.0.1:8787".to_string()]
         } else {
             config.relay_urls.clone()
         };
@@ -741,6 +833,8 @@ impl AppState {
             verified_claims: RwLock::new(persisted_state.verified_claims),
             pinned_relay_sths: RwLock::new(persisted_state.pinned_relay_sths),
             pinned_org_roots: RwLock::new(persisted_state.pinned_org_roots),
+            cds_conflicts: RwLock::new(persisted_state.cds_conflicts),
+            relay_pk_map: RwLock::new(HashMap::new()),
             prekeys: RwLock::new(prekey_vault),
             mail_cursors: RwLock::new(persisted_state.mail_cursors_by_relay),
             crdt_cursors: RwLock::new(persisted_state.crdt_cursors_by_relay),
@@ -761,6 +855,121 @@ impl AppState {
         self.known_relays.read().await.clone()
     }
 
+    pub async fn hrw_ranked_relays(&self, mailbox_tag: &[u8; 32]) -> Vec<String> {
+        let relays = self.active_relays().await;
+        if relays.len() <= 1 {
+            return relays;
+        }
+        let pk_map = self.relay_pk_map.read().await;
+        let candidates: Vec<RelayCandidate> = relays
+            .iter()
+            .map(|url| {
+                let relay_id = pk_map
+                    .get(url)
+                    .cloned()
+                    .unwrap_or_else(|| hex::encode(blake3::hash(url.as_bytes()).as_bytes()));
+                let subnet_key = reqwest::Url::parse(url).ok().and_then(|u| {
+                    let h = u.host_str()?;
+                    if let Ok(std::net::IpAddr::V4(v4)) = h.parse::<std::net::IpAddr>() {
+                        let [a, b, c, _] = v4.octets();
+                        Some(format!("ipv4:{a}.{b}.{c}.0/24"))
+                    } else {
+                        Some(format!("host:{}", h.to_ascii_lowercase()))
+                    }
+                });
+                RelayCandidate {
+                    url: url.clone(),
+                    relay_id,
+                    subnet_key,
+                }
+            })
+            .collect();
+        let ranked = hrw_rank_relays(
+            b"FSMP-TRANSPORT-v1",
+            mailbox_tag,
+            &candidates,
+            relays.len(),
+            true,
+        );
+        if ranked.is_empty() {
+            relays
+        } else {
+            ranked.into_iter().map(|c| c.url).collect()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_cds_conflict(
+        &self,
+        conflict_type: &str,
+        domain: &str,
+        subject: &str,
+        local_hash_hex: &str,
+        remote_hash_hex: &str,
+        relay_url: &str,
+        details: &str,
+    ) {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        warn!(
+            "SECURITY_CONFLICT [{}] {} ({}) via {}: {}",
+            conflict_type, subject, domain, relay_url, details
+        );
+        let mut changed = false;
+        {
+            let mut list = self.cds_conflicts.write().await;
+            let already = list.iter().any(|c| {
+                c.conflict_type == conflict_type
+                    && c.subject == subject
+                    && c.local_hash_hex == local_hash_hex
+                    && c.remote_hash_hex == remote_hash_hex
+            });
+            if !already {
+                if list.len() >= 128 {
+                    list.remove(0);
+                }
+                list.push(CdsConflictAlert {
+                    conflict_type: conflict_type.to_string(),
+                    domain: domain.to_string(),
+                    subject: subject.to_string(),
+                    local_hash_hex: local_hash_hex.to_string(),
+                    remote_hash_hex: remote_hash_hex.to_string(),
+                    relay_url: relay_url.to_string(),
+                    details: details.to_string(),
+                    detected_at_ms: now_ms,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_state().await;
+        }
+    }
+
+    pub async fn fetch_open_domains(&self) -> Result<Vec<RelayOpenDomainSummary>, String> {
+        let relays = self.active_relays().await;
+        let mut last_err = String::from("no relays available");
+        for relay in relays {
+            let url = format!("{relay}/api/v1/cds/domains?mode=open&status=active");
+            let Ok(resp) = self.http.get(&url).send().await else {
+                last_err = format!("failed querying open domains from {relay}");
+                continue;
+            };
+            if !resp.status().is_success() {
+                last_err = format!("open domains ({relay}) returned {}", resp.status());
+                continue;
+            }
+            if let Ok(parsed) = resp.json::<RelayDomainsListResponse>().await {
+                if let Some(ref sth) = parsed.sth {
+                    let _ = self
+                        .verify_and_pin_domain_sth("__domains__", &relay, sth)
+                        .await;
+                }
+                return Ok(parsed.domains);
+            }
+        }
+        Err(last_err)
+    }
+
     pub async fn persist_state(&self) {
         let crdt = self.crdt.read().await.clone();
         let mail_cursors_by_relay = self.mail_cursors.read().await.clone();
@@ -768,6 +977,7 @@ impl AppState {
         let verified_claims = self.verified_claims.read().await.clone();
         let pinned_relay_sths = self.pinned_relay_sths.read().await.clone();
         let pinned_org_roots = self.pinned_org_roots.read().await.clone();
+        let cds_conflicts = self.cds_conflicts.read().await.clone();
         let legacy_outbox = self.legacy_outbox.read().await.clone();
         let inbound_policy = self.inbound_policy.read().await.clone();
         let issued_pass_commitments = self.issued_pass_commitments.read().await.clone();
@@ -792,6 +1002,7 @@ impl AppState {
             verified_claims,
             pinned_relay_sths,
             pinned_org_roots,
+            cds_conflicts,
             crdt,
             legacy_outbox,
             inbound_policy: Some(inbound_policy),
@@ -807,6 +1018,7 @@ impl AppState {
         let relays = self.active_relays().await;
         let mut max_claim = self.config.claim_pow_bits;
         let mut max_stamp = self.config.stamp_pow_bits;
+        let mut primary_origin_pk = String::new();
         for relay in &relays {
             let url = format!("{relay}/health");
             if let Ok(resp) = self.http.get(&url).send().await {
@@ -818,10 +1030,20 @@ impl AppState {
                         if let Some(sb) = h.stamp_pow_bits {
                             max_stamp = max_stamp.max(sb.clamp(8, MAX_CLIENT_STAMP_POW_BITS));
                         }
+                        if let Some(pk) = h.relay_kt_pk_hex {
+                            let clean = pk.trim().to_ascii_lowercase();
+                            if !clean.is_empty() {
+                                if primary_origin_pk.is_empty() {
+                                    primary_origin_pk = clean.clone();
+                                }
+                                self.relay_pk_map.write().await.insert(relay.clone(), clean);
+                            }
+                        }
                     }
                 }
             }
         }
+        let _ = primary_origin_pk;
         *self.relay_claim_pow_bits.write().await = max_claim;
         *self.relay_stamp_pow_bits.write().await = max_stamp;
     }
@@ -837,7 +1059,7 @@ impl AppState {
     pub async fn register_claim_with_retry(&self) {
         self.sync_relay_pow_difficulty().await;
         let claim_pow_bits = self.effective_claim_pow_bits().await;
-        let mut claim = match NameClaim::mine_and_sign(
+        let mut claim = match MailboxClaim::mine_and_sign(
             &self.config.address,
             &self.master_sk,
             &self.xwing_kp.x25519_pk,
@@ -845,57 +1067,79 @@ impl AppState {
             &self.mailbox_tag,
             &self.policy,
             self.config.claim_epoch.max(1),
+            None,
             claim_pow_bits,
         ) {
             Ok(c) => c,
             Err(e) => {
-                warn!("failed mining NameClaim: {e}");
+                warn!("failed mining MailboxClaim: {e}");
                 return;
             }
         };
 
-        let mut pending_org_claim: Option<OrgRootClaim> = None;
-        if let FsmpAddress::Organizational { org, .. } = &self.config.address {
-            if let Some(root_seed) = self.config.org_root_seed {
-                let root_sk = SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &root_seed));
-                let org_pow = claim_pow_bits.saturating_add(2);
-                let default_org_policy = self.policy.to_policy_tag();
-                match OrgRootClaim::mine_and_sign(org, &root_sk, &default_org_policy, 1, org_pow) {
-                    Ok(oc) => {
-                        pending_org_claim = Some(oc);
-                        if let Ok((rpk, rsig)) = sign_org_delegation_cert_v2(
-                            &root_sk,
-                            &self.config.address,
-                            &claim.ed25519_pk_hex,
-                            &claim.policy_tag,
-                            claim.epoch,
-                            0,
-                        ) {
-                            claim = claim.with_org_cert(rpk, rsig);
-                        }
+        let dom_str = self.config.address.domain_str();
+        let mut pending_domain_claim: Option<DomainRootClaim> = None;
+        if let Some(root_seed) = self.config.org_root_seed {
+            let root_sk = SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &root_seed));
+            let domain_pk_hex = hex::encode(root_sk.verifying_key().to_bytes());
+            let origin_relay_pk = domain_pk_hex.clone();
+            let org_pow = claim_pow_bits.saturating_add(2);
+            let default_org_policy = self.policy.to_policy_tag();
+            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+            match DomainRootClaim::mine_and_sign(
+                &dom_str,
+                &root_sk,
+                DomainMode::Org,
+                &default_org_policy,
+                &origin_relay_pk,
+                1,
+                now_ms,
+                org_pow,
+            ) {
+                Ok(dc) => {
+                    pending_domain_claim = Some(dc);
+                    if let Ok((rpk, rsig)) = sign_org_delegation_cert_v2(
+                        &root_sk,
+                        &self.config.address,
+                        &claim.ed25519_pk_hex,
+                        &claim.policy_tag,
+                        claim.epoch,
+                        0,
+                    ) {
+                        claim = claim.with_org_cert(rpk, rsig);
                     }
-                    Err(e) => warn!("failed mining OrgRootClaim for {org}: {e}"),
                 }
-            } else if let Some((rpk, rsig)) = &self.config.org_cert {
-                claim = claim.with_org_cert(rpk.clone(), rsig.clone());
-            } else {
-                warn!(
-                    "FSMP_ALERT: Organizational address {} requires FSMP_ORG_CERT",
-                    self.config.address
-                );
+                Err(e) => warn!("failed mining DomainRootClaim for {dom_str}: {e}"),
             }
+        } else if let Some((rpk, rsig)) = &self.config.org_cert {
+            claim = claim.with_org_cert(rpk.clone(), rsig.clone());
         }
 
         for attempt in 1..=15 {
             let relays = self.active_relays().await;
             let mut registered_any = false;
             for relay_url in &relays {
-                if let Some(ref org_claim) = pending_org_claim {
-                    let org_url = format!("{relay_url}/api/v1/ledger/org-claim");
-                    let _ = self.http.post(&org_url).json(org_claim).send().await;
+                if let Some(ref dom_claim) = pending_domain_claim {
+                    let dom_url = format!("{relay_url}/api/v1/cds/domain-claim");
+                    let _ = self.http.post(&dom_url).json(dom_claim).send().await;
                 }
-                let url = format!("{relay_url}/api/v1/ledger/claim");
-                match self.http.post(&url).json(&claim).send().await {
+                let mut claim_to_send = claim.clone();
+                if claim_to_send.org_cert_sig_hex.is_none()
+                    && claim_to_send.cds_bind_sig_hex.is_none()
+                    && claim_to_send.epoch == 1
+                {
+                    let bind_url = format!("{relay_url}/api/v1/cds/bind");
+                    if let Ok(bres) = self.http.post(&bind_url).json(&claim_to_send).send().await {
+                        if bres.status().is_success() {
+                            if let Ok(b) = bres.json::<RelayBindResponse>().await {
+                                claim_to_send = claim_to_send
+                                    .with_cds_bind(b.domain_pk_hex, b.cds_bind_sig_hex);
+                            }
+                        }
+                    }
+                }
+                let url = format!("{relay_url}/api/v1/cds/claim");
+                match self.http.post(&url).json(&claim_to_send).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         if let Ok(body) = resp.json::<RelayClaimResponse>().await {
                             if verify_merkle_proof(
@@ -906,8 +1150,13 @@ impl AppState {
                             .is_ok()
                             {
                                 *self.merkle_root.write().await = Some(body.proof.root_hex);
+                                if let Some(ref dc) = body.domain_claim {
+                                    let _ = dc;
+                                }
                                 if let Some(ref sth) = body.sth {
-                                    let _ = self.verify_and_pin_relay_sth(relay_url, sth).await;
+                                    let _ = self
+                                        .verify_and_pin_domain_sth(&dom_str, relay_url, sth)
+                                        .await;
                                     if let Some(ref ktp) = body.kt_proof {
                                         let _ = verify_kt_inclusion_proof(ktp, sth);
                                     }
@@ -919,7 +1168,7 @@ impl AppState {
                     Ok(resp) => {
                         let status = resp.status();
                         let text = resp.text().await.unwrap_or_default();
-                        warn!("ledger claim ({relay_url}) attempt {attempt} status {status}: {text}");
+                        warn!("CDS claim ({relay_url}) attempt {attempt} status {status}: {text}");
                         if matches!(status.as_u16(), 403 | 409) {
                             let msg = format!(
                                 "Identity {} rejected by {relay_url} ({status}): {text}",
@@ -931,7 +1180,7 @@ impl AppState {
                         }
                     }
                     Err(e) => {
-                        warn!("ledger claim ({relay_url}) attempt {attempt} waiting: {e}");
+                        warn!("CDS claim ({relay_url}) attempt {attempt} waiting: {e}");
                     }
                 }
             }
@@ -939,7 +1188,7 @@ impl AppState {
                 *self.identity_error.write().await = None;
                 self.announce_presence_once().await;
                 info!(
-                    "Registered {} on PoW ledger (mnemonic tag #{}, relays={})",
+                    "Registered {} on CDS ledger (domain tag #{}, relays={})",
                     self.config.address,
                     self.mnemonic_tag,
                     relays.len()
@@ -952,8 +1201,7 @@ impl AppState {
 
     pub async fn refresh_peers(&self) {
         let current = self.active_relays().await;
-        let allow_private =
-            std::env::var("FSMP_ALLOW_PRIVATE_PEERS").ok().as_deref() == Some("1");
+        let allow_private = std::env::var("FSMP_ALLOW_PRIVATE_PEERS").ok().as_deref() == Some("1");
         let mut discovered: Vec<String> = Vec::new();
         for relay in &current {
             let url = format!("{relay}/api/v1/peers");
@@ -961,13 +1209,45 @@ impl AppState {
                 if resp.status().is_success() {
                     if let Ok(body) = resp.json::<RelayPeersResponse>().await {
                         for p in body.peers {
-                            if let Ok(ep) =
-                                validate_remote_endpoint(&p, allow_private, false).await
+                            if let Ok(ep) = validate_remote_endpoint(&p, allow_private, false).await
                             {
                                 if !discovered.contains(&ep.clean_url) {
                                     discovered.push(ep.clean_url);
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            let conf_url = format!("{relay}/api/v1/cds/conflicts?limit=50");
+            if let Ok(resp) = self.http.get(&conf_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(cbody) = resp.json::<RelayConflictsApiResponse>().await {
+                        for item in cbody.conflicts {
+                            let ctype = item
+                                .get("conflictType")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("relay_conflict");
+                            let dom = item.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+                            let subj = item.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+                            let lh = item
+                                .get("localHashHex")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let rh = item
+                                .get("remoteHashHex")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            self.record_cds_conflict(
+                                ctype,
+                                dom,
+                                subj,
+                                lh,
+                                rh,
+                                relay,
+                                "Reported by relay CDS conflict log",
+                            )
+                            .await;
                         }
                     }
                 }
@@ -988,71 +1268,156 @@ impl AppState {
         self.sync_relay_pow_difficulty().await;
     }
 
-    pub async fn verify_and_pin_relay_sth(
+    pub async fn verify_and_pin_domain_sth(
         &self,
+        domain: &str,
         relay: &str,
         sth: &SignedTreeHead,
     ) -> Result<(), String> {
-        verify_kt_sth(sth).map_err(|e| format!("KT STH invalid for {relay}: {e}"))?;
-        let existing = { self.pinned_relay_sths.read().await.get(relay).cloned() };
+        let clean_dom = domain.trim().to_ascii_lowercase();
+        if !sth.domain.trim().eq_ignore_ascii_case(&clean_dom) {
+            return Err(format!(
+                "KT STH domain mismatch on {relay}: expected {clean_dom}, got {}",
+                sth.domain
+            ));
+        }
+        verify_kt_sth(sth).map_err(|e| format!("KT STH invalid for {relay}/{clean_dom}: {e}"))?;
+        let pin_key = format!("{clean_dom}||{relay}");
+        let existing = { self.pinned_relay_sths.read().await.get(&pin_key).cloned() };
         if let Some(pin) = existing {
-            if !pin.relay_kt_pk_hex.eq_ignore_ascii_case(&sth.relay_kt_pk_hex) {
+            if !pin
+                .relay_kt_pk_hex
+                .eq_ignore_ascii_case(&sth.relay_kt_pk_hex)
+            {
                 let msg = format!(
-                    "SECURITY: KT relay signing key changed on {relay} (pinned {}, got {})",
+                    "SECURITY: KT relay signing key changed on {relay} for {clean_dom} (pinned {}, got {})",
                     pin.relay_kt_pk_hex, sth.relay_kt_pk_hex
                 );
-                warn!("FSMP_ALERT: {msg}");
+                self.record_cds_conflict(
+                    "kt_key_changed",
+                    &clean_dom,
+                    &clean_dom,
+                    &pin.relay_kt_pk_hex,
+                    &sth.relay_kt_pk_hex,
+                    relay,
+                    &msg,
+                )
+                .await;
                 return Err(msg);
             }
             if sth.tree_size < pin.tree_size {
                 let msg = format!(
-                    "SECURITY: KT tree size rollback detected on {relay} ({} -> {})",
+                    "SECURITY: KT tree size rollback detected on {relay} for {clean_dom} ({} -> {})",
                     pin.tree_size, sth.tree_size
                 );
-                warn!("FSMP_ALERT: {msg}");
+                self.record_cds_conflict(
+                    "kt_rollback",
+                    &clean_dom,
+                    &clean_dom,
+                    &pin.root_hex,
+                    &sth.root_hex,
+                    relay,
+                    &msg,
+                )
+                .await;
                 return Err(msg);
             }
             if sth.tree_size == pin.tree_size {
                 if !pin.root_hex.eq_ignore_ascii_case(&sth.root_hex) {
-                    let msg = format!("SECURITY: KT split-view root mismatch detected on {relay}");
-                    warn!("FSMP_ALERT: {msg}");
+                    let msg = format!(
+                        "SECURITY: KT equivocation / split-view root mismatch detected on {relay} for {clean_dom}"
+                    );
+                    self.record_cds_conflict(
+                        "kt_split_view",
+                        &clean_dom,
+                        &clean_dom,
+                        &pin.root_hex,
+                        &sth.root_hex,
+                        relay,
+                        &msg,
+                    )
+                    .await;
                     return Err(msg);
                 }
-                return Ok(());
+            } else {
+                let enc_dom = clean_dom.replace(' ', "");
+                let cons_url = format!(
+                    "{relay}/api/v1/cds/domain/{enc_dom}/kt/consistency?from={}&to={}",
+                    pin.tree_size, sth.tree_size
+                );
+                let resp = self
+                    .http
+                    .get(&cons_url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("KT consistency fetch failed ({relay}): {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("KT consistency HTTP {}", resp.status()));
+                }
+                let cons: RelayKtConsistencyResponse = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("invalid KT consistency json ({relay}): {e}"))?;
+                if let Err(e) = verify_kt_consistency_proof(
+                    pin.tree_size,
+                    sth.tree_size,
+                    &pin.root_hex,
+                    &sth.root_hex,
+                    &cons.proof,
+                ) {
+                    let msg = format!(
+                        "SECURITY: KT consistency proof failed on {relay} for {clean_dom}: {e}"
+                    );
+                    self.record_cds_conflict(
+                        "kt_inconsistency",
+                        &clean_dom,
+                        &clean_dom,
+                        &pin.root_hex,
+                        &sth.root_hex,
+                        relay,
+                        &msg,
+                    )
+                    .await;
+                    return Err(msg);
+                }
             }
-            let cons_url = format!(
-                "{relay}/api/v1/kt/consistency?from={}&to={}",
-                pin.tree_size, sth.tree_size
+        }
+
+        // Cross-mirror split-view check: compare same treeSize against other pinned relays for this domain
+        let prefix_needle = format!("{clean_dom}||");
+        let conflicting_peer: Option<(String, String)> = {
+            let pins = self.pinned_relay_sths.read().await;
+            pins.iter()
+                .filter(|(k, v)| {
+                    k.starts_with(&prefix_needle)
+                        && *k != &pin_key
+                        && v.tree_size == sth.tree_size
+                        && sth.tree_size > 0
+                        && !v.root_hex.eq_ignore_ascii_case(&sth.root_hex)
+                })
+                .map(|(k, v)| (k.clone(), v.root_hex.clone()))
+                .next()
+        };
+        if let Some((other_key, other_root)) = conflicting_peer {
+            let msg = format!(
+                "SECURITY: Cross-mirror KT split-view detected for {clean_dom} at treeSize={} ({relay} vs {other_key})",
+                sth.tree_size
             );
-            let resp = self
-                .http
-                .get(&cons_url)
-                .send()
-                .await
-                .map_err(|e| format!("KT consistency fetch failed ({relay}): {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("KT consistency HTTP {}", resp.status()));
-            }
-            let cons: RelayKtConsistencyResponse = resp
-                .json()
-                .await
-                .map_err(|e| format!("invalid KT consistency json ({relay}): {e}"))?;
-            verify_kt_consistency_proof(
-                pin.tree_size,
-                sth.tree_size,
-                &pin.root_hex,
+            self.record_cds_conflict(
+                "kt_cross_mirror_split_view",
+                &clean_dom,
+                &clean_dom,
+                &other_root,
                 &sth.root_hex,
-                &cons.proof,
+                relay,
+                &msg,
             )
-            .map_err(|e| {
-                let msg = format!("SECURITY: KT consistency proof failed on {relay}: {e}");
-                warn!("FSMP_ALERT: {msg}");
-                msg
-            })?;
+            .await;
+            return Err(msg);
         }
 
         self.pinned_relay_sths.write().await.insert(
-            relay.to_string(),
+            pin_key,
             PinnedRelaySth {
                 relay_kt_pk_hex: sth.relay_kt_pk_hex.to_ascii_lowercase(),
                 tree_size: sth.tree_size,
@@ -1108,7 +1473,8 @@ impl AppState {
             let crdt = self.crdt.read().await;
             let vault = self.prekeys.read().await;
             let mut has_signed = vault.signed_prekeys.iter().any(|k| {
-                k.expires_at_ms > now_ms + 86_400_000 && !crdt.consumed_prekey_ids.contains(&k.prekey_id)
+                k.expires_at_ms > now_ms + 86_400_000
+                    && !crdt.consumed_prekey_ids.contains(&k.prekey_id)
             });
             let mut otk_ids = HashSet::new();
             for k in &vault.one_time_prekeys {
@@ -1259,7 +1625,7 @@ impl AppState {
         }
         let scope = hex::encode(blake3::hash(scope_parts.join(",").as_bytes()).as_bytes());
         let tag_hex = hex::encode(self.mailbox_tag);
-        let relays = self.active_relays().await;
+        let relays = self.hrw_ranked_relays(&self.mailbox_tag).await;
         let body = serde_json::json!({
             "mailboxTagHex": tag_hex,
             "signedPrekey": signed_rec,
@@ -1268,7 +1634,8 @@ impl AppState {
 
         let mut any_published = false;
         for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
-            let hdrs = Self::relay_auth_headers(&self.master_sk, "prekeys_publish", &tag_hex, &scope);
+            let hdrs =
+                Self::relay_auth_headers(&self.master_sk, "prekeys_publish", &tag_hex, &scope);
             if let Ok(resp) = self
                 .http
                 .post(format!("{relay}/api/v1/prekeys/publish"))
@@ -1304,9 +1671,16 @@ impl AppState {
         }
     }
 
-    async fn fetch_verified_recipient_prekey(&self, claim: &NameClaim) -> Option<([u8; 32], Vec<u8>)> {
+    async fn fetch_verified_recipient_prekey(
+        &self,
+        claim: &MailboxClaim,
+    ) -> Option<([u8; 32], Vec<u8>)> {
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        let relays = self.active_relays().await;
+        let tag_bytes: [u8; 32] = hex::decode(&claim.mailbox_tag_hex)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .unwrap_or([0u8; 32]);
+        let relays = self.hrw_ranked_relays(&tag_bytes).await;
         for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
             let url = format!("{relay}/api/v1/prekeys/fetch/{}", claim.mailbox_tag_hex);
             let Ok(Ok(resp)) = tokio::time::timeout(
@@ -1323,7 +1697,10 @@ impl AppState {
             let Ok(bundle) = resp.json::<RelayPrekeyFetchResponse>().await else {
                 continue;
             };
-            for candidate in [bundle.prekey, bundle.signed_fallback].into_iter().flatten() {
+            for candidate in [bundle.prekey, bundle.signed_fallback]
+                .into_iter()
+                .flatten()
+            {
                 match verify_prekey_record(
                     &candidate,
                     &claim.mailbox_tag_hex,
@@ -1343,250 +1720,312 @@ impl AppState {
         None
     }
 
-    async fn verify_and_pin_org_root(
+    async fn pin_verified_domain_root(
         &self,
         relay: &str,
-        org: &str,
-    ) -> Result<OrgRootClaim, String> {
-        let clean_org = org.trim().to_ascii_lowercase();
-        let url = format!("{relay}/api/v1/ledger/org/{clean_org}");
+        domain: &str,
+        domain_claim: &DomainRootClaim,
+        anchor_tier: &str,
+    ) -> Result<(), String> {
+        let clean_dom = domain.trim().to_ascii_lowercase();
+        let min_pow = self.effective_claim_pow_bits().await + 2;
+        domain_claim
+            .verify(min_pow)
+            .map_err(|e| format!("domain root verification failed for {clean_dom}: {e}"))?;
+        if !domain_claim.domain.eq_ignore_ascii_case(&clean_dom) {
+            return Err(format!("domain root name mismatch for {clean_dom}"));
+        }
+        let pk_lower = domain_claim.domain_pk_hex.to_ascii_lowercase();
+        let mode_str = domain_claim.mode.as_str().to_string();
+        {
+            let mut pins = self.pinned_org_roots.write().await;
+            if let Some(existing) = pins.get(&clean_dom) {
+                if existing.org_root_pk_hex != pk_lower {
+                    let dns_upgrade =
+                        anchor_tier == "dns-verified" && existing.anchor_tier != "dns-verified";
+                    if !dns_upgrade {
+                        let msg =
+                            format!("SECURITY: pinned domain root key changed for {clean_dom}");
+                        let old_pk = existing.org_root_pk_hex.clone();
+                        drop(pins);
+                        self.record_cds_conflict(
+                            "domain_split",
+                            &clean_dom,
+                            &clean_dom,
+                            &old_pk,
+                            &pk_lower,
+                            relay,
+                            &msg,
+                        )
+                        .await;
+                        return Err(msg);
+                    }
+                } else if domain_claim.epoch < existing.epoch {
+                    return Err(format!(
+                        "SECURITY: domain root epoch rollback rejected for {clean_dom}"
+                    ));
+                }
+            }
+            pins.insert(
+                clean_dom,
+                PinnedOrgRoot {
+                    org_root_pk_hex: pk_lower,
+                    epoch: domain_claim.epoch,
+                    anchor_tier: anchor_tier.to_string(),
+                    mode: mode_str,
+                },
+            );
+        }
+        self.persist_state().await;
+        Ok(())
+    }
+
+    async fn verify_and_pin_domain_root(
+        &self,
+        relay: &str,
+        domain: &str,
+    ) -> Result<DomainRootClaim, String> {
+        let clean_dom = domain.trim().to_ascii_lowercase();
+        let url = format!("{relay}/api/v1/cds/domain/{clean_dom}");
         let resp = self
             .http
             .get(&url)
             .send()
             .await
-            .map_err(|e| format!("org lookup failed ({relay}/{clean_org}): {e}"))?;
+            .map_err(|e| format!("domain lookup failed ({relay}/{clean_dom}): {e}"))?;
         if !resp.status().is_success() {
             return Err(format!(
-                "org lookup ({clean_org}) returned HTTP {}",
+                "domain lookup ({clean_dom}) returned HTTP {}",
                 resp.status()
             ));
         }
-        let body: RelayOrgLookupResponse = resp
+        let body: RelayDomainLookupResponse = resp
             .json()
             .await
-            .map_err(|e| format!("invalid org lookup json ({clean_org}): {e}"))?;
-        let sth = body
-            .sth
+            .map_err(|e| format!("invalid domain lookup json ({clean_dom}): {e}"))?;
+        let d_sth = body
+            .domains_sth
             .as_ref()
-            .ok_or_else(|| format!("SECURITY: relay {relay} omitted KT STH on org lookup"))?;
-        self.verify_and_pin_relay_sth(relay, sth).await?;
+            .ok_or_else(|| format!("SECURITY: relay {relay} omitted __domains__ KT STH"))?;
+        self.verify_and_pin_domain_sth("__domains__", relay, d_sth)
+            .await?;
         let ktp = body
-            .kt_proof
+            .domains_kt_proof
             .as_ref()
-            .ok_or_else(|| format!("SECURITY: relay {relay} omitted KT proof for org:{clean_org}"))?;
-        if !body.org_claim.org.eq_ignore_ascii_case(&clean_org) {
-            return Err(format!("org claim name mismatch for {clean_org}"));
-        }
+            .ok_or_else(|| format!("SECURITY: relay {relay} omitted KT proof for {clean_dom}"))?;
         let min_pow = self.effective_claim_pow_bits().await + 2;
-        let computed_org_hash = body
-            .org_claim
+        let computed_dom_hash = body
+            .domain_claim
             .verify(min_pow)
-            .map_err(|e| format!("org claim verification failed for {clean_org}: {e}"))?;
-        if !hex::encode(computed_org_hash).eq_ignore_ascii_case(&body.claim_hash_hex) {
-            return Err(format!("org claim hash mismatch for {clean_org}"));
+            .map_err(|e| format!("domain claim verification failed for {clean_dom}: {e}"))?;
+        if !hex::encode(computed_dom_hash).eq_ignore_ascii_case(&body.claim_hash_hex) {
+            return Err(format!("domain claim hash mismatch for {clean_dom}"));
         }
-        verify_kt_inclusion_proof(ktp, sth)
-            .map_err(|e| format!("org KT inclusion proof invalid for {clean_org}: {e}"))?;
-        if ktp.entry.subject != format!("org:{clean_org}")
-            || !ktp
-                .entry
-                .claim_hash_hex
-                .eq_ignore_ascii_case(&body.claim_hash_hex)
+        verify_kt_inclusion_proof(ktp, d_sth)
+            .map_err(|e| format!("domain KT inclusion proof invalid for {clean_dom}: {e}"))?;
+        if ktp.entry.subject != clean_dom
             || !ktp
                 .entry
                 .pk_hex
-                .eq_ignore_ascii_case(&body.org_claim.org_root_pk_hex)
-            || ktp.entry.epoch != body.org_claim.epoch
+                .eq_ignore_ascii_case(&body.domain_claim.domain_pk_hex)
+            || ktp.entry.epoch != body.domain_claim.epoch
         {
-            return Err(format!("org KT entry metadata mismatch for {clean_org}"));
+            return Err(format!("domain KT entry metadata mismatch for {clean_dom}"));
         }
-
         let tier = body
             .anchor_tier
             .clone()
             .unwrap_or_else(|| "sovereign-pow".to_string());
-        let pk_lower = body.org_claim.org_root_pk_hex.to_ascii_lowercase();
-        {
-            let mut pins = self.pinned_org_roots.write().await;
-            if let Some(existing) = pins.get(&clean_org) {
-                if existing.org_root_pk_hex != pk_lower {
-                    let dns_upgrade =
-                        tier == "dns-verified" && existing.anchor_tier != "dns-verified";
-                    if !dns_upgrade {
-                        return Err(format!(
-                            "SECURITY: pinned org root key changed for {clean_org}"
-                        ));
-                    }
-                } else if body.org_claim.epoch < existing.epoch {
-                    return Err(format!(
-                        "SECURITY: org root epoch rollback rejected for {clean_org}"
-                    ));
-                }
-            }
-            pins.insert(
-                clean_org,
-                PinnedOrgRoot {
-                    org_root_pk_hex: pk_lower,
-                    epoch: body.org_claim.epoch,
-                    anchor_tier: tier,
-                },
-            );
-        }
-        self.persist_state().await;
-        Ok(body.org_claim)
+        self.pin_verified_domain_root(relay, &clean_dom, &body.domain_claim, &tier)
+            .await?;
+        Ok(body.domain_claim)
     }
 
-    /// Resolves a recipient using 16-bit prefix-bucket k-anonymity + Merkle inclusion proof check
-    /// + KT STH consistency pinning + Client-side Key Pinning cache across all known relays.
     pub async fn resolve_k_anon(
         &self,
         target: &FsmpAddress,
-    ) -> Result<(NameClaim, EnterprisePolicy), String> {
-        let prefix = target.prefix_bucket_hex();
-        let canonical = target.canonical();
-        let relays = self.active_relays().await;
-        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        let min_pow_bits = self.effective_claim_pow_bits().await.min(self.config.claim_pow_bits);
+    ) -> Result<(MailboxClaim, EnterprisePolicy), String> {
+        self.resolve_k_anon_hops(target, 0).await
+    }
 
-        let mut any_relay_responded = false;
-        let mut last_err = String::from("no relays configured");
-        let mut verification_err: Option<String> = None;
+    fn resolve_k_anon_hops<'a>(
+        &'a self,
+        target: &'a FsmpAddress,
+        hop: u8,
+    ) -> ResolveClaimFuture<'a> {
+        Box::pin(async move {
+            if hop > 3 {
+                return Err("address redirect loop exceeded max 3 hops".to_string());
+            }
+            let prefix = target.prefix_bucket_hex();
+            let dom = target.domain_str();
+            let canonical = target.canonical();
+            let relays = self.active_relays().await;
+            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+            let min_pow_bits = self
+                .effective_claim_pow_bits()
+                .await
+                .min(self.config.claim_pow_bits);
 
-        for relay in relays {
-            let url = format!("{relay}/api/v1/ledger/bucket/{prefix}");
-            let resp = match self.http.get(&url).send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = format!("relay lookup ({relay}) failed: {e}");
+            let mut any_relay_responded = false;
+            let mut last_err = String::from("no relays configured");
+            let mut verification_err: Option<String> = None;
+
+            for relay in relays {
+                let url = format!("{relay}/api/v1/cds/domain/{dom}/bucket/{prefix}");
+                let resp = match self.http.get(&url).send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = format!("relay lookup ({relay}) failed: {e}");
+                        continue;
+                    }
+                };
+                if !resp.status().is_success() {
+                    last_err = format!("CDS bucket lookup ({relay}) error: {}", resp.status());
                     continue;
                 }
-            };
-            if !resp.status().is_success() {
-                last_err = format!("ledger lookup ({relay}) error: {}", resp.status());
-                continue;
-            }
-            let bucket: RelayBucketResponse = match resp.json().await {
-                Ok(b) => b,
-                Err(e) => {
-                    last_err = format!("invalid bucket json ({relay}): {e}");
-                    continue;
-                }
-            };
-            let Some(ref sth) = bucket.sth else {
-                last_err = format!("SECURITY: relay {relay} omitted mandatory KT STH");
-                warn!("{last_err}");
-                continue;
-            };
-            if let Err(e) = self.verify_and_pin_relay_sth(&relay, sth).await {
-                last_err = e;
-                continue;
-            }
-            any_relay_responded = true;
-
-            let mut target_claim: Option<NameClaim> = None;
-            let mut verified_candidates: Vec<NameClaim> = Vec::new();
-            for entry in bucket.entries {
-                let Ok(computed_hash) = entry.claim.verify_at(min_pow_bits, Some(now_ms)) else {
+                let bucket: RelayBucketResponse = match resp.json().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        last_err = format!("invalid bucket json ({relay}): {e}");
+                        continue;
+                    }
+                };
+                let Some(ref sth) = bucket.sth else {
+                    last_err =
+                        format!("SECURITY: relay {relay} omitted mandatory KT STH for {dom}");
+                    warn!("{last_err}");
                     continue;
                 };
-                if !hex::encode(computed_hash).eq_ignore_ascii_case(&entry.claim_hash_hex) {
+                if let Err(e) = self.verify_and_pin_domain_sth(&dom, &relay, sth).await {
+                    last_err = e;
+                    verification_err = Some(last_err.clone());
                     continue;
                 }
-                if entry.claim.address.starts_with("o:")
-                    && (entry.claim.org_root_pk_hex.is_none()
-                        || entry.claim.org_cert_sig_hex.is_none())
-                {
-                    continue;
-                }
-                if verify_merkle_proof(&entry.claim.address, &entry.claim_hash_hex, &entry.proof)
-                    .is_err()
-                {
-                    continue;
-                }
-                let Some(ref ktp) = entry.kt_proof else {
-                    continue;
-                };
-                if verify_kt_inclusion_proof(ktp, sth).is_err()
-                    || ktp.entry.subject != entry.claim.address
-                    || !ktp
-                        .entry
-                        .claim_hash_hex
-                        .eq_ignore_ascii_case(&entry.claim_hash_hex)
-                    || !ktp
-                        .entry
-                        .pk_hex
-                        .eq_ignore_ascii_case(&entry.claim.ed25519_pk_hex)
-                    || ktp.entry.epoch != entry.claim.epoch
-                {
-                    continue;
-                }
-
-                if entry.claim.address == canonical {
-                    target_claim = Some(entry.claim.clone());
-                }
-                if !entry.claim.address.starts_with("o:") || entry.claim.address == canonical {
-                    verified_candidates.push(entry.claim);
-                }
-            }
-
-            if let Some(ref claim) = target_claim {
-                if let FsmpAddress::Organizational { org, .. } = target {
-                    let org_claim = match self.verify_and_pin_org_root(&relay, org).await {
-                        Ok(oc) => oc,
+                let domain_claim = match bucket.domain_claim.clone() {
+                    Some(dc) => {
+                        let tier = bucket.anchor_tier.as_deref().unwrap_or("sovereign-pow");
+                        if let Err(e) = self.pin_verified_domain_root(&relay, &dom, &dc, tier).await
+                        {
+                            last_err = e;
+                            verification_err = Some(last_err.clone());
+                            continue;
+                        }
+                        dc
+                    }
+                    None => match self.verify_and_pin_domain_root(&relay, &dom).await {
+                        Ok(dc) => dc,
                         Err(e) => {
                             last_err = e;
                             verification_err = Some(last_err.clone());
                             continue;
                         }
+                    },
+                };
+                any_relay_responded = true;
+
+                let mut target_claim: Option<MailboxClaim> = None;
+                let mut target_redirect: Option<AddressRedirect> = None;
+                let mut verified_candidates: Vec<MailboxClaim> = Vec::new();
+                for entry in bucket.entries {
+                    let Ok(computed_hash) = entry.claim.verify_against_domain(
+                        &domain_claim,
+                        None,
+                        min_pow_bits,
+                        Some(now_ms),
+                    ) else {
+                        continue;
                     };
-                    if !claim
-                        .org_root_pk_hex
-                        .as_deref()
-                        .is_some_and(|pk| pk.eq_ignore_ascii_case(&org_claim.org_root_pk_hex))
-                    {
-                        last_err = format!(
-                            "SECURITY: claim {} orgRootPkHex does not match verified org {org}",
-                            claim.address
-                        );
-                        warn!("{last_err}");
-                        verification_err = Some(last_err.clone());
+                    if !hex::encode(computed_hash).eq_ignore_ascii_case(&entry.claim_hash_hex) {
                         continue;
                     }
-                    if org_claim.default_policy_tag.starts_with("model-b:")
-                        && claim.policy_tag != org_claim.default_policy_tag
+                    if verify_merkle_proof(
+                        &entry.claim.address,
+                        &entry.claim_hash_hex,
+                        &entry.proof,
+                    )
+                    .is_err()
                     {
-                        last_err = format!(
-                            "SECURITY: claim {} stripped mandatory org Model B policy",
-                            claim.address
-                        );
-                        warn!("{last_err}");
-                        verification_err = Some(last_err.clone());
                         continue;
+                    }
+                    let Some(ref ktp) = entry.kt_proof else {
+                        continue;
+                    };
+                    if verify_kt_inclusion_proof(ktp, sth).is_err()
+                        || ktp.entry.subject != entry.claim.address
+                        || !ktp
+                            .entry
+                            .claim_hash_hex
+                            .eq_ignore_ascii_case(&entry.claim_hash_hex)
+                        || !ktp
+                            .entry
+                            .pk_hex
+                            .eq_ignore_ascii_case(&entry.claim.ed25519_pk_hex)
+                        || ktp.entry.epoch != entry.claim.epoch
+                    {
+                        continue;
+                    }
+
+                    if entry.claim.address == canonical {
+                        target_claim = Some(entry.claim.clone());
+                        target_redirect = entry.redirect.clone();
+                    }
+                    if domain_claim.mode == DomainMode::Open || entry.claim.address == canonical {
+                        verified_candidates.push(entry.claim);
                     }
                 }
-            }
 
-            let mut cache_updated = false;
-            {
-                let mut cache = self.verified_claims.write().await;
-                for c in verified_candidates {
-                    if let Some(existing) = cache.get(&c.address) {
-                        if existing.claim.ed25519_pk_hex != c.ed25519_pk_hex {
-                            let valid_org_rotation = c.address.starts_with("o:")
-                                && c.epoch > existing.claim.epoch
-                                && existing.claim.org_root_pk_hex.is_some()
-                                && existing.claim.org_root_pk_hex == c.org_root_pk_hex;
-                            if !valid_org_rotation {
-                                if c.address == canonical {
-                                    return Err(format!(
+                let mut cache_updated = false;
+                {
+                    let mut cache = self.verified_claims.write().await;
+                    for c in verified_candidates {
+                        if let Some(existing) = cache.get(&c.address) {
+                            if existing.claim.ed25519_pk_hex != c.ed25519_pk_hex {
+                                let valid_rotation = c.epoch > existing.claim.epoch
+                                    && (domain_claim.mode == DomainMode::Org
+                                        || (c
+                                            .prev_pk_hex
+                                            .eq_ignore_ascii_case(&existing.claim.ed25519_pk_hex)
+                                            && c.verify_against_domain(
+                                                &domain_claim,
+                                                Some(&existing.claim.ed25519_pk_hex),
+                                                min_pow_bits,
+                                                Some(now_ms),
+                                            )
+                                            .is_ok()));
+                                if !valid_rotation {
+                                    if c.address == canonical {
+                                        let existing_pk = existing.claim.ed25519_pk_hex.clone();
+                                        let msg = format!(
                                         "key-pinning mismatch for {canonical}: relay returned differing Ed25519 public key"
-                                    ));
+                                    );
+                                        drop(cache);
+                                        self.record_cds_conflict(
+                                            "mailbox_key_pin_mismatch",
+                                            &dom,
+                                            &canonical,
+                                            &existing_pk,
+                                            &c.ed25519_pk_hex,
+                                            &relay,
+                                            &msg,
+                                        )
+                                        .await;
+                                        return Err(msg);
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
-                        }
-                        if c.epoch >= existing.claim.epoch {
+                            if c.epoch >= existing.claim.epoch {
+                                cache.insert(
+                                    c.address.clone(),
+                                    CachedVerifiedClaim {
+                                        claim: c,
+                                        verified_at_ms: now_ms,
+                                    },
+                                );
+                                cache_updated = true;
+                            }
+                        } else {
                             cache.insert(
                                 c.address.clone(),
                                 CachedVerifiedClaim {
@@ -1596,51 +2035,61 @@ impl AppState {
                             );
                             cache_updated = true;
                         }
-                    } else {
-                        cache.insert(
-                            c.address.clone(),
-                            CachedVerifiedClaim {
-                                claim: c,
-                                verified_at_ms: now_ms,
-                            },
-                        );
-                        cache_updated = true;
                     }
                 }
-            }
-            if cache_updated {
-                self.persist_state().await;
+                if cache_updated {
+                    self.persist_state().await;
+                }
+
+                if let Some(claim) = target_claim {
+                    if let Some(redir) = target_redirect {
+                        if redir.old_address.eq_ignore_ascii_case(&canonical)
+                            && redir.old_pk_hex.eq_ignore_ascii_case(&claim.ed25519_pk_hex)
+                            && redir.verify().is_ok()
+                        {
+                            if let Ok(next_addr) = FsmpAddress::parse(&redir.new_address) {
+                                info!(
+                                    "Following verified AddressRedirect {} -> {}",
+                                    canonical, next_addr
+                                );
+                                return self.resolve_k_anon_hops(&next_addr, hop + 1).await;
+                            }
+                        }
+                    }
+                    let policy = EnterprisePolicy::from_policy_tag(&claim.policy_tag)
+                        .map_err(|e| format!("invalid enterprise policy: {e}"))?;
+                    return Ok((claim, policy));
+                }
             }
 
-            if let Some(claim) = target_claim {
-                let policy = EnterprisePolicy::from_policy_tag(&claim.policy_tag)
-                    .map_err(|e| format!("invalid enterprise policy: {e}"))?;
-                return Ok((claim, policy));
+            // Offline / relay-outage fallback to locally pinned client key cache
+            if !any_relay_responded {
+                let cached = self.verified_claims.read().await.get(&canonical).cloned();
+                if let Some(c) = cached {
+                    let policy = EnterprisePolicy::from_policy_tag(&c.claim.policy_tag)
+                        .map_err(|e| format!("invalid cached policy: {e}"))?;
+                    warn!(
+                        "Using client-side pinned key cache for {canonical} (all relays offline)"
+                    );
+                    return Ok((c.claim, policy));
+                }
+                return Err(last_err);
             }
-        }
 
-        // Offline / relay-outage fallback to locally pinned client key cache
-        if !any_relay_responded {
-            let cached = self.verified_claims.read().await.get(&canonical).cloned();
-            if let Some(c) = cached {
-                let policy = EnterprisePolicy::from_policy_tag(&c.claim.policy_tag)
-                    .map_err(|e| format!("invalid cached policy: {e}"))?;
-                warn!("Using client-side pinned key cache for {canonical} (all relays offline)");
-                return Ok((c.claim, policy));
+            if let Some(err) = verification_err {
+                return Err(err);
             }
-            return Err(last_err);
-        }
 
-        if let Some(err) = verification_err {
-            return Err(err);
-        }
-
-        Err(format!("address {canonical} not found in ledger"))
+            Err(format!("address {canonical} not found on CDS"))
+        })
     }
 
     fn local_attachment_path(&self, k_blob: &[u8; 32]) -> PathBuf {
         let id = hex::encode(blake3::hash(k_blob).as_bytes());
-        self.config.data_dir.join("attachments").join(format!("{id}.enc"))
+        self.config
+            .data_dir
+            .join("attachments")
+            .join(format!("{id}.enc"))
     }
 
     pub fn save_local_attachment(&self, k_blob: &[u8; 32], plaintext: &[u8]) -> Result<(), String> {
@@ -1674,7 +2123,10 @@ impl AppState {
             .ok()
     }
 
-    pub async fn fetch_blob_chunks_any_relay(&self, locators: &[String]) -> Result<Vec<Vec<u8>>, String> {
+    pub async fn fetch_blob_chunks_any_relay(
+        &self,
+        locators: &[String],
+    ) -> Result<Vec<Vec<u8>>, String> {
         if locators.len() > MAX_ATTACHMENT_LOCATORS {
             return Err(format!(
                 "locator count {} exceeds max {MAX_ATTACHMENT_LOCATORS}",
@@ -1716,13 +2168,20 @@ impl AppState {
             }
             match got {
                 Some(c) => chunks.push(c),
-                None => return Err(format!("blob locator {loc} unavailable or invalid hash on relays")),
+                None => {
+                    return Err(format!(
+                        "blob locator {loc} unavailable or invalid hash on relays"
+                    ))
+                }
             }
         }
         Ok(chunks)
     }
 
-    pub async fn load_attachment_bytes(&self, meta: &StoredAttachmentMeta) -> Result<Vec<u8>, String> {
+    pub async fn load_attachment_bytes(
+        &self,
+        meta: &StoredAttachmentMeta,
+    ) -> Result<Vec<u8>, String> {
         if meta.locators.len() > MAX_ATTACHMENT_LOCATORS {
             return Err(format!(
                 "attachment locators exceed max {MAX_ATTACHMENT_LOCATORS}"
@@ -1920,12 +2379,8 @@ impl AppState {
         let tag_hex = hex::encode(self.mailbox_tag);
         let scope = self.config.direct_endpoint.as_deref().unwrap_or("");
         for relay in relays.iter().take(MAX_FANOUT_RELAYS) {
-            let hdrs = Self::relay_auth_headers(
-                &self.master_sk,
-                "presence_heartbeat",
-                &tag_hex,
-                scope,
-            );
+            let hdrs =
+                Self::relay_auth_headers(&self.master_sk, "presence_heartbeat", &tag_hex, scope);
             let body = serde_json::json!({
                 "mailboxTagHex": tag_hex,
                 "directEndpoint": self.config.direct_endpoint,
@@ -1986,7 +2441,9 @@ impl AppState {
                         Ok(res) => {
                             let status = res.status();
                             last_err = format!("blob upload rejected ({ep}): {status}");
-                            if is_transient_http_status(status) && attempt < BLOB_UPLOAD_MAX_ATTEMPTS {
+                            if is_transient_http_status(status)
+                                && attempt < BLOB_UPLOAD_MAX_ATTEMPTS
+                            {
                                 tokio::time::sleep(std::time::Duration::from_millis(
                                     300 * u64::from(attempt),
                                 ))
@@ -2052,7 +2509,7 @@ impl AppState {
         chunks: &[([u8; 32], Vec<u8>)],
         fallback_frame_without_pass: Option<&[u8; FRAME_SIZE]>,
     ) -> Result<String, String> {
-        let relays = self.active_relays().await;
+        let relays = self.hrw_ranked_relays(dest_mailbox_tag).await;
         let dest_tag_hex = hex::encode(dest_mailbox_tag);
         let mut direct_endpoint: Option<String> = None;
         let mut live_relays: Vec<String> = Vec::new();
@@ -2161,7 +2618,9 @@ impl AppState {
     }
 
     pub async fn post_frame(&self, frame: &[u8; FRAME_SIZE]) -> Result<(), String> {
-        let relays = self.active_relays().await;
+        let mut target_tag = [0u8; 32];
+        target_tag.copy_from_slice(&frame[6..38]);
+        let relays = self.hrw_ranked_relays(&target_tag).await;
         let mut successes = 0usize;
         let mut last_err = String::from("no relays available");
 
@@ -2219,8 +2678,14 @@ impl AppState {
         body_markdown: &str,
         auth_mode: AuthMode,
     ) -> Result<StoredMessage, String> {
-        self.send_message_with_attachments(raw_recipient, subject, body_markdown, Vec::new(), auth_mode)
-            .await
+        self.send_message_with_attachments(
+            raw_recipient,
+            subject,
+            body_markdown,
+            Vec::new(),
+            auth_mode,
+        )
+        .await
     }
 
     pub async fn record_oversize_bounce_once(
@@ -2237,20 +2702,19 @@ impl AppState {
         let bounce_subject = format!("Undelivered: {clean_subj} (exceeds 25 MiB limit)");
         {
             let crdt = self.crdt.read().await;
-            if crdt
-                .messages
-                .values()
-                .any(|m| !m.shredded && m.from == "p:postmaster" && m.subject == bounce_subject)
-            {
+            if crdt.messages.values().any(|m| {
+                !m.shredded && m.from.starts_with("postmaster@") && m.subject == bounce_subject
+            }) {
                 return;
             }
         }
         let actual_mib = (total_bytes as f64) / (1024.0 * 1024.0);
         let max_mib = (MAX_TOTAL_ATTACHMENT_BYTES as f64) / (1024.0 * 1024.0);
+        let postmaster_addr = format!("postmaster@{}.fsmp", self.config.address.domain_str());
         let stored = StoredMessage {
             msg_id: format!("msg-{}", Uuid::new_v4()),
             thread_id: format!("thr-{}", Uuid::new_v4()),
-            from: "p:postmaster".to_string(),
+            from: postmaster_addr,
             to: self.config.address.canonical(),
             subject: bounce_subject,
             body_markdown: format!(
@@ -2391,7 +2855,8 @@ impl AppState {
                     .map_err(|e| e.to_string())?
                     .try_into()
                     .map_err(|_| "invalid x25519 pk len".to_string())?;
-                let static_ml_pk = hex::decode(&claim.mlkem768_pk_hex).map_err(|e| e.to_string())?;
+                let static_ml_pk =
+                    hex::decode(&claim.mlkem768_pk_hex).map_err(|e| e.to_string())?;
                 let (x_pk, ml_pk) = self
                     .fetch_verified_recipient_prekey(&claim)
                     .await
@@ -2484,7 +2949,9 @@ impl AppState {
                         (
                             Some((esc_x, esc_ml)),
                             true,
-                            Some(format!("Enterprise Model B Escrow ({threshold}-of-{total})")),
+                            Some(format!(
+                                "Enterprise Model B Escrow ({threshold}-of-{total})"
+                            )),
                         )
                     }
                 };
@@ -2512,9 +2979,13 @@ impl AppState {
 
                 let maybe_pass = {
                     let mut passes = self.contact_passes.write().await;
-                    passes
-                        .get_mut(&target_canonical)
-                        .and_then(|q| if q.is_empty() { None } else { Some(q.remove(0)) })
+                    passes.get_mut(&target_canonical).and_then(|q| {
+                        if q.is_empty() {
+                            None
+                        } else {
+                            Some(q.remove(0))
+                        }
+                    })
                 };
                 let coarse_ttl_day = ((Utc::now().timestamp() / 86_400) + 14) as u16;
                 let mut final_kind = FrameKind::MailDirect;
@@ -2544,9 +3015,8 @@ impl AppState {
                         let manifest_bytes =
                             serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
                         let manifest_digest = blake3_hash(&manifest_bytes);
-                        let (k_blob, m_chunks) =
-                            fsmp_wire::encrypt_blob_chunks(&manifest_bytes)
-                                .map_err(|e| e.to_string())?;
+                        let (k_blob, m_chunks) = fsmp_wire::encrypt_blob_chunks(&manifest_bytes)
+                            .map_err(|e| e.to_string())?;
                         let locators: Vec<String> =
                             m_chunks.iter().map(|(loc, _)| hex::encode(loc)).collect();
                         all_chunks.extend(m_chunks);
@@ -2721,7 +3191,9 @@ impl AppState {
         {
             let crdt = self.crdt.read().await;
             for pk in crdt.active_prekeys.values() {
-                if crdt.consumed_prekey_ids.contains(&pk.prekey_id) || !seen_ids.insert(pk.prekey_id) {
+                if crdt.consumed_prekey_ids.contains(&pk.prekey_id)
+                    || !seen_ids.insert(pk.prekey_id)
+                {
                     continue;
                 }
                 if let Ok(kp) = xwing_from_seed96(pk.x25519_sk, pk.ml_d, pk.ml_z) {
@@ -2746,15 +3218,14 @@ impl AppState {
             for kp in &prekey_kps {
                 key_refs.push(kp);
             }
-            open_asymmetric_frame_any_key(frame_arr, &key_refs)
-                .map(|(opened, matched_idx)| {
-                    let matched_info = if matched_idx > 0 {
-                        Some(prekey_meta[matched_idx - 1])
-                    } else {
-                        None
-                    };
-                    (opened, matched_info)
-                })
+            open_asymmetric_frame_any_key(frame_arr, &key_refs).map(|(opened, matched_idx)| {
+                let matched_info = if matched_idx > 0 {
+                    Some(prekey_meta[matched_idx - 1])
+                } else {
+                    None
+                };
+                (opened, matched_info)
+            })
         };
 
         if matches!(attempt_res, Err(WireError::Aead | WireError::Kem(_))) {
@@ -2766,8 +3237,8 @@ impl AppState {
             for kp in &prekey_kps {
                 key_refs.push(kp);
             }
-            attempt_res = open_asymmetric_frame_any_key(frame_arr, &key_refs)
-                .map(|(opened, matched_idx)| {
+            attempt_res =
+                open_asymmetric_frame_any_key(frame_arr, &key_refs).map(|(opened, matched_idx)| {
                     let matched_info = if matched_idx > 0 {
                         Some(prekey_meta[matched_idx - 1])
                     } else {
@@ -2856,9 +3327,13 @@ impl AppState {
                 )
                 .is_ok() =>
             {
-                if matches!(sender_addr, FsmpAddress::Organizational { .. })
-                    && (cl.org_root_pk_hex.is_none() || cl.org_cert_sig_hex.is_none())
-                {
+                let is_org_dom = self
+                    .pinned_org_roots
+                    .read()
+                    .await
+                    .get(&sender_addr.domain_str())
+                    .is_some_and(|p| p.mode == "org");
+                if is_org_dom && (cl.domain_pk_hex.is_none() || cl.org_cert_sig_hex.is_none()) {
                     None
                 } else {
                     Some(cl)
@@ -2889,12 +3364,12 @@ impl AppState {
                             false
                         } else if let Some(m) = crdt.messages.get(&receipt.msg_id) {
                             m.folder == Folder::Sent
-                                && m.to
-                                    .split(',')
-                                    .any(|a| a.trim().eq_ignore_ascii_case(&sender_addr.canonical()))
-                                && m.content_digest_hex
-                                    .as_deref()
-                                    .is_some_and(|d| d.eq_ignore_ascii_case(&receipt.content_digest_hex))
+                                && m.to.split(',').any(|a| {
+                                    a.trim().eq_ignore_ascii_case(&sender_addr.canonical())
+                                })
+                                && m.content_digest_hex.as_deref().is_some_and(|d| {
+                                    d.eq_ignore_ascii_case(&receipt.content_digest_hex)
+                                })
                         } else {
                             true
                         }
@@ -2918,13 +3393,14 @@ impl AppState {
             return Ok(IngestOutcome::HandledNoOp);
         }
 
-        // Anti-Spam Screening: same-org (with matching org_root_pk_hex), trusted allowlist, or registered Blind Contact Pass -> Inbox
+        // Anti-Spam Screening: same-org (with matching domainPkHex & org cert), trusted allowlist, or Blind Contact Pass -> Inbox
         let my_org_root_pk = self.own_org_root_pk_hex().await;
         let is_same_org = is_verified_same_org(
             &self.config.address,
             my_org_root_pk.as_deref(),
             &sender_addr,
-            sender_claim.org_root_pk_hex.as_deref(),
+            sender_claim.domain_pk_hex.as_deref(),
+            sender_claim.org_cert_sig_hex.is_some(),
         );
         let is_trusted = self
             .crdt
@@ -2975,7 +3451,9 @@ impl AppState {
                 warn!("SECURITY: Failed decrypting inbound overflow manifest");
                 return Ok(IngestOutcome::HandledNoOp);
             };
-            if plain.len() > MAX_SENTINEL_MANIFEST_BYTES || blake3_hash(&plain) != mp.plaintext_blake3 {
+            if plain.len() > MAX_SENTINEL_MANIFEST_BYTES
+                || blake3_hash(&plain) != mp.plaintext_blake3
+            {
                 warn!("SECURITY: Dropped overflow manifest with invalid size or BLAKE3 digest mismatch");
                 return Ok(IngestOutcome::HandledNoOp);
             }
@@ -3084,11 +3562,15 @@ impl AppState {
                 &delivered_at,
             );
             if let (Ok(dest_x), Ok(dest_ml), Ok(dest_tag)) = (
-                hex::decode(&sender_claim.x25519_pk_hex)
-                    .and_then(|v| v.try_into().map_err(|_| hex::FromHexError::InvalidStringLength)),
+                hex::decode(&sender_claim.x25519_pk_hex).and_then(|v| {
+                    v.try_into()
+                        .map_err(|_| hex::FromHexError::InvalidStringLength)
+                }),
                 hex::decode(&sender_claim.mlkem768_pk_hex),
-                hex::decode(&sender_claim.mailbox_tag_hex)
-                    .and_then(|v| v.try_into().map_err(|_| hex::FromHexError::InvalidStringLength)),
+                hex::decode(&sender_claim.mailbox_tag_hex).and_then(|v| {
+                    v.try_into()
+                        .map_err(|_| hex::FromHexError::InvalidStringLength)
+                }),
             ) {
                 let rcpt_content = EnvelopeContent {
                     msg_id: format!("rcpt-{}", Uuid::new_v4()),
@@ -3135,7 +3617,7 @@ impl AppState {
     }
 
     pub async fn run_live_cut_through_once(&self) {
-        let relays = self.active_relays().await;
+        let relays = self.hrw_ranked_relays(&self.mailbox_tag).await;
         let Some(relay) = relays.first().cloned() else {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             return;
@@ -3225,7 +3707,7 @@ impl AppState {
     }
 
     async fn poll_mail_queue(&self) {
-        let relays = self.active_relays().await;
+        let relays = self.hrw_ranked_relays(&self.mailbox_tag).await;
         let tag_hex = hex::encode(self.mailbox_tag);
         let mut updated = false;
 
@@ -3283,7 +3765,10 @@ impl AppState {
                         updated = true;
                         if let Some(s) = f.seq {
                             ack_seqs.push(s);
-                            self.undecryptable_polls.write().await.remove(&(relay.clone(), s));
+                            self.undecryptable_polls
+                                .write()
+                                .await
+                                .remove(&(relay.clone(), s));
                             if !blocked {
                                 max_contiguous_cursor = s;
                             }
@@ -3292,7 +3777,10 @@ impl AppState {
                     Ok(IngestOutcome::HandledNoOp) => {
                         if let Some(s) = f.seq {
                             ack_seqs.push(s);
-                            self.undecryptable_polls.write().await.remove(&(relay.clone(), s));
+                            self.undecryptable_polls
+                                .write()
+                                .await
+                                .remove(&(relay.clone(), s));
                             if !blocked {
                                 max_contiguous_cursor = s;
                             }
@@ -3304,7 +3792,9 @@ impl AppState {
                             let mut polls = self.undecryptable_polls.write().await;
                             let entry = polls.entry((relay.clone(), s)).or_insert((0, now_poll_ms));
                             entry.0 = entry.0.saturating_add(1);
-                            if entry.0 >= 3 && now_poll_ms.saturating_sub(entry.1) >= UNDECRYPTABLE_GRACE_MS {
+                            if entry.0 >= 3
+                                && now_poll_ms.saturating_sub(entry.1) >= UNDECRYPTABLE_GRACE_MS
+                            {
                                 polls.remove(&(relay.clone(), s));
                                 ack_seqs.push(s);
                                 if !blocked {
@@ -3422,21 +3912,19 @@ impl AppState {
     }
 
     async fn own_org_root_pk_hex(&self) -> Option<String> {
-        let FsmpAddress::Organizational { org: my_org, .. } = &self.config.address else {
-            return None;
-        };
+        let my_dom = self.config.address.domain_str();
         if let Some((rpk, _)) = &self.config.org_cert {
             return Some(rpk.clone());
         }
         if let Some(root_seed) = self.config.org_root_seed {
-            let root_sk =
-                SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &root_seed));
+            let root_sk = SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &root_seed));
             return Some(hex::encode(root_sk.verifying_key().to_bytes()));
         }
         self.pinned_org_roots
             .read()
             .await
-            .get(&my_org.to_ascii_lowercase())
+            .get(&my_dom)
+            .filter(|p| p.mode == "org")
             .map(|p| p.org_root_pk_hex.clone())
     }
 
@@ -3482,9 +3970,9 @@ mod tests {
         assert!(!is_non_public_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_non_public_ip("2606:4700:4700::1111".parse().unwrap()));
 
-        let bob = FsmpAddress::parse("o:bob@acme").unwrap();
-        let alice_org = FsmpAddress::parse("o:alice@acme").unwrap();
-        let carol_other = FsmpAddress::parse("o:carol@other").unwrap();
+        let bob = FsmpAddress::parse("bob@acme-dc73.fsmp").unwrap();
+        let alice_org = FsmpAddress::parse("alice@acme-dc73.fsmp").unwrap();
+        let carol_other = FsmpAddress::parse("carol@other-a7b3.fsmp").unwrap();
         let pk_a = "aa".repeat(32);
         let pk_b = "bb".repeat(32);
         assert!(is_verified_same_org(
@@ -3492,9 +3980,118 @@ mod tests {
             Some(&pk_a),
             &alice_org,
             Some(&pk_a.to_uppercase()),
+            true,
         ));
-        assert!(!is_verified_same_org(&bob, Some(&pk_a), &alice_org, Some(&pk_b)));
-        assert!(!is_verified_same_org(&bob, None, &alice_org, Some(&pk_a)));
-        assert!(!is_verified_same_org(&bob, Some(&pk_a), &carol_other, Some(&pk_a)));
+        assert!(!is_verified_same_org(
+            &bob,
+            Some(&pk_a),
+            &alice_org,
+            Some(&pk_a),
+            false
+        ));
+        assert!(!is_verified_same_org(
+            &bob,
+            Some(&pk_a),
+            &alice_org,
+            Some(&pk_b),
+            true
+        ));
+        assert!(!is_verified_same_org(
+            &bob,
+            None,
+            &alice_org,
+            Some(&pk_a),
+            true
+        ));
+        assert!(!is_verified_same_org(
+            &bob,
+            Some(&pk_a),
+            &carol_other,
+            Some(&pk_a),
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn detects_kt_rollback_and_cross_mirror_split_view_conflicts() {
+        let dir = std::env::temp_dir().join(format!("fsmp-kt-conflict-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let addr = FsmpAddress::parse("alice@celeste-aaaa.fsmp").unwrap();
+        let cfg = DaemonConfig {
+            address: addr,
+            self_sync_seed: [0x42u8; 32],
+            relay_urls: vec![
+                "https://mirror-a.example".to_string(),
+                "https://mirror-b.example".to_string(),
+            ],
+            relay_resolve: Vec::new(),
+            claim_pow_bits: 8,
+            stamp_pow_bits: 8,
+            org_policy_mode: "model-a".to_string(),
+            claim_epoch: 1,
+            org_cert: None,
+            org_root_seed: None,
+            data_dir: dir.clone(),
+            p2p_blobs_dir: dir.join("p2p"),
+            http_addr: "127.0.0.1:0".to_string(),
+            imap_addr: "127.0.0.1:0".to_string(),
+            smtp_addr: "127.0.0.1:0".to_string(),
+            direct_endpoint: None,
+            cover_traffic_secs: 0,
+            default_inbound_policy: "requests-triage".to_string(),
+            local_password: None,
+        };
+        let state = AppState::init(cfg).await.unwrap();
+
+        let sign_sth = |sk: &SigningKey, dom: &str, tree_size: u64, root_hex: &str, ts: u64| {
+            let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+            let canon = format!("FSMP-KT-STH-v2|{dom}|{tree_size}|{root_hex}|{ts}");
+            let h = blake3::hash(canon.as_bytes());
+            use ed25519_dalek::Signer as _;
+            let sig = sk.sign(h.as_bytes());
+            SignedTreeHead {
+                domain: dom.to_string(),
+                tree_size,
+                root_hex: root_hex.to_string(),
+                timestamp_ms: ts,
+                relay_kt_pk_hex: pk_hex,
+                sig_hex: hex::encode(sig.to_bytes()),
+            }
+        };
+
+        let sk_a = SigningKey::from_bytes(&[0x11u8; 32]);
+        let sk_b = SigningKey::from_bytes(&[0x22u8; 32]);
+        let root_a = "aa".repeat(32);
+        let root_b = "bb".repeat(32);
+
+        // 1. Pin valid STH at treeSize=3 on mirror-a
+        let sth_a3 = sign_sth(&sk_a, "celeste-aaaa", 3, &root_a, 1_700_000_000_000);
+        assert!(state
+            .verify_and_pin_domain_sth("celeste-aaaa", "https://mirror-a.example", &sth_a3)
+            .await
+            .is_ok());
+
+        // 2. Rollback to treeSize=2 on mirror-a must fail & record kt_rollback conflict
+        let sth_a2 = sign_sth(&sk_a, "celeste-aaaa", 2, &root_a, 1_700_000_001_000);
+        let err_rb = state
+            .verify_and_pin_domain_sth("celeste-aaaa", "https://mirror-a.example", &sth_a2)
+            .await
+            .unwrap_err();
+        assert!(err_rb.contains("rollback"));
+
+        // 3. Divergent root at same treeSize=3 from mirror-b must fail & record kt_cross_mirror_split_view!
+        let sth_b3 = sign_sth(&sk_b, "celeste-aaaa", 3, &root_b, 1_700_000_002_000);
+        let err_sv = state
+            .verify_and_pin_domain_sth("celeste-aaaa", "https://mirror-b.example", &sth_b3)
+            .await
+            .unwrap_err();
+        assert!(err_sv.contains("split-view"));
+
+        let conflicts = state.cds_conflicts.read().await;
+        assert!(conflicts.iter().any(|c| c.conflict_type == "kt_rollback"));
+        assert!(conflicts
+            .iter()
+            .any(|c| c.conflict_type == "kt_cross_mirror_split_view"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

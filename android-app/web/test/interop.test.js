@@ -43,7 +43,7 @@ const RELAY_URL = process.env.FSMP_RELAY_URL || 'http://127.0.0.1:7700';
 const ALICE_HTTP = process.env.ALICE_HTTP_URL || 'http://127.0.0.1:7780';
 const ALICE_ADMIN_TOKEN =
   process.env.FSMP_ADMIN_TOKEN || 'lab-admin-token-alice-0123456789abcdef';
-const LAB_ALICE_ADDR = process.env.LAB_ALICE_ADDR || 'alice@celeste-aaaa.fsmp';
+const LAB_ALICE_ADDR = process.env.LAB_ALICE_ADDR || 'alice@celeste-mja2.fsmp';
 
 function aliceHeaders(extra = {}) {
   return {

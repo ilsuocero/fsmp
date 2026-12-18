@@ -183,11 +183,10 @@ impl DeviceGrant {
         }
         let vk = VerifyingKey::from_bytes(&self.master_pk)
             .map_err(|_| CrdtError::UnauthorizedDevice("invalid master_pk".to_string()))?;
-        let sig_arr: [u8; 64] = self
-            .master_sig
-            .as_slice()
-            .try_into()
-            .map_err(|_| CrdtError::UnauthorizedDevice("invalid master_sig length".to_string()))?;
+        let sig_arr: [u8; 64] =
+            self.master_sig.as_slice().try_into().map_err(|_| {
+                CrdtError::UnauthorizedDevice("invalid master_sig length".to_string())
+            })?;
         let digest = Self::digest(
             &self.device_id,
             &self.device_pk,
@@ -256,11 +255,9 @@ impl DeviceRevocation {
         }
         let vk = VerifyingKey::from_bytes(&self.master_pk)
             .map_err(|_| CrdtError::UnauthorizedDevice("invalid master_pk".to_string()))?;
-        let sig_arr: [u8; 64] = self
-            .master_sig
-            .as_slice()
-            .try_into()
-            .map_err(|_| CrdtError::UnauthorizedDevice("invalid revocation sig length".to_string()))?;
+        let sig_arr: [u8; 64] = self.master_sig.as_slice().try_into().map_err(|_| {
+            CrdtError::UnauthorizedDevice("invalid revocation sig length".to_string())
+        })?;
         let digest = Self::digest(
             &self.device_pk,
             &self.master_pk,
@@ -286,6 +283,7 @@ pub struct SyncedPrekeySeed {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum CrdtMutation {
     RecordMessage {
         msg: StoredMessage,
@@ -397,12 +395,18 @@ impl EncryptedCrdtOp {
     }
 
     pub fn open(&self, sync_key: &[u8; 32]) -> Result<CrdtMutation, CrdtError> {
-        let expected_id =
-            compute_op_id(&self.parents, &self.hlc, self.epoch, &self.nonce, &self.ciphertext)?;
+        let expected_id = compute_op_id(
+            &self.parents,
+            &self.hlc,
+            self.epoch,
+            &self.nonce,
+            &self.ciphertext,
+        )?;
         if expected_id != self.op_id {
             return Err(CrdtError::InvalidOpId);
         }
-        let vk = VerifyingKey::from_bytes(&self.device_pk).map_err(|_| CrdtError::InvalidSignature)?;
+        let vk =
+            VerifyingKey::from_bytes(&self.device_pk).map_err(|_| CrdtError::InvalidSignature)?;
         let sig_arr: [u8; 64] = self
             .device_sig
             .as_slice()
@@ -436,7 +440,7 @@ fn compute_op_id(
     Ok(*h.finalize().as_bytes())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct MessageCrdtMeta {
     read_hlc: Option<HybridLogicalClock>,
     starred_hlc: Option<HybridLogicalClock>,
@@ -445,19 +449,6 @@ struct MessageCrdtMeta {
     removed_labels: BTreeMap<String, HybridLogicalClock>,
     #[serde(default)]
     pending_receipt: Option<SignedDeliveryReceipt>,
-}
-
-impl Default for MessageCrdtMeta {
-    fn default() -> Self {
-        Self {
-            read_hlc: None,
-            starred_hlc: None,
-            folder_hlc: None,
-            added_labels: BTreeMap::new(),
-            removed_labels: BTreeMap::new(),
-            pending_receipt: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,7 +503,9 @@ impl MailboxCrdtEngine {
     pub fn configure_master_auth(&mut self, master_pk: [u8; 32], local_grant: DeviceGrant) {
         self.master_pk = Some(master_pk);
         if !self.revoked_devices.contains_key(&local_grant.device_pk)
-            && local_grant.verify(&master_pk, local_grant.issued_at_ms).is_ok()
+            && local_grant
+                .verify(&master_pk, local_grant.issued_at_ms)
+                .is_ok()
         {
             self.authorized_devices
                 .entry(local_grant.device_pk)
@@ -559,9 +552,10 @@ impl MailboxCrdtEngine {
         }
         let mutation = op.open(sync_key)?;
         if let Some(mpk) = self.master_pk {
-            let already_authorized = self.authorized_devices.get(&op.device_pk).is_some_and(|g| {
-                g.device_id == op.hlc.device_id && g.verify(&mpk, now_ms).is_ok()
-            });
+            let already_authorized = self
+                .authorized_devices
+                .get(&op.device_pk)
+                .is_some_and(|g| g.device_id == op.hlc.device_id && g.verify(&mpk, now_ms).is_ok());
             if !already_authorized {
                 let candidate_grant = op.device_grant.as_ref().or(match &mutation {
                     CrdtMutation::AuthorizeDevice { grant } if grant.device_pk == op.device_pk => {
@@ -667,7 +661,7 @@ impl MailboxCrdtEngine {
                     return;
                 }
                 let m = self.meta.entry(msg_id.clone()).or_default();
-                let should_update = m.read_hlc.as_ref().map_or(true, |cur| hlc > cur);
+                let should_update = m.read_hlc.as_ref().is_none_or(|cur| hlc > cur);
                 if should_update {
                     m.read_hlc = Some(hlc.clone());
                     if let Some(msg) = self.messages.get_mut(&msg_id) {
@@ -680,7 +674,7 @@ impl MailboxCrdtEngine {
                     return;
                 }
                 let m = self.meta.entry(msg_id.clone()).or_default();
-                let should_update = m.starred_hlc.as_ref().map_or(true, |cur| hlc > cur);
+                let should_update = m.starred_hlc.as_ref().is_none_or(|cur| hlc > cur);
                 if should_update {
                     m.starred_hlc = Some(hlc.clone());
                     if let Some(msg) = self.messages.get_mut(&msg_id) {
@@ -723,7 +717,7 @@ impl MailboxCrdtEngine {
                     return;
                 }
                 let m = self.meta.entry(msg_id.clone()).or_default();
-                let should_update = m.folder_hlc.as_ref().map_or(true, |cur| hlc > cur);
+                let should_update = m.folder_hlc.as_ref().is_none_or(|cur| hlc > cur);
                 if should_update {
                     m.folder_hlc = Some(hlc.clone());
                     if let Some(msg) = self.messages.get_mut(&msg_id) {
@@ -959,7 +953,9 @@ mod tests {
         phone.apply_remote_op(op2, 2006, &sync_key).unwrap();
         assert_eq!(pc.messages["m-req"].folder, Folder::Inbox);
         assert_eq!(phone.messages["m-req"].folder, Folder::Inbox);
-        assert!(phone.trusted_contacts.contains("stranger@celeste-aaaa.fsmp"));
+        assert!(phone
+            .trusted_contacts
+            .contains("stranger@celeste-aaaa.fsmp"));
     }
 
     #[test]
@@ -1007,7 +1003,10 @@ mod tests {
         phone.apply_remote_op(op_msg, 3005, &sync_key).unwrap();
         pc.apply_remote_op(op_rcpt, 3006, &sync_key).unwrap();
 
-        assert_eq!(phone.messages["m-pod"].delivery_receipt, Some(receipt.clone()));
+        assert_eq!(
+            phone.messages["m-pod"].delivery_receipt,
+            Some(receipt.clone())
+        );
         assert_eq!(pc.messages["m-pod"].delivery_receipt, Some(receipt));
     }
 
@@ -1071,7 +1070,7 @@ mod tests {
                 &phone_sk,
             )
             .unwrap();
-        assert_eq!(pc.apply_remote_op(op_phone, 4011, &sync_key).unwrap(), true);
+        assert!(pc.apply_remote_op(op_phone, 4011, &sync_key).unwrap());
         assert!(pc.messages.contains_key("m-from-phone"));
         assert!(pc
             .authorized_devices
@@ -1149,7 +1148,7 @@ mod tests {
                 &phone_sk,
             )
             .unwrap();
-        assert_eq!(pc.apply_remote_op(early_op, 1500, &sync_key).unwrap(), true);
+        assert!(pc.apply_remote_op(early_op, 1500, &sync_key).unwrap());
 
         // H-03: Phone claims hlc wall_ms = 1600 (< 2000 expiry), but local wall clock now_ms = 5000 (> 2000)!
         let mut stale_phone = MailboxCrdtEngine::new([2; 8], 1500);

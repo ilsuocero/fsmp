@@ -1,7 +1,5 @@
-use crate::registry::{
-    constant_time_eq, AccountRegistry, AccountSummary, AddAccountRequest,
-};
-use crate::state::{AppState, OutgoingAttachment};
+use crate::registry::{constant_time_eq, AccountRegistry, AccountSummary, AddAccountRequest};
+use crate::state::{AppState, CdsConflictAlert, OutgoingAttachment, RelayOpenDomainSummary};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -53,6 +51,7 @@ struct StatusResponse {
     local_one_time_prekeys_count: usize,
     identity_error: Option<String>,
     local_auth_enabled: bool,
+    cds_conflicts: Vec<CdsConflictAlert>,
 }
 
 #[derive(Deserialize)]
@@ -237,7 +236,10 @@ fn extract_origin_host(origin: &str) -> Option<String> {
 }
 
 fn extract_bearer_or_header_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(val) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         let trimmed = val.trim();
         if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
             return Some(trimmed[7..].trim().to_string());
@@ -309,10 +311,7 @@ async fn security_middleware(
 
     let mut resp = next.run(req).await;
     let resp_headers = resp.headers_mut();
-    resp_headers.insert(
-        header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
+    resp_headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     resp_headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -344,11 +343,15 @@ pub fn build_router(registry: Arc<AccountRegistry>) -> Router {
         .route("/api/accounts", get(get_accounts).post(post_add_account))
         .route("/api/accounts/primary", post(post_set_primary_account))
         .route("/api/accounts/:address", delete(delete_account))
+        .route("/api/cds/open-domains", get(get_cds_open_domains))
         .route("/api/status", get(get_status))
         .route("/api/mail/unified", get(get_unified_mail))
         .route("/api/mail/sync", post(post_mail_sync))
         .route("/api/messages", get(get_messages))
-        .route("/api/messages/:msg_id/attachments/:idx", get(get_attachment))
+        .route(
+            "/api/messages/:msg_id/attachments/:idx",
+            get(get_attachment),
+        )
         .route(
             "/api/send",
             post(post_send).layer(DefaultBodyLimit::max(40 * 1024 * 1024)),
@@ -357,7 +360,10 @@ pub fn build_router(registry: Arc<AccountRegistry>) -> Router {
         .route("/api/messages/:msg_id/shred", post(post_shred))
         .route("/api/crdt/ops", get(get_crdt_ops))
         .route("/api/cert/export", post(post_cert_export))
-        .route("/api/backup/passphrase/suggest", post(post_suggest_passphrase))
+        .route(
+            "/api/backup/passphrase/suggest",
+            post(post_suggest_passphrase),
+        )
         .route("/api/backup/vault/export", post(post_vault_export))
         .route(
             "/api/backup/vault/import",
@@ -374,7 +380,10 @@ pub fn build_router(registry: Arc<AccountRegistry>) -> Router {
         )
         .route("/api/recovery/shamir-kit", post(post_shamir_kit))
         .route("/api/recovery/shamir-verify", post(post_shamir_verify))
-        .route("/api/recovery/usb-legacy-export", post(post_usb_legacy_export))
+        .route(
+            "/api/recovery/usb-legacy-export",
+            post(post_usb_legacy_export),
+        )
         .route("/api/contacts", get(get_contacts))
         .route("/api/contacts/trust", post(post_trust_contact))
         .route("/api/contacts/policy", post(post_inbound_policy))
@@ -392,11 +401,10 @@ async fn resolve_target_state(
     query: &AccountQuery,
     headers: &HeaderMap,
 ) -> Result<Arc<AppState>, (StatusCode, Json<serde_json::Value>)> {
-    let requested = query.account.as_deref().or_else(|| {
-        headers
-            .get("x-fsmp-account")
-            .and_then(|v| v.to_str().ok())
-    });
+    let requested = query
+        .account
+        .as_deref()
+        .or_else(|| headers.get("x-fsmp-account").and_then(|v| v.to_str().ok()));
     registry.resolve_account(requested).await.ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -416,7 +424,10 @@ async fn index_html() -> Html<&'static str> {
 async fn cert_js() -> impl IntoResponse {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
         CERT_JS,
     )
 }
@@ -429,11 +440,12 @@ async fn post_add_account(
     State(registry): State<Arc<AccountRegistry>>,
     Json(req): Json<AddAccountRequest>,
 ) -> Result<Json<AccountSummary>, (StatusCode, Json<serde_json::Value>)> {
-    registry
-        .add_account(req)
-        .await
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
+    registry.add_account(req).await.map(Json).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })
 }
 
 async fn post_set_primary_account(
@@ -444,7 +456,12 @@ async fn post_set_primary_account(
         .set_primary_account(&req.address)
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })
 }
 
 async fn delete_account(
@@ -455,7 +472,12 @@ async fn delete_account(
         .remove_account(&address)
         .await
         .map(|_| Json(serde_json::json!({ "removed": true })))
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })
 }
 
 async fn get_status(
@@ -464,17 +486,16 @@ async fn get_status(
     headers: HeaderMap,
 ) -> Result<Json<StatusResponse>, (StatusCode, Json<serde_json::Value>)> {
     let state_opt = {
-        let requested = q.account.as_deref().or_else(|| {
-            headers
-                .get("x-fsmp-account")
-                .and_then(|v| v.to_str().ok())
-        });
+        let requested = q
+            .account
+            .as_deref()
+            .or_else(|| headers.get("x-fsmp-account").and_then(|v| v.to_str().ok()));
         registry.resolve_account(requested).await
     };
     let Some(state) = state_opt else {
         if registry.accounts.read().await.is_empty() && q.account.is_none() {
             return Ok(Json(StatusResponse {
-                protocol: "FSMP v0.8.1",
+                protocol: "FSMP v0.9.0",
                 address: String::new(),
                 bridge_email: String::new(),
                 mnemonic_tag: String::new(),
@@ -492,6 +513,7 @@ async fn get_status(
                 local_one_time_prekeys_count: 0,
                 identity_error: None,
                 local_auth_enabled: true,
+                cds_conflicts: Vec::new(),
             }));
         }
         return Err((
@@ -506,14 +528,17 @@ async fn get_status(
     let kt_pinned_relays_count = state.pinned_relay_sths.read().await.len();
     let local_one_time_prekeys_count = state.active_one_time_prekeys_count().await;
     let identity_error = state.identity_error.read().await.clone();
+    let cds_conflicts = state.cds_conflicts.read().await.clone();
     let policy_str = match &state.policy {
         EnterprisePolicy::ModelAPureZk => "Model A (Pure Zero-Knowledge)".to_string(),
-        EnterprisePolicy::ModelBThresholdEscrow { threshold, total, .. } => {
+        EnterprisePolicy::ModelBThresholdEscrow {
+            threshold, total, ..
+        } => {
             format!("Model B (Transparent {threshold}-of-{total} Legal Escrow)")
         }
     };
     Ok(Json(StatusResponse {
-        protocol: "FSMP v0.8.1",
+        protocol: "FSMP v0.9.0",
         address: state.config.address.canonical(),
         bridge_email: state.config.address.to_bridge_email(),
         mnemonic_tag: format!("#{}", state.mnemonic_tag),
@@ -531,7 +556,57 @@ async fn get_status(
         local_one_time_prekeys_count,
         identity_error,
         local_auth_enabled: state.config.local_password.is_some(),
+        cds_conflicts,
     }))
+}
+
+#[derive(Deserialize, Default)]
+struct OpenDomainsQuery {
+    relay: Option<String>,
+}
+
+async fn get_cds_open_domains(
+    State(registry): State<Arc<AccountRegistry>>,
+    Query(q): Query<OpenDomainsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(raw_relay) = q.relay.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let base = raw_relay.trim_end_matches('/');
+        let url = format!("{base}/api/v1/cds/domains?mode=open&status=active");
+        if let Ok(resp) = registry.http_client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    return Ok(Json(val));
+                }
+            }
+        }
+    }
+    if let Some(state) = registry.resolve_account(None).await {
+        match state.fetch_open_domains().await {
+            Ok(domains) => return Ok(Json(serde_json::json!({ "domains": domains }))),
+            Err(e) => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": e })),
+                ));
+            }
+        }
+    }
+    for relay in &registry.default_relay_urls {
+        let base = relay.trim_end_matches('/');
+        let url = format!("{base}/api/v1/cds/domains?mode=open&status=active");
+        if let Ok(resp) = registry.http_client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(parsed) = resp.json::<serde_json::Value>().await {
+                    let domains: Vec<RelayOpenDomainSummary> = parsed
+                        .get("domains")
+                        .and_then(|d| serde_json::from_value(d.clone()).ok())
+                        .unwrap_or_default();
+                    return Ok(Json(serde_json::json!({ "domains": domains })));
+                }
+            }
+        }
+    }
+    Ok(Json(serde_json::json!({ "domains": [] })))
 }
 
 async fn get_messages(
@@ -607,7 +682,12 @@ async fn post_send(
         )
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })
 }
 
 #[derive(Serialize)]
@@ -795,7 +875,12 @@ async fn post_flag(
                 read,
             })
             .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?;
     }
     if let Some(starred) = req.starred {
         state
@@ -804,7 +889,12 @@ async fn post_flag(
                 starred,
             })
             .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?;
     }
     if let Some(folder_str) = req.folder {
         let folder = match folder_str.to_ascii_lowercase().as_str() {
@@ -817,7 +907,12 @@ async fn post_flag(
         state
             .apply_and_broadcast_mutation(CrdtMutation::MoveFolder { msg_id, folder })
             .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?;
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -846,14 +941,23 @@ async fn post_trust_contact(
     Json(req): Json<TrustContactRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let state = resolve_target_state(&registry, &q, &headers).await?;
-    let addr = fsmp_identity::FsmpAddress::parse(&req.address)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    let addr = fsmp_identity::FsmpAddress::parse(&req.address).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
     state
         .apply_and_broadcast_mutation(CrdtMutation::TrustContact {
             address: addr.canonical(),
         })
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
     let trusted_contacts: Vec<String> = {
         let crdt = state.crdt.read().await;
         crdt.trusted_contacts.iter().cloned().collect()
@@ -872,7 +976,10 @@ async fn post_inbound_policy(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let state = resolve_target_state(&registry, &q, &headers).await?;
     let clean = req.policy.trim().to_ascii_lowercase();
-    if !matches!(clean.as_str(), "requests-triage" | "open-pow" | "strict-allowlist") {
+    if !matches!(
+        clean.as_str(),
+        "requests-triage" | "open-pow" | "strict-allowlist"
+    ) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -939,8 +1046,12 @@ async fn post_revoke_device(
     Json(req): Json<DeviceRevokeRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let state = resolve_target_state(&registry, &q, &headers).await?;
-    let pk_bytes = hex::decode(req.device_pk_hex.trim())
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("invalid devicePkHex: {e}") }))))?;
+    let pk_bytes = hex::decode(req.device_pk_hex.trim()).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("invalid devicePkHex: {e}") })),
+        )
+    })?;
     let device_pk: [u8; 32] = pk_bytes.try_into().map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -951,7 +1062,9 @@ async fn post_revoke_device(
     if device_pk == current_pk && !req.allow_self {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Refusing to revoke active device without allowSelf=true" })),
+            Json(
+                serde_json::json!({ "error": "Refusing to revoke active device without allowSelf=true" }),
+            ),
         ));
     }
     let existing_id = {
@@ -967,17 +1080,17 @@ async fn post_revoke_device(
     let reason = req
         .reason
         .unwrap_or_else(|| "revoked-by-master".to_string());
-    let revocation = DeviceRevocation::sign(
-        &state.master_sk,
-        device_pk,
-        existing_id,
-        reason,
-        now_ms,
-    );
+    let revocation =
+        DeviceRevocation::sign(&state.master_sk, device_pk, existing_id, reason, now_ms);
     state
         .apply_and_broadcast_mutation(CrdtMutation::RevokeDevice { revocation })
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
     Ok(Json(serde_json::json!({
         "revoked": true,
         "devicePkHex": hex::encode(device_pk),
@@ -1035,7 +1148,12 @@ async fn post_shred(
         .shred_message_and_attachments(msg_id)
         .await
         .map(|_| Json(serde_json::json!({ "shredded": true })))
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })
 }
 
 async fn get_crdt_ops(
@@ -1088,15 +1206,13 @@ async fn post_cert_export(
         req.passphrase.trim(),
         &payload,
     )
-    .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
-    let file_name = format!(
-        "{}.fsmpid",
-        payload
-            .address
-            .replace("p:", "")
-            .replace("o:", "")
-            .replace(['@', '#'], "_")
-    );
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    let file_name = format!("{}.fsmpid", payload.address.replace('@', "_"));
     Ok(Json(serde_json::json!({
         "fileName": file_name,
         "certificate": env,
@@ -1121,21 +1237,24 @@ async fn post_vault_export(
     let payloads = registry
         .export_account_payloads(filter_clean)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
     let addresses: Vec<String> = payloads.iter().map(|p| p.address.clone()).collect();
     let pass = req.passphrase.trim();
     if filter_clean.is_some() && payloads.len() == 1 {
         let single = &payloads[0];
         let env = encrypt_sovereign_cert("personal-or-mailbox", &single.address, pass, single)
-            .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
-        let file_name = format!(
-            "{}.fsmpid",
-            single
-                .address
-                .replace("p:", "")
-                .replace("o:", "")
-                .replace(['@', '#'], "_")
-        );
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?;
+        let file_name = format!("{}.fsmpid", single.address.replace('@', "_"));
         return Ok(Json(serde_json::json!({
             "fileName": file_name,
             "accountCount": 1,
@@ -1163,16 +1282,23 @@ async fn post_vault_import(
     State(registry): State<Arc<AccountRegistry>>,
     Json(req): Json<VaultImportRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let payloads = decrypt_any_vault_or_cert(&req.envelope, req.passphrase.trim()).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("Vault decryption failed: {e}") })),
-        )
-    })?;
-    let (imported, skipped_existing) = registry
-        .import_account_payloads(payloads)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+    let payloads =
+        decrypt_any_vault_or_cert(&req.envelope, req.passphrase.trim()).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("Vault decryption failed: {e}") })),
+            )
+        })?;
+    let (imported, skipped_existing) =
+        registry
+            .import_account_payloads(payloads)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?;
     let accounts = registry.list_summaries().await;
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -1193,7 +1319,7 @@ async fn post_pairing_start(
         .map(|s| s.trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| registry.default_relay_urls.first().cloned())
-        .unwrap_or_else(|| "https://fsmp.narrasite.com".to_string());
+        .unwrap_or_else(|| "http://127.0.0.1:8787".to_string());
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
     let receiver = QrPairingReceiver::generate(&candidate_relay, now_ms).map_err(|e| {
         (
@@ -1292,7 +1418,8 @@ async fn post_pairing_poll(
                 Json(serde_json::json!({ "error": format!("Relay poll error: {e}") })),
             )
         })?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND || resp.status() == reqwest::StatusCode::GONE {
+    if resp.status() == reqwest::StatusCode::NOT_FOUND || resp.status() == reqwest::StatusCode::GONE
+    {
         *registry.active_pairing.write().await = None;
         return Err((
             StatusCode::NOT_FOUND,
@@ -1319,17 +1446,38 @@ async fn post_pairing_poll(
         })));
     }
 
-    let kem_ct = hex::decode(val.get("kemCtHex").and_then(|v| v.as_str()).unwrap_or(""))
-        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("Bad kemCtHex: {e}") }))))?;
-    let nonce = hex::decode(val.get("nonceHex").and_then(|v| v.as_str()).unwrap_or(""))
-        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("Bad nonceHex: {e}") }))))?;
-    let ct = hex::decode(val.get("ciphertextHex").and_then(|v| v.as_str()).unwrap_or(""))
-        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": format!("Bad ciphertextHex: {e}") }))))?;
+    let kem_ct =
+        hex::decode(val.get("kemCtHex").and_then(|v| v.as_str()).unwrap_or("")).map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": format!("Bad kemCtHex: {e}") })),
+            )
+        })?;
+    let nonce =
+        hex::decode(val.get("nonceHex").and_then(|v| v.as_str()).unwrap_or("")).map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": format!("Bad nonceHex: {e}") })),
+            )
+        })?;
+    let ct = hex::decode(
+        val.get("ciphertextHex")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    )
+    .map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": format!("Bad ciphertextHex: {e}") })),
+        )
+    })?;
 
     let vault = receiver.open_fulfilled(&kem_ct, &nonce, &ct).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("X-Wing QR pairing decryption failed: {e}") })),
+            Json(
+                serde_json::json!({ "error": format!("X-Wing QR pairing decryption failed: {e}") }),
+            ),
         )
     })?;
     *registry.active_pairing.write().await = None;
@@ -1337,7 +1485,12 @@ async fn post_pairing_poll(
     let (imported, skipped_existing) = registry
         .import_account_payloads(vault.accounts)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
     let accounts = registry.list_summaries().await;
     Ok(Json(serde_json::json!({
         "status": "paired",
@@ -1367,7 +1520,9 @@ async fn post_pairing_approve(
         .map_err(|e| {
             (
                 StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": format!("Failed contacting pairing relay: {e}") })),
+                Json(
+                    serde_json::json!({ "error": format!("Failed contacting pairing relay: {e}") }),
+                ),
             )
         })?;
     if !info_resp.status().is_success() {
@@ -1407,7 +1562,12 @@ async fn post_pairing_approve(
     let accounts = registry
         .export_account_payloads(filter)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
     let transferred_addresses: Vec<String> = accounts.iter().map(|a| a.address.clone()).collect();
     let payload = MultiAccountVaultPayload {
         version: 1,
@@ -1525,7 +1685,13 @@ async fn get_mua_k9s(
         let safe: String = selected[0]
             .address
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         format!("fsmp-thunderbird-{safe}.k9s")
     };
@@ -1543,7 +1709,12 @@ async fn post_network_settings(
     let updated = registry
         .update_network_settings(req.relay_urls, req.cover_traffic_secs)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "relayUrls": updated,
@@ -1556,7 +1727,9 @@ async fn post_desktop_save_file(
     if std::env::var("FSMP_DESKTOP_APP").ok().as_deref() != Some("1") {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Desktop save endpoint disabled outside Desktop shell" })),
+            Json(
+                serde_json::json!({ "error": "Desktop save endpoint disabled outside Desktop shell" }),
+            ),
         ));
     }
     let raw_base = req
@@ -1632,7 +1805,7 @@ async fn post_shamir_kit(
     let threshold = req.threshold.unwrap_or(3);
     let total = req.total.unwrap_or(5);
     let addr = state.config.address.canonical();
-    let scope = if addr.starts_with("p:") {
+    let scope = if state.config.org_cert.is_none() && state.config.org_root_seed.is_none() {
         "personal"
     } else {
         "org-mailbox"
@@ -1645,7 +1818,12 @@ async fn post_shamir_kit(
         threshold,
         total,
     )
-    .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
 
     let files: Vec<serde_json::Value> = kit
         .into_iter()
@@ -1674,14 +1852,26 @@ async fn post_shamir_verify(
     let state = resolve_target_state(&registry, &q, &headers).await?;
     let mut parsed: Vec<SovereignShamirShareFile> = Vec::with_capacity(req.shares.len());
     for val in req.shares {
-        let raw = serde_json::to_string(&val)
-            .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
-        let share_file = parse_any_shamir_share_json(&raw)
-            .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        let raw = serde_json::to_string(&val).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+        let share_file = parse_any_shamir_share_json(&raw).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
         parsed.push(share_file);
     }
-    let (target, _, recovered_seed) = recover_from_shamir_share_files(&parsed)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    let (target, _, recovered_seed) = recover_from_shamir_share_files(&parsed).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
     let matches = constant_time_eq(&recovered_seed, &state.config.self_sync_seed);
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -1712,7 +1902,12 @@ async fn post_usb_legacy_export(
         relays,
         &req.qa_list,
     )
-    .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
     Ok(Json(serde_json::to_value(vault).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1730,11 +1925,30 @@ mod tests {
 
     #[test]
     fn host_and_origin_guards_reject_rebinding_and_external_sites() {
-        assert!(is_allowed_local_host_with_flag("127.0.0.1", "127.0.0.1:7780", false));
-        assert!(is_allowed_local_host_with_flag("localhost", "127.0.0.1:7780", false));
-        assert!(!is_allowed_local_host_with_flag("alice-pc", "127.0.0.1:7780", false));
-        assert!(is_allowed_local_host_with_flag("alice-pc", "127.0.0.1:7780", true));
-        assert!(!is_allowed_local_host("evil.rebind.invalid", "127.0.0.1:7780"));
+        assert!(is_allowed_local_host_with_flag(
+            "127.0.0.1",
+            "127.0.0.1:7780",
+            false
+        ));
+        assert!(is_allowed_local_host_with_flag(
+            "localhost",
+            "127.0.0.1:7780",
+            false
+        ));
+        assert!(!is_allowed_local_host_with_flag(
+            "alice-pc",
+            "127.0.0.1:7780",
+            false
+        ));
+        assert!(is_allowed_local_host_with_flag(
+            "alice-pc",
+            "127.0.0.1:7780",
+            true
+        ));
+        assert!(!is_allowed_local_host(
+            "evil.rebind.invalid",
+            "127.0.0.1:7780"
+        ));
         assert_eq!(extract_host_only("127.0.0.1:7780"), "127.0.0.1");
         assert_eq!(extract_host_only("[::1]:7780"), "::1");
         assert_eq!(

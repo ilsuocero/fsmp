@@ -1,6 +1,8 @@
 use crate::state::{AppState, DaemonConfig};
 use fsmp_identity::{parse_bridge_recipient, FsmpAddress, RouteTarget};
-use fsmp_recovery::{parse_any_shamir_share_json, recover_from_shamir_share_files, SovereignShamirShareFile};
+use fsmp_recovery::{
+    parse_any_shamir_share_json, recover_from_shamir_share_files, SovereignShamirShareFile,
+};
 use fsmp_wire::{
     decrypt_sovereign_cert, redeem_org_invite_file, MailboxCertPayload, OrgInviteFile,
     QrPairingReceiver, SovereignCertEnvelope,
@@ -35,8 +37,7 @@ pub fn generate_local_password() -> String {
 
 pub fn parse_strict_seed_hex(raw: &str) -> Result<[u8; 32], String> {
     let trimmed = raw.trim();
-    let bytes = hex::decode(trimmed)
-        .map_err(|e| format!("invalid hex seed: {e}"))?;
+    let bytes = hex::decode(trimmed).map_err(|e| format!("invalid hex seed: {e}"))?;
     bytes
         .try_into()
         .map_err(|_| "seed must be strictly 32 bytes (64 hex characters)".to_string())
@@ -255,7 +256,9 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-fn resolve_admin_token(root_data_dir: &Path) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+fn resolve_admin_token(
+    root_data_dir: &Path,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     if let Ok(raw) = std::env::var("FSMP_ADMIN_TOKEN") {
         let trimmed = raw.trim().to_string();
         if !trimmed.is_empty() {
@@ -324,7 +327,8 @@ fn resolve_bootstrap_account_from_env(
 
     // Reject malformed FSMP_SELF_SYNC_SEED_HEX immediately (never hash or fall back)
     if let Some(ref raw_seed) = seed_env {
-        parse_strict_seed_hex(raw_seed).map_err(|e| format!("Invalid FSMP_SELF_SYNC_SEED_HEX: {e}"))?;
+        parse_strict_seed_hex(raw_seed)
+            .map_err(|e| format!("Invalid FSMP_SELF_SYNC_SEED_HEX: {e}"))?;
     }
 
     let org_root_seed_hex = match std::env::var("FSMP_ORG_ROOT_SEED_HEX") {
@@ -505,7 +509,8 @@ fn spawn_account_tasks(state: Arc<AppState>) -> JoinSet<()> {
 }
 
 impl AccountRegistry {
-    pub async fn load_or_bootstrap() -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn load_or_bootstrap() -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>>
+    {
         let root_data_dir = PathBuf::from(env_or("FSMP_DATA_DIR", "./data/fsmpd"));
         std::fs::create_dir_all(&root_data_dir)?;
 
@@ -516,12 +521,7 @@ impl AccountRegistry {
         let raw_relays = std::env::var("FSMP_RELAYS")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                env_or(
-                    "FSMP_RELAY_URL",
-                    "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com",
-                )
-            });
+            .unwrap_or_else(|| env_or("FSMP_RELAY_URL", "http://127.0.0.1:8787"));
         let default_relay_urls = parse_csv_list(&raw_relays);
         let default_relay_resolve = std::env::var("FSMP_RELAY_RESOLVE")
             .ok()
@@ -586,7 +586,9 @@ impl AccountRegistry {
             } else {
                 let use_root_dir =
                     persisted.accounts.is_empty() || root_data_dir.join("mailbox.json").exists();
-                rec.storage_subdir = if use_root_dir && !persisted.accounts.iter().any(|a| a.storage_subdir == ".") {
+                rec.storage_subdir = if use_root_dir
+                    && !persisted.accounts.iter().any(|a| a.storage_subdir == ".")
+                {
                     ".".to_string()
                 } else {
                     let addr = FsmpAddress::parse(&rec.address)?;
@@ -779,9 +781,7 @@ impl AccountRegistry {
                     "Model A (Pure Zero-Knowledge)".to_string()
                 }
                 fsmp_identity::EnterprisePolicy::ModelBThresholdEscrow {
-                    threshold,
-                    total,
-                    ..
+                    threshold, total, ..
                 } => format!("Model B (Transparent {threshold}-of-{total} Legal Escrow)"),
             };
             out.push(AccountSummary {
@@ -855,22 +855,13 @@ impl AccountRegistry {
                 } else {
                     vec![relay]
                 };
-                (
-                    addr,
-                    m_seed,
-                    relays,
-                    policy,
-                    1,
-                    parse_org_cert(&cert_str),
-                )
+                (addr, m_seed, relays, policy, 1, parse_org_cert(&cert_str))
             } else if let Some(raw_shares) = req.shamir_share_files {
                 let mut parsed_shares: Vec<SovereignShamirShareFile> =
                     Vec::with_capacity(raw_shares.len());
                 for val in raw_shares {
                     let s = serde_json::to_string(&val).map_err(|e| e.to_string())?;
-                    parsed_shares.push(
-                        parse_any_shamir_share_json(&s).map_err(|e| e.to_string())?,
-                    );
+                    parsed_shares.push(parse_any_shamir_share_json(&s).map_err(|e| e.to_string())?);
                 }
                 let (target, share_relays, seed) =
                     recover_from_shamir_share_files(&parsed_shares).map_err(|e| e.to_string())?;
@@ -879,13 +870,7 @@ impl AccountRegistry {
                 let relays = req
                     .relay_urls
                     .filter(|r| !r.is_empty())
-                    .or_else(|| {
-                        if share_relays.is_empty() {
-                            None
-                        } else {
-                            Some(share_relays)
-                        }
-                    })
+                    .or_else(|| (!share_relays.is_empty()).then_some(share_relays))
                     .unwrap_or_else(|| self.default_relay_urls.clone());
                 let cert = req.org_cert.as_deref().and_then(parse_org_cert);
                 (
@@ -897,12 +882,14 @@ impl AccountRegistry {
                     cert,
                 )
             } else {
-                let raw_addr = req
-                    .address
-                    .as_deref()
-                    .ok_or("address is required")?;
+                let raw_addr = req.address.as_deref().ok_or("address is required")?;
                 let addr = FsmpAddress::parse(raw_addr).map_err(|e| e.to_string())?;
-                let seed = match req.seed_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let seed = match req
+                    .seed_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(s) => parse_strict_seed_hex(s)?,
                     None => {
                         let mut s = [0u8; 32];
@@ -950,9 +937,7 @@ impl AccountRegistry {
             storage_subdir,
         };
 
-        self.activate_record(rec)
-            .await
-            .map_err(|e| e.to_string())?;
+        self.activate_record(rec).await.map_err(|e| e.to_string())?;
         {
             let mut p = self.primary_address.write().await;
             if p.is_none() {
@@ -969,7 +954,9 @@ impl AccountRegistry {
     }
 
     pub async fn remove_account(&self, address: &str) -> Result<(), String> {
-        let addr = FsmpAddress::parse(address).map_err(|e| e.to_string())?.canonical();
+        let addr = FsmpAddress::parse(address)
+            .map_err(|e| e.to_string())?
+            .canonical();
         {
             let mut guard = self.accounts.write().await;
             if guard.len() <= 1 {
@@ -992,7 +979,9 @@ impl AccountRegistry {
     }
 
     pub async fn set_primary_account(&self, address: &str) -> Result<Vec<AccountSummary>, String> {
-        let addr = FsmpAddress::parse(address).map_err(|e| e.to_string())?.canonical();
+        let addr = FsmpAddress::parse(address)
+            .map_err(|e| e.to_string())?
+            .canonical();
         {
             let guard = self.accounts.read().await;
             if !guard.iter().any(|e| e.record.address == addr) {
@@ -1095,9 +1084,7 @@ impl AccountRegistry {
                 local_password: generate_local_password(),
                 storage_subdir,
             };
-            self.activate_record(rec)
-                .await
-                .map_err(|e| e.to_string())?;
+            self.activate_record(rec).await.map_err(|e| e.to_string())?;
             {
                 let mut p = self.primary_address.write().await;
                 if p.is_none() {
@@ -1180,7 +1167,7 @@ impl AccountRegistry {
     pub fn address_matches_account(
         raw_input: &str,
         account_addr: &FsmpAddress,
-        mnemonic_tag: &str,
+        _mnemonic_tag: &str,
     ) -> bool {
         let cleaned = raw_input
             .trim()
@@ -1194,20 +1181,7 @@ impl AccountRegistry {
             Ok(RouteTarget::Native(a)) => a,
             _ => return false,
         };
-        if &target == account_addr {
-            return true;
-        }
-        match (&target, account_addr) {
-            (
-                FsmpAddress::Personal { alias: u_alias, tag: None },
-                FsmpAddress::Personal { alias: a_alias, tag: Some(_) },
-            ) => u_alias == a_alias,
-            (
-                FsmpAddress::Personal { alias: u_alias, tag: Some(u_tag) },
-                FsmpAddress::Personal { alias: a_alias, tag: None },
-            ) => u_alias == a_alias && u_tag == mnemonic_tag,
-            _ => false,
-        }
+        &target == account_addr
     }
 }
 
@@ -1233,15 +1207,33 @@ mod tests {
 
     #[test]
     fn matches_mua_bridge_and_native_addresses() {
-        let p_plain = FsmpAddress::parse("p:alice").unwrap();
-        assert!(AccountRegistry::address_matches_account("alice@p.fsmp", &p_plain, "vela42"));
-        assert!(AccountRegistry::address_matches_account("alice.vela42@p.fsmp", &p_plain, "vela42"));
-        assert!(!AccountRegistry::address_matches_account("alice.alba01@p.fsmp", &p_plain, "vela42"));
-        assert!(!AccountRegistry::address_matches_account("bob@p.fsmp", &p_plain, "vela42"));
+        let alice = FsmpAddress::parse("alice@celeste-k4m2.fsmp").unwrap();
+        assert!(AccountRegistry::address_matches_account(
+            "alice@celeste-k4m2.fsmp",
+            &alice,
+            "k4m2"
+        ));
+        assert!(AccountRegistry::address_matches_account(
+            "<ALICE@CELESTE-K4M2.FSMP>",
+            &alice,
+            "k4m2"
+        ));
+        assert!(!AccountRegistry::address_matches_account(
+            "bob@celeste-k4m2.fsmp",
+            &alice,
+            "k4m2"
+        ));
 
-        let o_addr = FsmpAddress::parse("o:bob@acme").unwrap();
-        assert!(AccountRegistry::address_matches_account("bob@acme.o.fsmp", &o_addr, "vela42"));
-        assert!(AccountRegistry::address_matches_account("o:bob@acme", &o_addr, "vela42"));
-        assert!(!AccountRegistry::address_matches_account("alice@acme.o.fsmp", &o_addr, "vela42"));
+        let bob = FsmpAddress::parse("bob@acme-dc73.fsmp").unwrap();
+        assert!(AccountRegistry::address_matches_account(
+            "bob@acme-dc73.fsmp",
+            &bob,
+            "dc73"
+        ));
+        assert!(!AccountRegistry::address_matches_account(
+            "alice@acme-dc73.fsmp",
+            &bob,
+            "dc73"
+        ));
     }
 }

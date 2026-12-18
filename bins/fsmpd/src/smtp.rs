@@ -18,7 +18,10 @@ pub async fn run_smtp_server(registry: Arc<AccountRegistry>) {
             return;
         }
     };
-    info!("SMTP multi-account loopback bridge listening on {}", registry.smtp_addr);
+    info!(
+        "SMTP multi-account loopback bridge listening on {}",
+        registry.smtp_addr
+    );
 
     loop {
         if let Ok((stream, _)) = listener.accept().await {
@@ -160,7 +163,9 @@ async fn handle_smtp_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                     data_buf.clear();
                     data_overflow_bytes = 0;
                     recipients.clear();
-                    let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
+                    let _ = writer
+                        .write_all(b"530 5.7.0 Authentication required\r\n")
+                        .await;
                     continue;
                 };
                 if data_overflow_bytes > 0 {
@@ -298,7 +303,9 @@ async fn handle_smtp_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
             }
         } else if upper.starts_with("MAIL FROM:") {
             let Some(state) = authed_state.as_ref() else {
-                let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
+                let _ = writer
+                    .write_all(b"530 5.7.0 Authentication required\r\n")
+                    .await;
                 continue;
             };
             let raw_sender = extract_angle_or_token_addr(line[10..].trim());
@@ -318,7 +325,9 @@ async fn handle_smtp_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
             }
         } else if upper.starts_with("RCPT TO:") {
             if authed_state.is_none() {
-                let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
+                let _ = writer
+                    .write_all(b"530 5.7.0 Authentication required\r\n")
+                    .await;
             } else {
                 let raw = line[8..].trim();
                 let cleaned = extract_angle_or_token_addr(raw);
@@ -329,9 +338,13 @@ async fn handle_smtp_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
             }
         } else if upper == "DATA" {
             if authed_state.is_none() {
-                let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n").await;
+                let _ = writer
+                    .write_all(b"530 5.7.0 Authentication required\r\n")
+                    .await;
             } else if recipients.is_empty() {
-                let _ = writer.write_all(b"503 5.5.1 Need RCPT TO before DATA\r\n").await;
+                let _ = writer
+                    .write_all(b"503 5.5.1 Need RCPT TO before DATA\r\n")
+                    .await;
             } else {
                 in_data = true;
                 data_buf.clear();
@@ -349,7 +362,9 @@ async fn handle_smtp_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
             let _ = writer.write_all(b"221 2.0.0 Bye\r\n").await;
             break;
         } else {
-            let _ = writer.write_all(b"502 5.5.2 Command not implemented\r\n").await;
+            let _ = writer
+                .write_all(b"502 5.5.2 Command not implemented\r\n")
+                .await;
         }
     }
 }
@@ -540,7 +555,13 @@ fn header_base_value(headers: &[(String, String)], name: &str) -> String {
     headers
         .iter()
         .find(|(k, _)| k == name)
-        .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .map(|(_, v)| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
         .unwrap_or_default()
 }
 
@@ -682,9 +703,8 @@ fn walk_mime_part(
     let filename_opt =
         extract_param(disp_full, "filename").or_else(|| extract_param(ct_full, "name"));
     let is_inline_text = mime_type == "text/plain" || mime_type == "text/html";
-    let is_attachment = disp_base == "attachment"
-        || (filename_opt.is_some() && !is_inline_text)
-        || !is_inline_text;
+    let is_attachment =
+        disp_base == "attachment" || (filename_opt.is_some() && !is_inline_text) || !is_inline_text;
 
     let decoded = decode_transfer_bytes(body_bytes, transfer_enc);
 
@@ -772,8 +792,8 @@ Content-Transfer-Encoding: quoted-printable\n\
         let pdf_bytes = b"%PDF-1.4\n%FSMP-BINARY-\x00\xff\x13\x37\n%%EOF\n";
         let pdf_b64 = B64.encode(pdf_bytes);
         let raw = format!(
-            "From: alice@p.fsmp\r\n\
-To: bob@acme.o.fsmp\r\n\
+            "From: alice@celeste-k4m2.fsmp\r\n\
+To: bob@acme-dc73.fsmp\r\n\
 Subject: Document with PDF\r\n\
 Content-Type: multipart/mixed; boundary=\"MIX123\"\r\n\
 \r\n\
@@ -809,7 +829,9 @@ Content-Transfer-Encoding: base64\r\n\
         let mut raw = "Content-Type: text/plain\r\n\r\nDeep leaf\r\n".to_string();
         for lvl in (0..32).rev() {
             let b = format!("B{lvl}");
-            raw = format!("Content-Type: multipart/mixed; boundary=\"{b}\"\r\n\r\n--{b}\r\n{raw}--{b}--\r\n");
+            raw = format!(
+                "Content-Type: multipart/mixed; boundary=\"{b}\"\r\n\r\n--{b}\r\n{raw}--{b}--\r\n"
+            );
         }
         let (_subj, body, _atts) = parse_rfc5322_full(&raw);
         assert!(body.is_empty());

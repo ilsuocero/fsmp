@@ -125,14 +125,14 @@
 
 <header>
   <div class="hdr-top">
-    <div class="brand">FSMP Mail <span id="shellPill" class="pill accent">v0.8.1</span></div>
+    <div class="brand">FSMP Mail <span id="shellPill" class="pill accent">v0.9.0</span></div>
     <span id="statusPill" class="pill warn">INITIALIZING</span>
   </div>
   <div id="hdrIdentity" class="sub">Post-Quantum Sovereign Multi-Mailbox Mail Client + Loopback Bridge</div>
   <div class="badges">
-    <span id="hdrVerBadge" class="pill ok">v0.8.1 &bull; FSMP02</span>
+    <span id="hdrVerBadge" class="pill ok">v0.9.0 &bull; FSMP02</span>
     <span class="pill ok">X-Wing PQXDH</span>
-    <span class="pill ok">Multi-Mailbox</span>
+    <span class="pill ok">.fsmp Domains</span>
   </div>
 </header>
 
@@ -143,6 +143,7 @@
 </div>
 
 <div id="banner"><span id="bannerMsg">Initializing FSMP Mail...</span></div>
+<div id="cdsConflictBanner" style="display:none;padding:10px 14px;background:#3f0d12;border-bottom:1px solid #f87171;color:#fecaca;font-size:12px;font-weight:600"></div>
 
 <input id="universalFilePicker" type="file" style="display:none" />
 <input id="qrImagePicker" type="file" accept="image/*" style="display:none" />
@@ -152,28 +153,35 @@
   <section id="view-onboarding" style="display:none">
     <div class="grid-2">
       <div class="card">
-        <h3>1. Create Your Sovereign Mailbox</h3>
-        <div class="sub">Start immediately with zero server accounts. Your device generates a 256-bit cryptographic identity locally.</div>
-        <label>Mailbox Address</label>
-        <input id="obAddress" placeholder="e.g. p:alice or o:info@acme" />
+        <h3>1. Create Your Sovereign Mailbox (.fsmp)</h3>
+        <div class="sub">Choose a local handle and pick any active Open Cryptographic Domain (`.fsmp`) from the catalog or let CSPRNG choose one at random. Your device generates a 256-bit keypair locally.</div>
+        <label>Local Handle (e.g. alice, roby.dev)</label>
+        <input id="obHandle" placeholder="e.g. alice" oninput="syncObPreview()" />
+        <label>Open Community Domain (.fsmp)</label>
+        <select id="obOpenDomainSelect" onchange="syncObPreview()">
+          <option value="">Loading active open domains...</option>
+        </select>
         <div class="row">
-          <button class="btn-sm" type="button" onclick="suggestPersonalTag('obAddress', 'obSeed')">Suggest Unique #tag</button>
+          <button class="btn-sm primary" type="button" onclick="pickRandomOpenDomain('obOpenDomainSelect', 'obHandle', 'obAddress')">&#127922; Random Open Domain</button>
+          <button class="btn-sm" type="button" onclick="refreshOpenDomains('ob')">Refresh Domain List</button>
         </div>
+        <label>Full FSMP Address (auto-composed or enter custom org/DNS .fsmp)</label>
+        <input id="obAddress" placeholder="e.g. alice@celeste-k4m2.fsmp or alice@acme.it.fsmp" />
         <details style="margin-top:10px">
           <summary>Advanced Relay &amp; Key Options</summary>
-          <label>Federated Relay Server(s)</label>
-          <input id="obRelay" value="https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com" />
+          <label>Relay / CDS Server(s)</label>
+          <input id="obRelay" value="http://127.0.0.1:8787" />
           <label>LAN IP Override (optional, Android .lan)</label>
           <input id="obLanIp" value="" />
           <div class="row">
-            <button class="btn-sm" type="button" onclick="presetRelay('ob', 'https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com', '')">Public Testnet Mesh (Default)</button>
-            <button class="btn-sm" type="button" onclick="presetRelay('ob', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
+            <button class="btn-sm" type="button" onclick="presetRelay('ob', 'http://127.0.0.1:8787', '')">Local Dev Relay (127.0.0.1:8787)</button>
+            <button class="btn-sm" type="button" onclick="refreshOpenDomains('ob')">Reload Domains from Relay</button>
           </div>
           <label>256-Bit Master Seed (auto-generated)</label>
           <input id="obSeed" />
           <button class="btn-sm" type="button" onclick="regenSeed('obSeed')" style="margin-top:6px">Regenerate Random Seed</button>
-          <label>Org Delegation Cert (only for o:user@org)</label>
-          <input id="obOrgCert" placeholder="orgRootPkHex:cert2:..." />
+          <label>Org Delegation Cert (only for org mailboxes)</label>
+          <input id="obOrgCert" placeholder="domainPkHex:cert2:..." />
         </details>
         <button type="button" onclick="createFirstMailbox()">Create Mailbox &amp; Open FSMP Mail</button>
       </div>
@@ -221,8 +229,8 @@
         </div>
         <label>From Mailbox</label>
         <select id="cmpFrom"></select>
-        <label>To Address (p:name, o:user@org, or bridge email)</label>
-        <input id="cmpTo" placeholder="e.g. p:alice#vela42 or o:info@acme" />
+        <label>To Address (&lt;local&gt;@&lt;domain&gt;.fsmp)</label>
+        <input id="cmpTo" placeholder="e.g. alice@celeste-k4m2.fsmp or bob@acme.it.fsmp" />
         <div id="cmpContactChips" class="chip-bar" style="margin-top:6px"></div>
         <label>Subject</label>
         <input id="cmpSubject" placeholder="Subject" />
@@ -263,7 +271,7 @@
     <div id="tab-identities" class="tab-panel" style="display:none">
       <div class="card">
         <h3>Your Active Mailboxes</h3>
-        <div class="sub">Manage personal (<code>p:</code>) and organizational (<code>o:</code>) accounts simultaneously. Tap an identity to inspect credentials, export single-account <code>.fsmpid</code>/<code>.k9s</code>, set primary, or remove.</div>
+        <div class="sub">Manage personal (<code>mode=open</code>) and organizational (<code>mode=org</code>) <code>.fsmp</code> mailboxes simultaneously. Tap an identity to inspect credentials, export single-account <code>.fsmpid</code>/<code>.k9s</code>, set primary, or remove.</div>
         <div id="identitiesAccordion" style="margin-top:6px">Loading identities...</div>
       </div>
 
@@ -300,19 +308,25 @@
         <button id="btnToggleNewId" type="button" style="margin-top:0" onclick="toggleNewIdentityDrawer()">+ Create or Add New Identity</button>
         <div id="newIdentityDrawer" style="display:none;margin-top:10px;border-top:1px solid var(--border);padding-top:10px">
           <div class="row" style="margin-top:0">
-            <button id="modeBtn-personal" class="btn-sm active" type="button" onclick="selectAddMode('personal')">New Personal (p:)</button>
+            <button id="modeBtn-personal" class="btn-sm active" type="button" onclick="selectAddMode('personal')">New Personal (.fsmp)</button>
             <button id="modeBtn-invite" class="btn-sm" type="button" onclick="selectAddMode('invite')">Corporate (.fsmp-invite)</button>
             <button id="modeBtn-cert" class="btn-sm" type="button" onclick="selectAddMode('cert')">Restore .fsmp-vault / .fsmpid</button>
             <button id="modeBtn-manual" class="btn-sm" type="button" onclick="selectAddMode('manual')">Shamir / Manual</button>
           </div>
 
           <div id="addPane-personal" class="mode-pane">
-            <label>New Personal Address</label>
-            <input id="newPersonalAddr" placeholder="e.g. p:bob" />
+            <label>Handle + Open Domain</label>
+            <input id="newPersonalHandle" placeholder="e.g. bob" oninput="syncAddPersonalPreview()" />
+            <select id="newPersonalDomainSelect" onchange="syncAddPersonalPreview()">
+              <option value="">Loading active open domains...</option>
+            </select>
             <div class="row">
-              <button class="btn-sm" type="button" onclick="suggestPersonalTag('newPersonalAddr', 'newPersonalSeed')">Suggest Unique #tag</button>
-              <button class="btn-sm" type="button" onclick="toggleEl('newPersonalSeedWrap')">Advanced: Paste Existing Seed</button>
+              <button class="btn-sm primary" type="button" onclick="pickRandomOpenDomain('newPersonalDomainSelect', 'newPersonalHandle', 'newPersonalAddr')">&#127922; Random Open Domain</button>
+              <button class="btn-sm" type="button" onclick="refreshOpenDomains('dash')">Refresh List</button>
+              <button class="btn-sm" type="button" onclick="toggleEl('newPersonalSeedWrap')">Paste Existing Seed</button>
             </div>
+            <label>Composed Personal Address</label>
+            <input id="newPersonalAddr" placeholder="e.g. bob@celeste-k4m2.fsmp" />
             <div id="newPersonalSeedWrap" style="display:none">
               <label>Optional 256-Bit Seed (64 hex chars)</label>
               <input id="newPersonalSeed" placeholder="Leave blank for fresh CSPRNG seed" />
@@ -321,7 +335,7 @@
           </div>
 
           <div id="addPane-invite" class="mode-pane" style="display:none">
-            <div class="sub">Activate an organizational <code>.fsmp-invite</code> voucher (<code>o:user@org</code>). Existing accounts remain intact.</div>
+            <div class="sub">Activate an organizational <code>.fsmp-invite</code> voucher (<code>user@org.fsmp</code>). Existing accounts remain intact.</div>
             <button type="button" onclick="openRestorePicker('invite')">Pick .fsmp-invite Voucher File</button>
           </div>
 
@@ -340,12 +354,12 @@
             </div>
             <hr style="border:0;border-top:1px solid var(--border);margin:12px 0" />
             <strong style="font-size:12px;color:var(--accent)">Option B: Manual Seed + Optional Org Cert</strong>
-            <label>Address (p: or o:)</label>
-            <input id="secAddress" placeholder="e.g. o:info@acme or p:work" />
+            <label>Address (&lt;local&gt;@&lt;domain&gt;.fsmp)</label>
+            <input id="secAddress" placeholder="e.g. info@acme-m8p9.fsmp or work@celeste-k4m2.fsmp" />
             <label>Master / Mailbox Seed (64 hex — leave blank for random)</label>
             <input id="secSeed" placeholder="64 hex chars (optional)" />
-            <label>Org Delegation Cert (only for o:user@org)</label>
-            <input id="secOrgCert" placeholder="orgRootPkHex:cert2:..." />
+            <label>Org Delegation Cert (only for mode=org domains)</label>
+            <input id="secOrgCert" placeholder="domainPkHex:cert2:..." />
             <button type="button" onclick="addSecondaryManual()">Add Manual Identity</button>
           </div>
         </div>
@@ -359,8 +373,7 @@
           <label id="cfgLanIpWrap">LAN IP Override (Android .lan only)</label>
           <input id="cfgLanIp" />
           <div class="row">
-            <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com', '')">Public Testnet Mesh (Default)</button>
-            <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'http://fsmp.lan', '192.168.11.59')">Home RPi4 (fsmp.lan)</button>
+            <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'http://127.0.0.1:8787', '')">Local Dev Relay (127.0.0.1:8787)</button>
           </div>
           <label>Cover Traffic Interval</label>
           <select id="cfgCoverSecs">
@@ -377,7 +390,7 @@
     <div id="tab-backup" class="tab-panel" style="display:none">
       <div class="card">
         <h3>1-Click Encrypted Cloud Backup (.fsmp-vault)</h3>
-        <div class="sub">Protect <b>all active mailboxes</b> (<code>p:</code> + <code>o:</code>) in a single <code>Argon2id + XChaCha20-Poly1305</code> encrypted file safe to store in Google Drive, iCloud, Nextcloud, or USB. Your cloud provider sees only ciphertext noise.</div>
+        <div class="sub">Protect <b>all active mailboxes</b> in a single <code>Argon2id + XChaCha20-Poly1305</code> encrypted file safe to store in cloud storage or USB. Your storage provider sees only ciphertext noise.</div>
         <label>Mailbox Scope</label>
         <select id="vaultAccountScope"></select>
         <label>Backup Recovery Passphrase (min 16 chars)</label>
@@ -417,7 +430,7 @@
 
       <div id="personalUsbRecCard" class="card" style="display:none">
         <h3>Legacy 5-Question USB Vault (.fsmp-usb-recovery)</h3>
-        <div class="sub">Backward-compatible Q&amp;A backup for Android primary <code>p:</code> identity, or restore an existing <code>.fsmp-usb-recovery</code> file.</div>
+        <div class="sub">Backward-compatible Q&amp;A backup for Android primary mailbox, or restore an existing <code>.fsmp-usb-recovery</code> file.</div>
         <div id="andUsbQaRows"></div>
         <div class="row">
           <button class="btn-sm" type="button" onclick="exportPersonalUsbKey()">Save Legacy .fsmp-usb-recovery</button>
@@ -426,11 +439,11 @@
       </div>
     </div>
 
-    <!-- TAB 4: IMAP/SMTP BRIDGE FOR THUNDERBIRD & GMAIL -->
+    <!-- TAB 4: IMAP/SMTP BRIDGE FOR THUNDERBIRD & K-9 -->
     <div id="tab-bridge" class="tab-panel" style="display:none">
       <div class="card">
-        <h3>Thunderbird, Gmail App, K-9 &amp; Outlook Loopback Bridge</h3>
-        <div class="sub">FSMP Mail runs the built-in client <b>and</b> a simultaneous multi-account local IMAP/SMTP bridge on <code id="bridgeListenSummary">127.0.0.1:1143 / :1025</code>. Use any external mail client alongside FSMP Mail at any time.</div>
+        <h3>Thunderbird &amp; K-9 Mail Loopback Bridge</h3>
+        <div class="sub">FSMP Mail runs the built-in client <b>and</b> a simultaneous multi-account local IMAP/SMTP bridge on <code id="bridgeListenSummary">127.0.0.1:1143 / :1025</code>. Your native <code>.fsmp</code> address works 1:1 with standard RFC 3501/5321 mail clients.</div>
         <button type="button" onclick="exportK9s()">Export All Active Mailboxes (.k9s for Thunderbird / K-9)</button>
         <div id="bridgeQuickAccounts" style="margin-top:10px"></div>
       </div>
@@ -455,8 +468,8 @@
       <div class="card">
         <h3>Release &amp; Security Telemetry</h3>
         <div class="kv">
-          App Release: <code id="logAppVer">FSMP Mail v0.8.1</code><br/>
-          Core Protocol: <code id="logProtoVer">FSMP v0.8.1 &bull; Wire FSMP02</code><br/>
+          App Release: <code id="logAppVer">FSMP Mail v0.9.0</code><br/>
+          Core Protocol: <code id="logProtoVer">FSMP v0.9.0 &bull; Wire FSMP02</code><br/>
           Runtime Shell: <code id="logDeviceMfg">-</code><br/>
           Relays: <code id="logRelays">-</code><br/>
           PQXDH One-Time Prekeys: <code id="logOtks">0</code> | KT Pinned Relays: <code id="logKt">0</code>
@@ -730,27 +743,98 @@ function regenSeed(inputId) {
   if (el) el.value = randomSeedHex();
 }
 
-function suggestPersonalTag(addrInputId, seedInputId) {
-  try {
-    const addrEl = document.getElementById(addrInputId);
-    const seedEl = document.getElementById(seedInputId);
-    const raw = (addrEl.value || 'p:user').trim().toLowerCase().split('#')[0];
-    let seed = (seedEl?.value || '').trim();
-    if (!/^[0-9a-f]{64}$/i.test(seed)) {
-      seed = randomSeedHex();
-      if (seedEl) seedEl.value = seed;
-    }
-    const tag = FsmpCert.deriveSuggestedPersonalTag(seed);
-    addrEl.value = `${raw}#${tag}`;
-    setBanner(`Suggested unique address ${addrEl.value}`);
-  } catch (e) {
-    setBanner('Tag suggestion failed: ' + e.message, true);
+let cachedOpenDomains = [];
+
+function renderOpenDomainSelect(selectId) {
+  const sel = document.getElementById(selectId);
+  if (!sel) return;
+  const prev = sel.value;
+  if (!cachedOpenDomains.length) {
+    sel.innerHTML = '<option value="">No active open domains found (check relay URL)</option>';
+    return;
+  }
+  sel.innerHTML = cachedOpenDomains.map((d) => {
+    const dom = d.domain || '';
+    const count = d.mailboxCount ?? 0;
+    const tier = d.anchorTier === 'dns-verified' ? ' [DNS]' : '';
+    return `<option value="${escHtml(dom)}">${escHtml(dom)}.fsmp (${count} mailboxes${tier})</option>`;
+  }).join('');
+  if (prev && cachedOpenDomains.some((d) => d.domain === prev)) {
+    sel.value = prev;
   }
 }
 
+function syncDomainPreview(handleId, selectId, addrId) {
+  const h = (document.getElementById(handleId)?.value || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  const d = (document.getElementById(selectId)?.value || '').trim().toLowerCase();
+  const addrEl = document.getElementById(addrId);
+  if (addrEl && h && d) {
+    addrEl.value = `${h}@${d}.fsmp`;
+  }
+}
+
+function syncObPreview() {
+  syncDomainPreview('obHandle', 'obOpenDomainSelect', 'obAddress');
+}
+
+function syncAddPersonalPreview() {
+  syncDomainPreview('newPersonalHandle', 'newPersonalDomainSelect', 'newPersonalAddr');
+}
+
+async function refreshOpenDomains(ctx = 'ob') {
+  try {
+    const relayInput = ctx === 'ob'
+      ? (document.getElementById('obRelay')?.value || '')
+      : ((latestDaemon?.relays || []).join(','));
+    const primaryRelay = relayInput.split(',').map((s) => s.trim()).filter(Boolean)[0] || '';
+    let domains = null;
+    const q = primaryRelay ? `?relay=${encodeURIComponent(primaryRelay)}` : '';
+    const r = await apiCall('GET', `/api/cds/open-domains${q}`);
+    if (r.ok && Array.isArray(r.data?.domains)) {
+      domains = r.data.domains;
+    } else if (primaryRelay) {
+      try {
+        const directRes = await fetch(`${primaryRelay.replace(/\/+$/, '')}/api/v1/cds/domains?mode=open&status=active`);
+        if (directRes.ok) {
+          const j = await directRes.json();
+          if (Array.isArray(j.domains)) domains = j.domains;
+        }
+      } catch {}
+    }
+    if (Array.isArray(domains)) {
+      cachedOpenDomains = domains;
+      renderOpenDomainSelect('obOpenDomainSelect');
+      renderOpenDomainSelect('newPersonalDomainSelect');
+      syncObPreview();
+      syncAddPersonalPreview();
+      setBanner(`Loaded ${domains.length} active open .fsmp domain(s)`);
+    }
+  } catch (e) {
+    setBanner('Failed loading open domains: ' + e.message, true);
+  }
+}
+
+function pickRandomOpenDomain(selectId, handleId, addrId) {
+  if (!cachedOpenDomains.length) {
+    refreshOpenDomains(selectId.startsWith('ob') ? 'ob' : 'dash');
+    return setBanner('Fetching active open domains from relay...', true);
+  }
+  const rnd = new Uint32Array(1);
+  crypto.getRandomValues(rnd);
+  const picked = cachedOpenDomains[rnd[0] % cachedOpenDomains.length];
+  const sel = document.getElementById(selectId);
+  if (sel && picked?.domain) {
+    sel.value = picked.domain;
+  }
+  syncDomainPreview(handleId, selectId, addrId);
+  setBanner(`Randomly selected ${picked.domain}.fsmp`);
+}
+
 async function createFirstMailbox() {
-  const address = document.getElementById('obAddress').value.trim();
-  if (!address) return setBanner('Enter your desired p: or o: address', true);
+  const address = document.getElementById('obAddress').value.trim().toLowerCase();
+  if (!address || !address.includes('@') || !address.endsWith('.fsmp')) {
+    return setBanner('Enter or compose a valid <local>@<domain>.fsmp address', true);
+  }
   let seedHex = document.getElementById('obSeed').value.trim();
   if (!/^[0-9a-f]{64}$/i.test(seedHex)) seedHex = randomSeedHex();
   const relayRaw = document.getElementById('obRelay').value.trim();
@@ -785,7 +869,7 @@ async function startQrPairing(containerId) {
   pairingContainerId = containerId;
   const el = document.getElementById(containerId);
   el.innerHTML = '<div class="sub">Creating Post-Quantum X-Wing rendezvous on relay...</div>';
-  const relayUrls = latestDaemon?.relays || ['https://fsmp.narrasite.com', 'https://fsmp.costadelgrillo.com'];
+  const relayUrls = latestDaemon?.relays || ['http://127.0.0.1:8787'];
   const r = await apiCall('POST', '/api/pairing/start', { relayUrl: relayUrls[0] });
   if (!r.ok) {
     el.innerHTML = `<div class="sub" style="color:var(--danger)">${escHtml(r.data.error || 'QR pairing init failed')}</div>`;
@@ -1066,7 +1150,7 @@ async function confirmUsbUnlock() {
         answer: document.getElementById(`recUsbA_${idx}`)?.value || '',
       }));
     const rec = FsmpCert.recoverPersonalUsbRecovery(pendingUsbVault, answers);
-    const relays = rec.relayUrls?.length ? rec.relayUrls : ['https://fsmp.narrasite.com', 'https://fsmp.costadelgrillo.com'];
+    const relays = rec.relayUrls?.length ? rec.relayUrls : ['http://127.0.0.1:8787'];
     const r = await apiCall('POST', '/api/accounts', {
       address: rec.address,
       seedHex: rec.seedHex,
@@ -1426,7 +1510,9 @@ function renderIdentitiesAndScopes() {
     const isRev = revealedPasswords.has(acc.address);
     const pwShown = isRev ? acc.localPassword : '••••••••••••';
     const isConfirm = confirmRemoveAddr === acc.address;
-    const kindPill = acc.address.startsWith('o:') ? '<span class="pill accent">ORG</span>' : '<span class="pill">PERSONAL</span>';
+    const kindPill = acc.policy && !acc.policy.includes('Pure Zero-Knowledge')
+      ? '<span class="pill accent">ORG ESCROW</span>'
+      : '<span class="pill">FSMP MAILBOX</span>';
     const primPill = acc.isPrimary ? '<span class="pill ok">PRIMARY</span>' : '';
     return `
       <div class="acc-item">
@@ -1514,9 +1600,11 @@ function selectAddMode(mode) {
 }
 
 async function createPersonalIdentity() {
-  const address = document.getElementById('newPersonalAddr').value.trim();
+  const address = document.getElementById('newPersonalAddr').value.trim().toLowerCase();
   const seedHex = document.getElementById('newPersonalSeed').value.trim();
-  if (!address.toLowerCase().startsWith('p:')) return setBanner('Personal address must start with p:', true);
+  if (!address || !address.includes('@') || !address.endsWith('.fsmp')) {
+    return setBanner('Personal address must be <local>@<domain>.fsmp', true);
+  }
   setBanner(`Creating ${address} and mining PoW claim...`);
   const r = await apiCall('POST', '/api/accounts', {
     address,
@@ -1530,10 +1618,12 @@ async function createPersonalIdentity() {
 }
 
 async function addSecondaryManual() {
-  const address = document.getElementById('secAddress').value.trim();
+  const address = document.getElementById('secAddress').value.trim().toLowerCase();
   const seedHex = document.getElementById('secSeed').value.trim();
   const orgCert = document.getElementById('secOrgCert').value.trim();
-  if (!address) return setBanner('Enter p: or o: address', true);
+  if (!address || !address.includes('@') || !address.endsWith('.fsmp')) {
+    return setBanner('Enter valid <local>@<domain>.fsmp address', true);
+  }
   const r = await apiCall('POST', '/api/accounts', {
     address,
     seedHex: seedHex || undefined,
@@ -1706,8 +1796,8 @@ function initAndUsbQaRows() {
 async function exportPersonalUsbKey() {
   const primary = latestAccounts.find((a) => a.isPrimary) || latestAccounts[0];
   const addr = primary?.address || latestAndroidState?.address || '';
-  if (!addr.startsWith('p:')) {
-    return setBanner('Legacy USB key uses primary p: mailbox', true);
+  if (!addr || !addr.endsWith('.fsmp')) {
+    return setBanner('Legacy USB key uses primary .fsmp mailbox', true);
   }
   try {
     const qaList = [];
@@ -1719,7 +1809,7 @@ async function exportPersonalUsbKey() {
     }
     const r = await apiCall('POST', `/api/recovery/usb-legacy-export?account=${encodeURIComponent(addr)}`, { qaList });
     if (!r.ok) return setBanner(r.data.error || 'USB recovery export failed', true);
-    const fn = addr.replace('p:', '').replace(/[^a-zA-Z0-9._-]/g, '_') + '.fsmp-usb-recovery';
+    const fn = addr.replace(/[^a-zA-Z0-9._-]/g, '_') + '.fsmp-usb-recovery';
     saveExportedFile(fn, JSON.stringify(r.data, null, 2), 'application/json', false);
   } catch (e) {
     setBanner('USB recovery export failed: ' + e.message, true);
@@ -1800,6 +1890,18 @@ async function refreshAll(showStatus = false) {
     latestDaemon = stRes.data;
     latestAccounts = Array.isArray(accRes.data) ? accRes.data : [];
 
+    const conflictBanner = document.getElementById('cdsConflictBanner');
+    const conflicts = Array.isArray(latestDaemon?.cdsConflicts) ? latestDaemon.cdsConflicts : [];
+    if (conflictBanner) {
+      if (conflicts.length > 0) {
+        const latestC = conflicts[conflicts.length - 1];
+        conflictBanner.style.display = 'block';
+        conflictBanner.textContent = `SECURITY ALERT (${conflicts.length} CDS/KT Conflict${conflicts.length > 1 ? 's' : ''}): ${latestC.conflictType} on ${latestC.domain || latestC.subject} — ${latestC.details || 'Inspect mirror logs immediately.'}`;
+      } else {
+        conflictBanner.style.display = 'none';
+      }
+    }
+
     const hasAccounts = latestAccounts.length > 0;
     document.getElementById('view-onboarding').style.display = hasAccounts ? 'none' : 'block';
     document.getElementById('view-dashboard').style.display = hasAccounts ? 'block' : 'none';
@@ -1811,9 +1913,11 @@ async function refreshAll(showStatus = false) {
       statusPill.textContent = 'WELCOME';
       const obSeed = document.getElementById('obSeed');
       if (obSeed && !obSeed.value) obSeed.value = randomSeedHex();
-      if (showStatus) setBanner('Engine ready — create a mailbox, scan QR, or restore backup');
+      if (!cachedOpenDomains.length) refreshOpenDomains('ob');
+      if (showStatus) setBanner('Engine ready — choose an open .fsmp domain, scan QR, or restore backup');
       return;
     }
+    if (!cachedOpenDomains.length) refreshOpenDomains('dash');
 
     const primary = latestAccounts.find((a) => a.isPrimary) || latestAccounts[0];
     statusPill.className = 'pill ok';
@@ -1821,11 +1925,11 @@ async function refreshAll(showStatus = false) {
     document.getElementById('hdrIdentity').textContent = `${primary.address} (${latestAccounts.length} active mailbox${latestAccounts.length > 1 ? 'es' : ''}) • Loopback IMAP/SMTP Ready`;
 
     const shellLabel = IS_ANDROID
-      ? `Android v${latestAndroidState?.appVersionName || '0.8.1'}`
-      : (IS_TAURI ? 'Desktop v0.8.1' : 'Web UI v0.8.1');
+      ? `Android v${latestAndroidState?.appVersionName || '0.9.0'}`
+      : (IS_TAURI ? 'Desktop v0.9.0' : 'Web UI v0.9.0');
     document.getElementById('shellPill').textContent = shellLabel;
     document.getElementById('logAppVer').textContent = `FSMP Mail (${shellLabel})`;
-    document.getElementById('logProtoVer').textContent = `${latestDaemon.protocol || 'FSMP v0.8.1'} • Wire FSMP02`;
+    document.getElementById('logProtoVer').textContent = `${latestDaemon.protocol || 'FSMP v0.9.0'} • Wire FSMP02`;
     document.getElementById('logDeviceMfg').textContent = IS_ANDROID
       ? `${latestAndroidState?.manufacturer || 'Android'} (ARM64 arm64-v8a)`
       : (IS_TAURI ? 'Tauri v2 Native Desktop' : 'Browser Client');
@@ -1841,7 +1945,7 @@ async function refreshAll(showStatus = false) {
 
     if (IS_ANDROID && latestAndroidState) {
       document.getElementById('androidServiceCard').style.display = 'block';
-      document.getElementById('personalUsbRecCard').style.display = latestAndroidState.address?.startsWith('p:') ? 'block' : 'none';
+      document.getElementById('personalUsbRecCard').style.display = latestAndroidState.address?.endsWith('.fsmp') ? 'block' : 'none';
       initAndUsbQaRows();
       document.getElementById('kvAccCount').textContent = String(latestAccounts.length);
       document.getElementById('kvMsgs').textContent = String(latestDaemon.messageCount ?? 0);

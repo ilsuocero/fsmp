@@ -681,7 +681,7 @@ export function createFsmpRelayServer(options = {}) {
           { statusCode: 409 },
         );
       }
-      if (originSubnet) {
+      if (originSubnet && !allowPrivatePeers) {
         const subCnt = storage.countActiveSovereignDomainsBySubnet(originSubnet, dom);
         if (subCnt >= 1) {
           throw Object.assign(

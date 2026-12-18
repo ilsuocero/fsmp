@@ -123,7 +123,7 @@ public class FsmpBridgeService extends Service {
         boolean configured = prefs.getBoolean("configured", false);
         String address = prefs.getString("address", "");
         String seedHex = getSecretPref(prefs, "seedHex", "");
-        String relayUrl = prefs.getString("relayUrl", "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com");
+        String relayUrl = prefs.getString("relayUrl", "http://127.0.0.1:8787");
         String lanIp = prefs.getString("lanIp", "");
         String orgCert = prefs.getString("orgCert", "");
         boolean hasLegacySeedOnly = prefs.contains("seedHex") && !prefs.contains("localPass");
@@ -353,8 +353,8 @@ public class FsmpBridgeService extends Service {
             boolean hasPersistedAccounts = accountsFile.exists() && accountsFile.length() > 10L;
 
             String[] relayParts = relayUrl.split(",");
-            String primaryRelay = relayParts.length > 0 ? relayParts[0].trim() : "https://fsmp.narrasite.com";
-            if (primaryRelay.isEmpty()) primaryRelay = "https://fsmp.narrasite.com";
+            String primaryRelay = relayParts.length > 0 ? relayParts[0].trim() : "http://127.0.0.1:8787";
+            if (primaryRelay.isEmpty()) primaryRelay = "http://127.0.0.1:8787";
 
             ProcessBuilder pb = new ProcessBuilder(binFile.getAbsolutePath());
             pb.redirectErrorStream(true);

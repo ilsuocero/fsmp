@@ -92,7 +92,10 @@ pub fn export_shamir_share_kit(
     total: u8,
 ) -> Result<Vec<(String, SovereignShamirShareFile)>, RecoveryError> {
     let clean_scope = scope.trim().to_ascii_lowercase();
-    if !matches!(clean_scope.as_str(), "personal" | "org-root" | "org-mailbox") {
+    if !matches!(
+        clean_scope.as_str(),
+        "personal" | "org-root" | "org-mailbox"
+    ) {
         return Err(RecoveryError::InvalidShareFile(format!(
             "unsupported share scope '{scope}'"
         )));
@@ -222,9 +225,9 @@ pub fn recover_from_shamir_share_files(
     }
 
     let recovered = recover_secret(&shares)?;
-    let seed: [u8; 32] = recovered
-        .try_into()
-        .map_err(|_| RecoveryError::InvalidShareFile("recovered secret must be 32 bytes".to_string()))?;
+    let seed: [u8; 32] = recovered.try_into().map_err(|_| {
+        RecoveryError::InvalidShareFile("recovered secret must be 32 bytes".to_string())
+    })?;
     Ok((first_target, relays, seed))
 }
 
@@ -312,7 +315,9 @@ pub fn derive_usb_qa_mask(salt: &[u8; 16], slot_index: u8, normalized_answer: &s
 }
 
 /// Creates a 3-of-5 single-USB 5-question recovery vault for a `.fsmp` mailbox.
-#[deprecated(note = "Deprecated in v0.7.0 due to OSINT risk; use 3-of-5 SovereignShamirShareFile kit")]
+#[deprecated(
+    note = "Deprecated in v0.7.0 due to OSINT risk; use 3-of-5 SovereignShamirShareFile kit"
+)]
 pub fn create_personal_usb_recovery(
     address: &str,
     master_seed: &[u8; 32],
@@ -380,7 +385,9 @@ pub fn create_personal_usb_recovery(
 }
 
 /// Recovers a 32-byte personal master seed when at least 3 of the 5 answers match.
-#[deprecated(note = "Deprecated in v0.7.0 due to OSINT risk; use 3-of-5 SovereignShamirShareFile kit")]
+#[deprecated(
+    note = "Deprecated in v0.7.0 due to OSINT risk; use 3-of-5 SovereignShamirShareFile kit"
+)]
 pub fn recover_personal_usb_recovery(
     vault: &PersonalUsbRecoveryFile,
     answers: &[UsbAnswerInput],
@@ -426,11 +433,7 @@ pub fn recover_personal_usb_recovery(
             ));
         }
         let mask = derive_usb_qa_mask(&salt, slot.index, &norm);
-        let data: Vec<u8> = masked
-            .iter()
-            .zip(mask.iter())
-            .map(|(x, m)| x ^ m)
-            .collect();
+        let data: Vec<u8> = masked.iter().zip(mask.iter()).map(|(x, m)| x ^ m).collect();
         let share_mac = compute_share_mac(&commitment, slot.index, 3, &data);
         seen_indices.push(ans.index);
         candidates.push(VerifiableShare {
@@ -586,7 +589,9 @@ pub fn recover_secret(shares: &[VerifiableShare]) -> Result<Vec<u8>, RecoveryErr
     let commitment = shares[0].commitment;
     let secret_len = shares[0].data.len();
     if secret_len == 0 {
-        return Err(RecoveryError::InvalidShareFile("empty share payload".to_string()));
+        return Err(RecoveryError::InvalidShareFile(
+            "empty share payload".to_string(),
+        ));
     }
 
     if shares.len() < threshold {
@@ -660,7 +665,8 @@ mod tests {
 
         // Model B 2-of-3 trustee recovery
         let trustee_shares = split_secret(&master_seed, 2, 3).unwrap();
-        let rec_b = recover_secret(&[trustee_shares[1].clone(), trustee_shares[2].clone()]).unwrap();
+        let rec_b =
+            recover_secret(&[trustee_shares[1].clone(), trustee_shares[2].clone()]).unwrap();
         assert_eq!(rec_b, master_seed);
     }
 
@@ -677,7 +683,10 @@ mod tests {
     #[allow(deprecated)]
     fn normalizes_answers_and_recovers_3_of_5_personal_usb_vault() {
         assert_eq!(normalize_recovery_answer("02-123 456"), "02123456");
-        assert_eq!(normalize_recovery_answer("Città Studi, 12!"), "cittastudi12");
+        assert_eq!(
+            normalize_recovery_answer("Città Studi, 12!"),
+            "cittastudi12"
+        );
 
         let seed = [0x42u8; 32];
         let qa = vec![
@@ -725,9 +734,18 @@ mod tests {
         let rec_3 = recover_personal_usb_recovery(
             &vault,
             &[
-                UsbAnswerInput { index: 1, answer: "02123456".to_string() },
-                UsbAnswerInput { index: 2, answer: "citta studi 12".to_string() },
-                UsbAnswerInput { index: 5, answer: "panda-750".to_string() },
+                UsbAnswerInput {
+                    index: 1,
+                    answer: "02123456".to_string(),
+                },
+                UsbAnswerInput {
+                    index: 2,
+                    answer: "citta studi 12".to_string(),
+                },
+                UsbAnswerInput {
+                    index: 5,
+                    answer: "panda-750".to_string(),
+                },
             ],
         )
         .unwrap();
@@ -737,11 +755,26 @@ mod tests {
         let rec_mixed = recover_personal_usb_recovery(
             &vault,
             &[
-                UsbAnswerInput { index: 1, answer: "sbagliata1".to_string() },
-                UsbAnswerInput { index: 2, answer: "cittastudi12".to_string() },
-                UsbAnswerInput { index: 3, answer: "FIDO".to_string() },
-                UsbAnswerInput { index: 4, answer: "sbagliata4".to_string() },
-                UsbAnswerInput { index: 5, answer: "panda750".to_string() },
+                UsbAnswerInput {
+                    index: 1,
+                    answer: "sbagliata1".to_string(),
+                },
+                UsbAnswerInput {
+                    index: 2,
+                    answer: "cittastudi12".to_string(),
+                },
+                UsbAnswerInput {
+                    index: 3,
+                    answer: "FIDO".to_string(),
+                },
+                UsbAnswerInput {
+                    index: 4,
+                    answer: "sbagliata4".to_string(),
+                },
+                UsbAnswerInput {
+                    index: 5,
+                    answer: "panda750".to_string(),
+                },
             ],
         )
         .unwrap();
@@ -751,9 +784,18 @@ mod tests {
         let err = recover_personal_usb_recovery(
             &vault,
             &[
-                UsbAnswerInput { index: 1, answer: "02123456".to_string() },
-                UsbAnswerInput { index: 2, answer: "cittastudi12".to_string() },
-                UsbAnswerInput { index: 3, answer: "errore".to_string() },
+                UsbAnswerInput {
+                    index: 1,
+                    answer: "02123456".to_string(),
+                },
+                UsbAnswerInput {
+                    index: 2,
+                    answer: "cittastudi12".to_string(),
+                },
+                UsbAnswerInput {
+                    index: 3,
+                    answer: "errore".to_string(),
+                },
             ],
         )
         .unwrap_err();
@@ -773,7 +815,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(personal_kit.len(), 5);
-        assert_eq!(personal_kit[0].0, "alice.smith_celeste-aaaa.fsmp-share-1-of-5.fsmp-share");
+        assert_eq!(
+            personal_kit[0].0,
+            "alice.smith_celeste-aaaa.fsmp-share-1-of-5.fsmp-share"
+        );
 
         let subset = vec![
             personal_kit[0].1.clone(),

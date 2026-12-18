@@ -66,15 +66,15 @@ pub fn label_skeleton(s: &str) -> String {
         .replace("vv", "w")
         .replace("rn", "m")
         .replace('0', "o")
-        .replace('1', "l")
-        .replace('i', "l")
+        .replace(['1', 'i'], "l")
 }
 
 fn is_valid_local_label(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
         && !s.starts_with('.')
         && !s.ends_with('.')
         && !s.contains("..")
@@ -92,9 +92,7 @@ fn is_valid_sovereign_base(s: &str) -> bool {
 }
 
 fn is_valid_dom_tag4(s: &str) -> bool {
-    s.len() == 4
-        && s.bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    s.len() == 4 && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
 }
 
 fn is_valid_dns_label(s: &str) -> bool {
@@ -109,12 +107,15 @@ fn is_valid_dns_tld(s: &str) -> bool {
     if let Some(rest) = s.strip_prefix("xn--") {
         !rest.is_empty()
             && s.len() <= 24
-            && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && rest.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && rest
+                .bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
     } else {
-        (2..=24).contains(&s.len())
-            && s.bytes().all(|b| b.is_ascii_lowercase())
-            && s != "fsmp"
+        (2..=24).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase()) && s != "fsmp"
     }
 }
 
@@ -284,7 +285,11 @@ pub fn derive_mailbox_tag(ed25519_pk: &[u8; 32]) -> [u8; 32] {
 }
 
 pub fn confusable_address_skeleton(addr: &FsmpAddress) -> String {
-    format!("{}@{}.fsmp", label_skeleton(&addr.local), addr.domain.as_str())
+    format!(
+        "{}@{}.fsmp",
+        label_skeleton(&addr.local),
+        addr.domain.as_str()
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,7 +305,9 @@ pub fn parse_bridge_recipient(input: &str) -> Result<RouteTarget, IdentityError>
         .to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed.len() > 254
-        || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         return Err(IdentityError::InvalidAddress(input.to_string()));
     }
@@ -382,10 +389,10 @@ impl EnterprisePolicy {
             if threshold == 0 || threshold > total {
                 return Err(IdentityError::InvalidPolicy(tag.to_string()));
             }
-            let x_bytes = hex::decode(parts[1])
-                .map_err(|e| IdentityError::InvalidPolicy(e.to_string()))?;
-            let ml_bytes = hex::decode(parts[2])
-                .map_err(|e| IdentityError::InvalidPolicy(e.to_string()))?;
+            let x_bytes =
+                hex::decode(parts[1]).map_err(|e| IdentityError::InvalidPolicy(e.to_string()))?;
+            let ml_bytes =
+                hex::decode(parts[2]).map_err(|e| IdentityError::InvalidPolicy(e.to_string()))?;
             if x_bytes.len() != 32 || ml_bytes.len() != 1184 {
                 return Err(IdentityError::InvalidPolicy(
                     "invalid escrow public key lengths".to_string(),
@@ -449,7 +456,9 @@ impl DomainRootClaim {
         difficulty_bits: u32,
     ) -> Result<Self, IdentityError> {
         if epoch < 1 {
-            return Err(IdentityError::InvalidPolicy("epoch must be >= 1".to_string()));
+            return Err(IdentityError::InvalidPolicy(
+                "epoch must be >= 1".to_string(),
+            ));
         }
         if mode == DomainMode::Open && default_policy_tag != "model-a" {
             return Err(IdentityError::InvalidPolicy(
@@ -513,7 +522,9 @@ impl DomainRootClaim {
 
     pub fn verify(&self, required_pow_bits: u32) -> Result<[u8; 32], IdentityError> {
         if self.epoch < 1 {
-            return Err(IdentityError::InvalidPolicy("epoch must be >= 1".to_string()));
+            return Err(IdentityError::InvalidPolicy(
+                "epoch must be >= 1".to_string(),
+            ));
         }
         if self.mode == DomainMode::Open && self.default_policy_tag != "model-a" {
             return Err(IdentityError::InvalidPolicy(
@@ -677,7 +688,10 @@ pub fn sign_org_delegation_cert_v2(
     let sig: Signature = domain_sk.sign(&digest);
     Ok((
         domain_pk_hex,
-        format!("cert2:{max_epoch}:{expires_at_ms}:{}", hex::encode(sig.to_bytes())),
+        format!(
+            "cert2:{max_epoch}:{expires_at_ms}:{}",
+            hex::encode(sig.to_bytes())
+        ),
     ))
 }
 
@@ -771,8 +785,10 @@ pub fn bind_org_invite_voucher_v2(
 }
 
 fn verify_ed25519_hex(digest: &[u8; 32], pk_hex: &str, sig_hex: &str) -> Result<(), IdentityError> {
-    let pk_bytes = hex::decode(pk_hex.trim()).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
-    let sig_bytes = hex::decode(sig_hex.trim()).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+    let pk_bytes =
+        hex::decode(pk_hex.trim()).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+    let sig_bytes =
+        hex::decode(sig_hex.trim()).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
     let pk_arr: [u8; 32] = pk_bytes
         .try_into()
         .map_err(|_| IdentityError::InvalidSignature)?;
@@ -1032,7 +1048,9 @@ impl MailboxClaim {
         difficulty_bits: u32,
     ) -> Result<Self, IdentityError> {
         if epoch < 1 {
-            return Err(IdentityError::InvalidPolicy("epoch must be >= 1".to_string()));
+            return Err(IdentityError::InvalidPolicy(
+                "epoch must be >= 1".to_string(),
+            ));
         }
         let prev_norm = prev_pk_hex
             .map(|s| s.trim().to_ascii_lowercase())
@@ -1107,7 +1125,9 @@ impl MailboxClaim {
 
     pub fn verify_self(&self, required_pow_bits: u32) -> Result<[u8; 32], IdentityError> {
         if self.epoch < 1 {
-            return Err(IdentityError::InvalidPolicy("epoch must be >= 1".to_string()));
+            return Err(IdentityError::InvalidPolicy(
+                "epoch must be >= 1".to_string(),
+            ));
         }
         FsmpAddress::parse(&self.address)?;
         EnterprisePolicy::from_policy_tag(&self.policy_tag)?;
@@ -1115,10 +1135,10 @@ impl MailboxClaim {
         if !has_leading_zero_bits(&hash, required_pow_bits) {
             return Err(IdentityError::InsufficientPow);
         }
-        let pk_bytes =
-            hex::decode(self.ed25519_pk_hex.trim()).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
-        let tag_bytes =
-            hex::decode(self.mailbox_tag_hex.trim()).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+        let pk_bytes = hex::decode(self.ed25519_pk_hex.trim())
+            .map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+        let tag_bytes = hex::decode(self.mailbox_tag_hex.trim())
+            .map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
         let pk_arr: [u8; 32] = pk_bytes
             .try_into()
             .map_err(|_| IdentityError::InvalidSignature)?;
@@ -1128,8 +1148,8 @@ impl MailboxClaim {
         if tag_arr != derive_mailbox_tag(&pk_arr) {
             return Err(IdentityError::InvalidSignature);
         }
-        let x_bytes =
-            hex::decode(self.x25519_pk_hex.trim()).map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
+        let x_bytes = hex::decode(self.x25519_pk_hex.trim())
+            .map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
         let ml_bytes = hex::decode(self.mlkem768_pk_hex.trim())
             .map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
         if x_bytes.len() != 32 || ml_bytes.len() != 1184 {
@@ -1515,8 +1535,7 @@ pub fn verify_kt_inclusion_proof(
     sth: &SignedTreeHead,
 ) -> Result<(), IdentityError> {
     let sth_root = verify_kt_sth(sth)?;
-    if sth.tree_size == 0 || proof.tree_size != sth.tree_size || proof.leaf_index >= sth.tree_size
-    {
+    if sth.tree_size == 0 || proof.tree_size != sth.tree_size || proof.leaf_index >= sth.tree_size {
         return Err(IdentityError::InvalidKtProof(
             "KT inclusion tree size or leaf index out of bounds".to_string(),
         ));
@@ -1662,7 +1681,10 @@ pub fn hrw_rank_relays(
             (*h.finalize().as_bytes(), idx)
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| candidates[a.1].relay_id.cmp(&candidates[b.1].relay_id)));
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| candidates[a.1].relay_id.cmp(&candidates[b.1].relay_id))
+    });
 
     let mut out = Vec::with_capacity(max_k.min(candidates.len()));
     let mut used_subnets: HashSet<&str> = HashSet::new();
@@ -1868,7 +1890,11 @@ mod tests {
         .unwrap()
         .with_cds_bind(
             dom_claim.domain_pk_hex.clone(),
-            sign_cds_genesis_bind(&dom_sk, &addr, &hex::encode(attacker_sk.verifying_key().to_bytes())),
+            sign_cds_genesis_bind(
+                &dom_sk,
+                &addr,
+                &hex::encode(attacker_sk.verifying_key().to_bytes()),
+            ),
         );
         assert!(rogue_c2
             .verify_against_domain(&dom_claim, Some(&pk1_hex), 8, None)
@@ -1876,9 +1902,12 @@ mod tests {
 
         // Dual-signed redirect from celeste -> lince works
         let lince_sk = SigningKey::from_bytes(&[10u8; 32]);
-        let lince_dom = derive_sovereign_domain("lince", &lince_sk.verifying_key().to_bytes()).unwrap();
+        let lince_dom =
+            derive_sovereign_domain("lince", &lince_sk.verifying_key().to_bytes()).unwrap();
         let new_addr = FsmpAddress::parse(&format!("roby@{lince_dom}.fsmp")).unwrap();
-        let redir = AddressRedirect::sign(&addr, &new_addr, &user_sk2, &user_sk2, 1_750_000_010_000).unwrap();
+        let redir =
+            AddressRedirect::sign(&addr, &new_addr, &user_sk2, &user_sk2, 1_750_000_010_000)
+                .unwrap();
         assert!(redir.verify().is_ok());
     }
 
@@ -1944,17 +1973,13 @@ mod tests {
         )
         .unwrap()
         .with_org_cert(root_pk, cert2);
-        assert!(c_exceeds.verify_against_domain(&dom_claim, None, 8, None).is_err());
+        assert!(c_exceeds
+            .verify_against_domain(&dom_claim, None, 8, None)
+            .is_err());
 
-        let (rpk2, grant2) = issue_org_invite_grant_v2(
-            &org_sk,
-            &addr,
-            &inv_pk,
-            "model-a",
-            1,
-            1_950_000_000_000,
-        )
-        .unwrap();
+        let (rpk2, grant2) =
+            issue_org_invite_grant_v2(&org_sk, &addr, &inv_pk, "model-a", 1, 1_950_000_000_000)
+                .unwrap();
         let inv2_cert =
             bind_org_invite_voucher_v2(&inv_sk, &addr, &emp_pk, 1, 1_950_000_000_000, &grant2)
                 .unwrap();
@@ -1975,8 +2000,9 @@ mod tests {
             .verify_against_domain(&dom_claim, None, 8, Some(1_800_000_000_000))
             .is_ok());
 
-        let rev = DomainMailboxRevocation::sign(&org_sk, &addr, 3, Some(&emp_pk), 1_750_000_000_000)
-            .unwrap();
+        let rev =
+            DomainMailboxRevocation::sign(&org_sk, &addr, 3, Some(&emp_pk), 1_750_000_000_000)
+                .unwrap();
         assert!(rev.verify().is_ok());
 
         // DNS proof verification for 2+ label FQDN
@@ -2057,7 +2083,11 @@ mod tests {
     fn kt_subproof(m: usize, leaves: &[[u8; 32]], complete: bool) -> Vec<[u8; 32]> {
         let n = leaves.len();
         if m == n {
-            return if complete { Vec::new() } else { vec![kt_mth(leaves)] };
+            return if complete {
+                Vec::new()
+            } else {
+                vec![kt_mth(leaves)]
+            };
         }
         let k = largest_pow2_lt(n as u64) as usize;
         if m <= k {

@@ -344,7 +344,7 @@ public class MainActivity extends Activity {
                 JSONObject out = new JSONObject();
                 out.put("configured", prefs.getBoolean("configured", false));
                 out.put("address", prefs.getString("address", ""));
-                out.put("relayUrl", prefs.getString("relayUrl", "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com"));
+                out.put("relayUrl", prefs.getString("relayUrl", "http://127.0.0.1:8787"));
                 out.put("lanIp", prefs.getString("lanIp", ""));
                 out.put("orgCert", prefs.getString("orgCert", ""));
                 boolean wasConfigured = prefs.getBoolean("configured", false);
@@ -360,12 +360,12 @@ public class MainActivity extends Activity {
                 out.put("coverSecs", prefs.getInt("coverSecs", 300));
                 try {
                     PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
-                    out.put("appVersionName", pInfo.versionName != null ? pInfo.versionName : "0.8.1");
+                    out.put("appVersionName", pInfo.versionName != null ? pInfo.versionName : "0.9.0");
                     long vCode = Build.VERSION.SDK_INT >= 28 ? pInfo.getLongVersionCode() : pInfo.versionCode;
                     out.put("appVersionCode", vCode);
                 } catch (Exception ignored) {
-                    out.put("appVersionName", "0.8.1");
-                    out.put("appVersionCode", 19);
+                    out.put("appVersionName", "0.9.0");
+                    out.put("appVersionCode", 20);
                 }
                 out.put("logs", new JSONArray(FsmpBridgeService.getLogsSnapshot()));
 
@@ -388,8 +388,8 @@ public class MainActivity extends Activity {
         public String saveAndStart(String address, String seedHex, String relayUrl, String lanIp, String orgCert) {
             try {
                 String cleanAddr = address.trim().toLowerCase(Locale.ROOT);
-                if (!cleanAddr.startsWith("p:") && !cleanAddr.startsWith("o:")) {
-                    return "{\"error\":\"Address must start with p: or o:\"}";
+                if (!cleanAddr.contains("@") || !cleanAddr.endsWith(".fsmp")) {
+                    return "{\"error\":\"Address must use <local>@<domain>.fsmp format\"}";
                 }
                 String cleanSeed = seedHex.trim().toLowerCase(Locale.ROOT);
                 if (!cleanSeed.matches("^[0-9a-f]{64}$")) {
@@ -405,7 +405,7 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com";
+                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "http://127.0.0.1:8787";
 
                 SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
                 boolean wasConfigured = prefs.getBoolean("configured", false);
@@ -490,7 +490,7 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "https://fsmp.narrasite.com,https://fsmp.costadelgrillo.com";
+                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "http://127.0.0.1:8787";
                 int clampedCover = Math.max(0, Math.min(3600, coverSecs));
                 SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
                 prefs.edit()
@@ -580,8 +580,8 @@ public class MainActivity extends Activity {
                 JSONArray accounts = httpGetJsonArray("http://127.0.0.1:7780/api/accounts", adminToken);
 
                 StringBuilder accountsXml = new StringBuilder();
-                String primaryBridgeEmail = toBridgeEmail(prefs.getString("address", "p:user"));
-                String singleAddress = prefs.getString("address", "p:user");
+                String primaryBridgeEmail = toBridgeEmail(prefs.getString("address", "user@local.fsmp"));
+                String singleAddress = prefs.getString("address", "user@local.fsmp");
                 int exportedCount = 0;
 
                 if (accounts != null && accounts.length() > 0) {
@@ -601,7 +601,7 @@ public class MainActivity extends Activity {
                 }
 
                 if (exportedCount == 0) {
-                    String address = prefs.getString("address", "p:user");
+                    String address = prefs.getString("address", "user@local.fsmp");
                     String bridgeEmail = toBridgeEmail(address);
                     JSONObject st = httpGetJson("http://127.0.0.1:7780/api/status", adminToken);
                     if (st != null && st.has("bridgeEmail")) {
@@ -936,16 +936,10 @@ public class MainActivity extends Activity {
     }
 
     private static String toBridgeEmail(String address) {
-        if (address.startsWith("p:")) {
-            String rest = address.substring(2).replace('#', '.');
-            return rest + "@p.fsmp";
+        if (address != null && address.contains("@") && address.trim().toLowerCase(Locale.ROOT).endsWith(".fsmp")) {
+            return address.trim().toLowerCase(Locale.ROOT);
         }
-        if (address.startsWith("o:") && address.contains("@")) {
-            String rest = address.substring(2);
-            int idx = rest.indexOf('@');
-            return rest.substring(0, idx) + "@" + rest.substring(idx + 1) + ".o.fsmp";
-        }
-        return "user@p.fsmp";
+        return "user@local.fsmp";
     }
 
     private static String xmlEsc(String s) {

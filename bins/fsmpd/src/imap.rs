@@ -25,7 +25,10 @@ pub async fn run_imap_server(registry: Arc<AccountRegistry>) {
             return;
         }
     };
-    info!("IMAP multi-account loopback bridge listening on {}", registry.imap_addr);
+    info!(
+        "IMAP multi-account loopback bridge listening on {}",
+        registry.imap_addr
+    );
 
     loop {
         if let Ok((stream, _)) = listener.accept().await {
@@ -62,7 +65,11 @@ async fn folder_messages(state: &AppState, folder: Folder) -> Vec<(u32, StoredMe
         .filter(|m| m.folder == folder && !m.shredded)
         .cloned()
         .collect();
-    list.sort_by(|a, b| a.sent_at_utc.cmp(&b.sent_at_utc).then(a.msg_id.cmp(&b.msg_id)));
+    list.sort_by(|a, b| {
+        a.sent_at_utc
+            .cmp(&b.sent_at_utc)
+            .then(a.msg_id.cmp(&b.msg_id))
+    });
     list.into_iter()
         .enumerate()
         .map(|(idx, m)| ((idx as u32) + 1, m))
@@ -171,11 +178,18 @@ X-FSMP-Auth: {auth_hdr}\r\n",
         sanitize_header_val(&msg.from)
     ));
 
-    let text_body_crlf = format!("{}\r\n", msg.body_markdown.replace("\r\n", "\n").replace('\n', "\r\n"));
+    let text_body_crlf = format!(
+        "{}\r\n",
+        msg.body_markdown
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n")
+    );
     let text_lines = text_body_crlf.matches('\n').count().max(1);
 
     if msg.attachments.is_empty() {
-        hdr.push_str("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n");
+        hdr.push_str(
+            "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
+        );
         let headers_crlf = hdr.into_bytes();
         let body_full = text_body_crlf.into_bytes();
         let mut full = Vec::with_capacity(headers_crlf.len() + body_full.len());
@@ -209,7 +223,9 @@ X-FSMP-Auth: {auth_hdr}\r\n",
     let headers_crlf = hdr.into_bytes();
 
     let mut parts = Vec::with_capacity(1 + msg.attachments.len());
-    let mut part1_hdrs = b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+    let mut part1_hdrs =
+        b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+            .to_vec();
     let part1_body = text_body_crlf.into_bytes();
     let p1_bs = format!(
         "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\") NIL NIL \"8BIT\" {} {} NIL NIL NIL)",
@@ -518,8 +534,7 @@ async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                 } else {
                     failed_attempts = failed_attempts.saturating_add(1);
                     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                    let resp =
-                        format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n");
+                    let resp = format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n");
                     let _ = writer.write_all(resp.as_bytes()).await;
                     if failed_attempts >= 3 {
                         break;
@@ -551,8 +566,7 @@ async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                 } else {
                     failed_attempts = failed_attempts.saturating_add(1);
                     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                    let resp =
-                        format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n");
+                    let resp = format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n");
                     let _ = writer.write_all(resp.as_bytes()).await;
                     if failed_attempts >= 3 {
                         break;
@@ -581,9 +595,7 @@ async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                     ];
                     let pat_low = pattern.to_ascii_lowercase();
                     for (name, attrs) in folders {
-                        if pat_low == "*"
-                            || pat_low == "%"
-                            || pat_low == name.to_ascii_lowercase()
+                        if pat_low == "*" || pat_low == "%" || pat_low == name.to_ascii_lowercase()
                         {
                             out.push_str(&format!(
                                 "* {effective_cmd} ({attrs}) \"/\" \"{name}\"\r\n"
@@ -643,7 +655,10 @@ async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                     })
                     .map(|(uid, _)| uid.to_string())
                     .collect();
-                let resp = format!("* SEARCH {}\r\n{tag} OK SEARCH completed\r\n", ids.join(" "));
+                let resp = format!(
+                    "* SEARCH {}\r\n{tag} OK SEARCH completed\r\n",
+                    ids.join(" ")
+                );
                 let _ = writer.write_all(resp.as_bytes()).await;
             }
             "FETCH" => {
@@ -674,13 +689,15 @@ async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                     }
                     if what.contains("INTERNALDATE") {
                         line_items.push(
-                            format!("INTERNALDATE \"{}\"", format_imap_internaldate(&m.sent_at_utc))
-                                .into_bytes(),
+                            format!(
+                                "INTERNALDATE \"{}\"",
+                                format_imap_internaldate(&m.sent_at_utc)
+                            )
+                            .into_bytes(),
                         );
                     }
                     if what.contains("BODYSTRUCTURE") {
-                        line_items
-                            .push(format!("BODYSTRUCTURE {}", pm.bodystructure).into_bytes());
+                        line_items.push(format!("BODYSTRUCTURE {}", pm.bodystructure).into_bytes());
                     }
 
                     let body_specs = find_body_requests(&what);
@@ -713,7 +730,9 @@ async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                                 .map(|p| p.mime_headers.as_slice())
                                 .unwrap_or(b"\r\n");
                             (format!("BODY[{inner}]"), slice)
-                        } else if let Ok(part_num) = inner.split('.').next().unwrap_or("").parse::<usize>() {
+                        } else if let Ok(part_num) =
+                            inner.split('.').next().unwrap_or("").parse::<usize>()
+                        {
                             let part_idx = part_num.saturating_sub(1);
                             let slice = pm
                                 .parts
@@ -737,7 +756,8 @@ async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                         line_items.push(item);
                     }
 
-                    if has_rfc822_body_request(&what) && !body_specs.iter().any(|s| s.starts_with("[]"))
+                    if has_rfc822_body_request(&what)
+                        && !body_specs.iter().any(|s| s.starts_with("[]"))
                     {
                         let mut item = Vec::new();
                         append_literal_field(&mut item, "RFC822", &pm.full_rfc5322);
@@ -833,7 +853,9 @@ async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                 let (lit_len, is_literal_plus) = parse_imap_literal(after_mb);
                 if lit_len > MAX_IMAP_APPEND_BYTES {
                     let _ = writer
-                        .write_all(format!("{tag} NO [TOOBIG] APPEND exceeds 35 MiB limit\r\n").as_bytes())
+                        .write_all(
+                            format!("{tag} NO [TOOBIG] APPEND exceeds 35 MiB limit\r\n").as_bytes(),
+                        )
                         .await;
                     break;
                 }
@@ -929,9 +951,8 @@ async fn handle_imap_conn(stream: TcpStream, registry: Arc<AccountRegistry>) {
                 let _ = writer.write_all(resp.as_bytes()).await;
             }
             "LOGOUT" => {
-                let resp = format!(
-                    "* BYE FSMP IMAP Bridge signing off\r\n{tag} OK LOGOUT completed\r\n"
-                );
+                let resp =
+                    format!("* BYE FSMP IMAP Bridge signing off\r\n{tag} OK LOGOUT completed\r\n");
                 let _ = writer.write_all(resp.as_bytes()).await;
                 break;
             }
@@ -1029,8 +1050,8 @@ mod tests {
         let msg = StoredMessage {
             msg_id: "msg-0123456789abcdef0123".to_string(),
             thread_id: "thr-1".to_string(),
-            from: "p:alice".to_string(),
-            to: "o:bob@acme".to_string(),
+            from: "alice@celeste-k4m2.fsmp".to_string(),
+            to: "bob@acme-dc73.fsmp".to_string(),
             subject: "With Attachment".to_string(),
             body_markdown: "Hello Bob!".to_string(),
             sent_at_utc: "2026-12-16T09:00:00Z".to_string(),
@@ -1081,17 +1102,23 @@ mod tests {
     #[test]
     fn parses_imap_login_and_sasl_plain_credentials() {
         assert_eq!(
-            extract_login_credentials("alice@p.fsmp \"my secret pw\""),
-            Some(("alice@p.fsmp".to_string(), "my secret pw".to_string()))
+            extract_login_credentials("alice@celeste-k4m2.fsmp \"my secret pw\""),
+            Some((
+                "alice@celeste-k4m2.fsmp".to_string(),
+                "my secret pw".to_string()
+            ))
         );
         assert_eq!(
-            extract_login_credentials("\"bob@acme.o.fsmp\" pass123"),
-            Some(("bob@acme.o.fsmp".to_string(), "pass123".to_string()))
+            extract_login_credentials("\"bob@acme-dc73.fsmp\" pass123"),
+            Some(("bob@acme-dc73.fsmp".to_string(), "pass123".to_string()))
         );
-        let plain_b64 = B64.encode(b"\0alice.smith@p.fsmp\0strong-pass");
+        let plain_b64 = B64.encode(b"\0alice.smith@celeste-k4m2.fsmp\0strong-pass");
         assert_eq!(
             extract_plain_credentials(&plain_b64),
-            Some(("alice.smith@p.fsmp".to_string(), "strong-pass".to_string()))
+            Some((
+                "alice.smith@celeste-k4m2.fsmp".to_string(),
+                "strong-pass".to_string()
+            ))
         );
     }
 
@@ -1100,8 +1127,8 @@ mod tests {
         let mut msg = StoredMessage {
             msg_id: "à-🔥".to_string(),
             thread_id: "thr-1".to_string(),
-            from: "p:alice".to_string(),
-            to: "o:bob@acme".to_string(),
+            from: "alice@celeste-k4m2.fsmp".to_string(),
+            to: "bob@acme-dc73.fsmp".to_string(),
             subject: "Sub\r\nBcc: evil@attacker".to_string(),
             body_markdown: "Hi".to_string(),
             sent_at_utc: "2026-12-18T00:00:00Z\r\nX-Injected: yes".to_string(),
