@@ -176,6 +176,7 @@ function buildFrame({ mailboxTag, blindPass, payloadText, stampBits }) {
 
 test('FSMP v0.9 Core: Sovereign .fsmp domains, brand guard, 1-Relay-1-CDS, open self-rotation, redirect, FSMP02, passes, blobs & ZK', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-v09-core-'));
+  const mockDnsTxt = new Map();
   const { server } = createFsmpRelayServer({
     dataDir: tmpDir,
     claimPowBits: 8,
@@ -185,6 +186,11 @@ test('FSMP v0.9 Core: Sovereign .fsmp domains, brand guard, 1-Relay-1-CDS, open 
     cdsSeedHex: '44'.repeat(32),
     domainProbationMs: 0,
     trustProxy: true,
+    dnsTxtResolver: async (d) => {
+      if (mockDnsTxt.has(d)) return [[mockDnsTxt.get(d)]];
+      throw new Error('ENOTFOUND');
+    },
+    wellKnownFetcher: async () => null,
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -239,7 +245,7 @@ test('FSMP v0.9 Core: Sovereign .fsmp domains, brand guard, 1-Relay-1-CDS, open 
 
     // 3. 1-Relay-1-CDS: local relay already sponsors celeste-<tag4>, cannot sponsor a second sovereign domain
     const secondDom = mineSovereignDomain('stellanova', {
-      mode: 'org',
+      mode: 'open',
       originRelayPkHex: h.relayKtPkHex,
       powBits: 10,
     });
@@ -253,11 +259,18 @@ test('FSMP v0.9 Core: Sovereign .fsmp domains, brand guard, 1-Relay-1-CDS, open 
     });
     assert.equal(oneRelayRes.status, 409);
 
-    // Register external org sovereign domain with distinct originRelayPkHex + subnet
-    const acmeOrg = mineSovereignDomain('acme', {
+    // Register external org DNS-anchored domain (sovereign org is rejected under ADR-0002)
+    const acmeOrg = mineSovereignDomain('acme.example', {
       mode: 'org',
       powBits: 10,
     });
+    const acmeDnsSig = bytesToHex(
+      ed25519.sign(computeDomainDnsDigest('acme.example', acmeOrg.domainPkHex, 'org'), acmeOrg.priv),
+    );
+    mockDnsTxt.set(
+      'acme.example',
+      `v=fsmp1; domain=acme.example; mode=org; pk=${acmeOrg.domainPkHex}; sig=${acmeDnsSig}`,
+    );
     const acmeRes = await fetch(`${baseUrl}/api/v1/cds/domain-claim`, {
       method: 'POST',
       headers: {
@@ -730,6 +743,12 @@ test('FSMP v0.9 Enterprise, KT Consistency, Anti-DoS, Live Cut-Through, Prekeys 
     ed25519.sign(computeDomainDnsDigest('acme.example', dnsOrgPkHex, 'org'), dnsOrgPriv),
   );
   let allowDnsAnchor = false;
+  let allowWellKnown = false;
+  const escrowPriv = ed25519.utils.randomPrivateKey();
+  const escrowPkHex = bytesToHex(ed25519.getPublicKey(escrowPriv));
+  const escrowDnsSigHex = bytesToHex(
+    ed25519.sign(computeDomainDnsDigest('escrow.example', escrowPkHex, 'org'), escrowPriv),
+  );
 
   const { server, storage } = createFsmpRelayServer({
     dataDir: dir,
@@ -743,15 +762,19 @@ test('FSMP v0.9 Enterprise, KT Consistency, Anti-DoS, Live Cut-Through, Prekeys 
     maxTotalFrames: 4,
     maxStreamsPerIp: 2,
     allowPrivatePeers: false,
+    requireInitialSetup: false,
     domainProbationMs: 0,
     dnsTxtResolver: async (domain) => {
+      if (domain === 'escrow.example') {
+        return [[`v=fsmp1; domain=escrow.example; mode=org; pk=${escrowPkHex}; sig=${escrowDnsSigHex}`]];
+      }
       if (domain === 'acme.example' && allowDnsAnchor) {
-        return [[`fsmp=1 pk=${dnsOrgPkHex} mode=org sig=${dnsSigHex}`]];
+        return [[`v=fsmp1; domain=acme.example; mode=org; pk=${dnsOrgPkHex}; sig=${dnsSigHex}`]];
       }
       throw new Error('ENOTFOUND');
     },
     wellKnownFetcher: async (domain) => {
-      if (domain === 'acme.example' && allowDnsAnchor) {
+      if (domain === 'acme.example' && allowWellKnown) {
         return { domain: 'acme.example', domainPkHex: dnsOrgPkHex, mode: 'org', sigHex: dnsSigHex };
       }
       return null;
@@ -774,8 +797,9 @@ test('FSMP v0.9 Enterprise, KT Consistency, Anti-DoS, Live Cut-Through, Prekeys 
     smallOrderPk[0] = 1;
     assert.equal(verifyEd25519Strict(smallOrderSig, blake3(utf8('strict')), smallOrderPk), false);
 
-    // 2. Enterprise Model B domain + invite2 single-use + wildcard revocation + pull/live/ack/WS block
-    const escrowDom = mineSovereignDomain('escrow-corp', {
+    // 2. Enterprise Model B domain (DNS-anchored) + invite2 single-use + wildcard revocation + pull/live/ack/WS block
+    const escrowDom = mineSovereignDomain('escrow.example', {
+      priv: escrowPriv,
       mode: 'org',
       defaultPolicyTag: `model-b:3-of-5:${bytesToHex(crypto.randomBytes(32))}:${bytesToHex(crypto.randomBytes(1184))}`,
       powBits: 10,
@@ -935,13 +959,26 @@ test('FSMP v0.9 Enterprise, KT Consistency, Anti-DoS, Live Cut-Through, Prekeys 
     assert.equal((await pendRes.json()).status, 'pending-dns');
 
     allowDnsAnchor = true;
+    // DNS TXT alone MUST succeed even when wellKnownFetcher returns null!
     const verRes = await fetch(`${baseUrl}/api/v1/cds/domain-verify-dns`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ domain: 'acme.example' }),
     });
     assert.equal(verRes.status, 200);
-    assert.equal((await verRes.json()).anchorTier, 'dns-verified');
+    const verJson = await verRes.json();
+    assert.equal(verJson.anchorTier, 'dns-verified');
+    assert.equal(verJson.method, 'dns-txt');
+
+    // Optional .well-known upgrades audit method to dns-txt+well-known
+    allowWellKnown = true;
+    const verRes2 = await fetch(`${baseUrl}/api/v1/cds/domain-verify-dns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: 'acme.example' }),
+    });
+    assert.equal(verRes2.status, 200);
+    assert.equal((await verRes2.json()).method, 'dns-txt+well-known');
 
     const dnsAlice = mineClaim('alice@acme.example.fsmp', 8, { orgSigner: dnsDom });
     assert.equal(
@@ -1095,5 +1132,217 @@ test('FSMP v0.9 Enterprise, KT Consistency, Anti-DoS, Live Cut-Through, Prekeys 
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ADR-0002: Strict open vs DNS org separation, multilingual blocklist, /setup wizard & CLI setup', async () => {
+  const { execFileSync } = await import('node:child_process');
+
+  // 1. Strict 1:1 class separation enforced in mineAndSignDomainRootClaim
+  const sk = ed25519.utils.randomPrivateKey();
+  const pk = ed25519.getPublicKey(sk);
+  const tag = deriveDomainTag4(pk);
+  assert.throws(
+    () =>
+      mineAndSignDomainRootClaim({
+        domain: `celeste-${tag}`,
+        domainSk: sk,
+        mode: 'org',
+        originRelayPkHex: bytesToHex(pk),
+        difficultyBits: 4,
+      }),
+    /mode="open"/,
+  );
+  assert.throws(
+    () =>
+      mineAndSignDomainRootClaim({
+        domain: 'company.example',
+        domainSk: sk,
+        mode: 'open',
+        originRelayPkHex: bytesToHex(pk),
+        difficultyBits: 4,
+      }),
+    /mode="org"/,
+  );
+
+  // 2. Multilingual institutional blocklist blocks civic/financial terms across languages while allowing postalibera
+  for (const term of [
+    'ministero',
+    'comune',
+    'questura',
+    'finanzamt',
+    'gendarmerie',
+    'ayuntamiento',
+    'shurta',
+    'zhengfu',
+    'keisatsu',
+    'poste',
+  ]) {
+    assert.equal(isReservedDomainSkeleton(labelSkeleton(term)), true, `Expected '${term}' blocked`);
+  }
+  assert.equal(isReservedDomainSkeleton(labelSkeleton('postalibera')), false);
+
+  // 3. Flow A: Unconfigured server -> Web /setup gate -> No (open: postalibera) -> permanent 404
+  const dirOpen = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-setup-open-'));
+  const srvOpen = createFsmpRelayServer({
+    dataDir: dirOpen,
+    claimPowBits: 8,
+    domainPowBits: 10,
+    stampPowBits: 8,
+    requireInitialSetup: true,
+    quietSetupBanner: true,
+    allowPrivatePeers: true,
+    rateLimitPer10s: 0,
+  });
+  await new Promise((resolve) => srvOpen.server.listen(0, '127.0.0.1', resolve));
+  const urlOpen = `http://127.0.0.1:${srvOpen.server.address().port}`;
+  try {
+    const h = await (await fetch(`${urlOpen}/health`)).json();
+    assert.equal(h.setupRequired, true);
+    assert.equal((await fetch(`${urlOpen}/setup`)).status, 200);
+    assert.equal(
+      (await fetch(`${urlOpen}/api/v1/cds/domain-claim`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status,
+      503,
+    );
+    assert.equal(
+      (
+        await fetch(`${urlOpen}/api/v1/setup/init-open`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-FSMP-Setup-Token': '00'.repeat(32) },
+          body: JSON.stringify({ base: 'postalibera' }),
+        })
+      ).status,
+      401,
+    );
+    const tokOpen = fs.readFileSync(path.join(dirOpen, 'setup_token'), 'utf8').trim();
+    const initRes = await fetch(`${urlOpen}/api/v1/setup/init-open`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-FSMP-Setup-Token': tokOpen },
+      body: JSON.stringify({ base: 'postalibera' }),
+    });
+    assert.equal(initRes.status, 200);
+    const initJson = await initRes.json();
+    assert.ok(initJson.domain.startsWith('postalibera-'));
+    assert.equal(fs.existsSync(path.join(dirOpen, 'setup_token')), false);
+    assert.equal((await fetch(`${urlOpen}/setup`)).status, 404);
+    assert.equal((await fetch(`${urlOpen}/api/v1/setup/status`)).status, 404);
+  } finally {
+    await new Promise((resolve) => srvOpen.server.close(resolve));
+    fs.rmSync(dirOpen, { recursive: true, force: true });
+  }
+
+  // 4. Flow B: Unconfigured server -> Web /setup -> Yes (org: casadelcuscinetto.it) -> DNS verify -> dedicated lock
+  const dirOrg = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-setup-org-'));
+  const orgPriv = ed25519.utils.randomPrivateKey();
+  const orgPkHex = bytesToHex(ed25519.getPublicKey(orgPriv));
+  const orgSigHex = bytesToHex(
+    ed25519.sign(computeDomainDnsDigest('casadelcuscinetto.it', orgPkHex, 'org'), orgPriv),
+  );
+  const srvOrg = createFsmpRelayServer({
+    dataDir: dirOrg,
+    claimPowBits: 8,
+    domainPowBits: 10,
+    stampPowBits: 8,
+    requireInitialSetup: true,
+    quietSetupBanner: true,
+    allowPrivatePeers: true,
+    rateLimitPer10s: 0,
+    dnsTxtResolver: async (d) => {
+      if (d === 'casadelcuscinetto.it') {
+        return [[`v=fsmp1; domain=casadelcuscinetto.it; mode=org; pk=${orgPkHex}; sig=${orgSigHex}`]];
+      }
+      throw new Error('ENOTFOUND');
+    },
+    wellKnownFetcher: async () => null,
+  });
+  await new Promise((resolve) => srvOrg.server.listen(0, '127.0.0.1', resolve));
+  const urlOrg = `http://127.0.0.1:${srvOrg.server.address().port}`;
+  try {
+    const tokOrg = fs.readFileSync(path.join(dirOrg, 'setup_token'), 'utf8').trim();
+    const orgClaim = mineAndSignDomainRootClaim({
+      domain: 'casadelcuscinetto.it',
+      domainSk: orgPriv,
+      mode: 'org',
+      originRelayPkHex: srvOrg.storage.ktPkHex,
+      difficultyBits: 10,
+    });
+    const stageRes = await fetch(`${urlOrg}/api/v1/setup/stage-org`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-FSMP-Setup-Token': tokOrg },
+      body: JSON.stringify({ domainClaim: orgClaim }),
+    });
+    assert.equal(stageRes.status, 200);
+    const verOrg = await fetch(`${urlOrg}/api/v1/setup/verify-org-dns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-FSMP-Setup-Token': tokOrg },
+      body: JSON.stringify({ domain: 'casadelcuscinetto.it' }),
+    });
+    assert.equal(verOrg.status, 200);
+    const verOrgJson = await verOrg.json();
+    assert.equal(verOrgJson.anchorTier, 'dns-verified');
+    assert.equal(verOrgJson.method, 'dns-txt');
+    assert.equal((await fetch(`${urlOrg}/setup`)).status, 404);
+
+    // Organizational server must refuse sponsoring any other sovereign domain
+    const extraOpen = mineSovereignDomain('otheropen', {
+      mode: 'open',
+      originRelayPkHex: srvOrg.storage.ktPkHex,
+      powBits: 10,
+    });
+    const refuseRes = await fetch(`${urlOrg}/api/v1/cds/domain-claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(extraOpen.domainClaim),
+    });
+    assert.equal(refuseRes.status, 403);
+  } finally {
+    await new Promise((resolve) => srvOrg.server.close(resolve));
+    fs.rmSync(dirOrg, { recursive: true, force: true });
+  }
+
+  // 5. CLI setup-cli.js non-interactive modes (open + org)
+  const dirCliOpen = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-cli-open-'));
+  const dirCliOrg = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-cli-org-'));
+  const dirCliKit = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-cli-kit-'));
+  try {
+    const cliPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../src/setup-cli.js');
+    const outOpen = execFileSync(process.execPath, [
+      '--no-warnings',
+      cliPath,
+      '--data-dir',
+      dirCliOpen,
+      '--mode',
+      'open',
+      '--base',
+      'postalibera',
+      '--pow-bits',
+      '10',
+    ]).toString();
+    assert.ok(outOpen.includes('postalibera-'));
+    assert.equal(fs.statSync(path.join(dirCliOpen, 'cds_domain_key.json')).mode & 0o777, 0o600);
+
+    const outOrg = execFileSync(process.execPath, [
+      '--no-warnings',
+      cliPath,
+      '--data-dir',
+      dirCliOrg,
+      '--mode',
+      'org',
+      '--fqdn',
+      'cli-org.example',
+      '--out-dir',
+      dirCliKit,
+      '--pow-bits',
+      '10',
+    ]).toString();
+    assert.ok(outOrg.includes('_fsmp.cli-org.example'));
+    assert.equal(
+      fs.statSync(path.join(dirCliKit, 'cli-org.example.org-root-material.json')).mode & 0o777,
+      0o600,
+    );
+  } finally {
+    fs.rmSync(dirCliOpen, { recursive: true, force: true });
+    fs.rmSync(dirCliOrg, { recursive: true, force: true });
+    fs.rmSync(dirCliKit, { recursive: true, force: true });
   }
 });

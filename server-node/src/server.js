@@ -38,6 +38,7 @@ import {
   verifyEd25519Strict,
 } from './crypto.js';
 import { ORG_PORTAL_BUNDLE_JS, ORG_PORTAL_HTML } from './org-portal.js';
+import { SETUP_PORTAL_CSP, SETUP_PORTAL_HTML } from './setup-portal.js';
 import { RelayStorage } from './storage.js';
 
 const MS_PER_DAY = 86_400_000;
@@ -136,9 +137,28 @@ export function createFsmpRelayServer(options = {}) {
       DEFAULT_MAX_OTK_POPS_PER_WINDOW,
   );
 
+  let labDnsMap = null;
+  if (allowPrivatePeers && process.env.FSMP_LAB_DNS_TXT_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.FSMP_LAB_DNS_TXT_JSON);
+      if (parsed && typeof parsed === 'object') {
+        labDnsMap = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          labDnsMap[String(k).trim().toLowerCase().replace(/\.fsmp$/, '')] = String(v);
+        }
+      }
+    } catch {}
+  }
+
   const dnsTxtResolver =
     options.dnsTxtResolver ??
-    (async (domain) => dns.promises.resolveTxt(`_fsmp.${domain}`));
+    (async (domain) => {
+      const clean = String(domain || '').trim().toLowerCase().replace(/\.fsmp$/, '');
+      if (allowPrivatePeers && labDnsMap && labDnsMap[clean]) {
+        return [[labDnsMap[clean]]];
+      }
+      return dns.promises.resolveTxt(`_fsmp.${clean}`);
+    });
   const wellKnownFetcher =
     options.wellKnownFetcher ??
     (async (domain) => {
@@ -152,6 +172,25 @@ export function createFsmpRelayServer(options = {}) {
 
   const storage = new RelayStorage(dataDir, { ...options, claimPowBits, domainPowBits });
   storage.pruneExpired();
+
+  const requireInitialSetup = Boolean(
+    options.requireInitialSetup ??
+      (process.env.FSMP_REQUIRE_SETUP
+        ? process.env.FSMP_REQUIRE_SETUP !== '0'
+        : !allowPrivatePeers),
+  );
+  if (requireInitialSetup && !storage.isSetupCompleted()) {
+    const setupTok = storage.ensureSetupToken();
+    if (!options.quietSetupBanner) {
+      console.log('==================================================================');
+      console.log('FSMP FIRST-INSTALL CDS-RELAY SETUP REQUIRED');
+      console.log(`  Web Wizard:  ${selfUrl || 'http://127.0.0.1:7700'}/setup`);
+      console.log(`  CLI Wizard:  npm --prefix server-node run setup -- --data-dir "${storage.dataDir}"`);
+      console.log(`  Setup Token: ${setupTok}`);
+      console.log(`  Token File:  ${storage.setupTokenPath} (0600)`);
+      console.log('==================================================================');
+    }
+  }
 
   // Per-domain Merkle trees
   const merkleStates = new Map();
@@ -544,8 +583,8 @@ export function createFsmpRelayServer(options = {}) {
       }
     } catch {}
 
-    if (txtOk && wkOk) {
-      return { verified: true, method: 'dns-txt+well-known' };
+    if (txtOk) {
+      return { verified: true, method: wkOk ? 'dns-txt+well-known' : 'dns-txt' };
     }
     return null;
   }
@@ -617,17 +656,38 @@ export function createFsmpRelayServer(options = {}) {
       });
     }
 
+    const setupState = storage.getSetupState();
+    if (
+      setupState.mode === 'org' &&
+      normalizedDomainClaim.originRelayPkHex.toLowerCase() === storage.ktPkHex.toLowerCase() &&
+      dom !== setupState.domain
+    ) {
+      throw Object.assign(
+        new Error(`Organizational CDS-Relay is dedicated exclusively to ${setupState.domain}.fsmp`),
+        { statusCode: 403 },
+      );
+    }
+
     const existing = storage.getDomain(dom);
     if (existing) {
       if (existing.claimHashHex === claimHashHex) {
         if (verifiedDns && existing.anchorTier !== 'dns-verified') {
-          storage.putDomain({
+          const updatedRec = storage.putDomain({
             ...existing,
             status: 'active',
             anchorTier: 'dns-verified',
             anchorMethod: verifiedDns.method,
             updatedAtMs: now,
           });
+          storage.appendKtEntry('__domains__', {
+            entryType: 'domain_dns_verified',
+            subject: dom,
+            pkHex: updatedRec.domainClaim.domainPkHex,
+            claimHashHex,
+            epoch: updatedRec.domainClaim.epoch,
+            timestampMs: now,
+          });
+          return { changed: true, record: updatedRec, claimHashHex };
         }
         return { changed: false, record: storage.getDomain(dom), claimHashHex };
       }
@@ -1510,6 +1570,157 @@ export function createFsmpRelayServer(options = {}) {
         return;
       }
 
+      if (req.method === 'GET' && (pathname === '/setup' || pathname === '/setup/')) {
+        if (!requireInitialSetup || storage.isSetupCompleted()) {
+          return sendJson(res, 404, { error: 'Initial setup already completed and permanently disabled' });
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': SETUP_PORTAL_CSP,
+          ...BASE_SECURITY_HEADERS,
+        });
+        res.end(SETUP_PORTAL_HTML);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/setup/fsmp-cert.js') {
+        if (!requireInitialSetup || storage.isSetupCompleted()) {
+          return sendJson(res, 404, { error: 'Initial setup already completed and permanently disabled' });
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          ...BASE_SECURITY_HEADERS,
+        });
+        res.end(ORG_PORTAL_BUNDLE_JS);
+        return;
+      }
+
+      if (pathname.startsWith('/api/v1/setup/')) {
+        if (!requireInitialSetup || storage.isSetupCompleted()) {
+          return sendJson(res, 404, { error: 'Initial setup already completed and permanently disabled' });
+        }
+        if (req.method === 'GET' && pathname === '/api/v1/setup/status') {
+          return sendJson(res, 200, {
+            setupCompleted: false,
+            relayKtPkHex: storage.ktPkHex,
+            domainPowBits,
+            claimPowBits,
+          });
+        }
+        const providedTok = String(req.headers['x-fsmp-setup-token'] || '');
+        if (!storage.verifySetupToken(providedTok)) {
+          return sendJson(res, 401, { error: 'Invalid or missing X-FSMP-Setup-Token' });
+        }
+        if (req.method === 'POST' && pathname === '/api/v1/setup/init-open') {
+          const body = await readJson(req, 4 * 1024);
+          const created = storage.completeOpenSetup(body.base, null, domainPowBits);
+          refreshDomainMerkle(created.domain);
+          gossipDomainClaimToPeers(created.domainClaim);
+          return sendJson(res, 200, {
+            ok: true,
+            mode: 'open',
+            domain: created.domain,
+            fqdnFsmp: `${created.domain}.fsmp`,
+            domainPkHex: created.domainPkHex,
+            emergencyBackup: {
+              domain: created.domain,
+              domainPkHex: created.domainPkHex,
+              seedHex: created.seedHex,
+            },
+          });
+        }
+        if (req.method === 'POST' && pathname === '/api/v1/setup/stage-org') {
+          const body = await readJson(req, 16 * 1024);
+          const rawDomainClaim = body.domainClaim || body;
+          const domInfo = parseDomainName(rawDomainClaim.domain);
+          if (domInfo.kind !== 'dns' || String(rawDomainClaim.mode || '').toLowerCase() !== 'org') {
+            return sendJson(res, 400, {
+              error: 'Organizational setup requires a DNS-anchored <fqdn>.fsmp domain with mode="org"',
+            });
+          }
+          const verifiedDns = await verifyDnsDomainAnchor(
+            domInfo.domain,
+            rawDomainClaim.domainPkHex,
+            'org',
+          );
+          const { record } = importExternalDomainClaim(rawDomainClaim, { verifiedDns });
+          return sendJson(res, 200, {
+            ok: true,
+            domain: record.domainClaim.domain,
+            status: record.status,
+            anchorTier: record.anchorTier,
+            expectedTxtHost: `_fsmp.${record.domainClaim.domain}`,
+          });
+        }
+        if (req.method === 'POST' && pathname === '/api/v1/setup/verify-org-dns') {
+          const body = await readJson(req, 8 * 1024);
+          const fqdn = normalizeDomainName(body.domain);
+          if (!fqdn.includes('.')) {
+            return sendJson(res, 400, { error: 'Organizational setup requires a <fqdn>.fsmp domain' });
+          }
+          const domainRec = storage.getDomain(fqdn);
+          if (!domainRec || domainRec.domainClaim.mode !== 'org') {
+            return sendJson(res, 404, { error: 'Staged organizational domain not found' });
+          }
+          const anchor = await verifyDnsDomainAnchor(
+            fqdn,
+            domainRec.domainClaim.domainPkHex,
+            'org',
+          );
+          if (!anchor && !body.allowPendingDns) {
+            return sendJson(res, 403, {
+              error: `DNS TXT verification on _fsmp.${fqdn} failed (publish signed v=fsmp1 TXT record first)`,
+            });
+          }
+          const now = Date.now();
+          let updated = domainRec;
+          if (anchor) {
+            updated = storage.putDomain({
+              ...domainRec,
+              status: 'active',
+              anchorTier: 'dns-verified',
+              anchorMethod: anchor.method,
+              updatedAtMs: now,
+            });
+            storage.appendKtEntry('__domains__', {
+              entryType: 'domain_dns_verified',
+              subject: fqdn,
+              pkHex: updated.domainClaim.domainPkHex,
+              claimHashHex: updated.claimHashHex,
+              epoch: updated.domainClaim.epoch,
+              timestampMs: now,
+            });
+            gossipDomainClaimToPeers(updated.domainClaim);
+          }
+          storage.completeOrgSetup(fqdn);
+          return sendJson(res, 200, {
+            ok: true,
+            mode: 'org',
+            domain: fqdn,
+            status: updated.status,
+            anchorTier: updated.anchorTier,
+            method: anchor?.method ?? null,
+          });
+        }
+        return sendJson(res, 404, { error: 'Unknown setup endpoint' });
+      }
+
+      if (
+        requireInitialSetup &&
+        !storage.isSetupCompleted() &&
+        pathname !== '/health' &&
+        (pathname.startsWith('/api/v1/cds/') ||
+          pathname === '/api/v1/relay/frame' ||
+          pathname === '/api/v1/store' ||
+          pathname.startsWith('/api/v1/prekeys/') ||
+          pathname === '/ws')
+      ) {
+        return sendJson(res, 503, {
+          error: 'Initial CDS-Relay setup required at /setup or via npm run setup',
+          setupRequired: true,
+        });
+      }
+
       if (req.method === 'GET' && pathname === '/health') {
         sweepDomainLifecycles();
         return sendJson(res, 200, {
@@ -1517,6 +1728,7 @@ export function createFsmpRelayServer(options = {}) {
           version: '0.9.0',
           role: 'cds-mirror-zk-relay',
           zeroKnowledge: true,
+          setupRequired: requireInitialSetup && !storage.isSetupCompleted(),
           claimPowBits,
           domainPowBits,
           stampPowBits,
@@ -1652,7 +1864,7 @@ export function createFsmpRelayServer(options = {}) {
         );
         if (!anchor) {
           return sendJson(res, 403, {
-            error: `DNS TXT (_fsmp.${fqdn}) and https://${fqdn}/.well-known/fsmp-domain.json verification failed`,
+            error: `DNS TXT verification on _fsmp.${fqdn} failed (publish signed v=fsmp1 TXT record first)`,
           });
         }
         const now = Date.now();
@@ -1671,6 +1883,7 @@ export function createFsmpRelayServer(options = {}) {
           epoch: updated.domainClaim.epoch,
           timestampMs: now,
         });
+        gossipDomainClaimToPeers(updated.domainClaim);
         return sendJson(res, 200, {
           domain: fqdn,
           status: 'active',

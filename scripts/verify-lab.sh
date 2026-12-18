@@ -47,7 +47,7 @@ for name, url, tok in targets:
         raise SystemExit(f"TIMEOUT waiting for {name} at {url}")
 PY
 
-echo "=== 2. Real TCP SMTP Loopback Send (alice@celeste-mja2.fsmp -> bob@acme-dc73.fsmp) ==="
+echo "=== 2. Real TCP SMTP Loopback Send (alice@celeste-mja2.fsmp -> bob@acme.example.fsmp) ==="
 SECRET_PHRASE="SOVEREIGN_PQ_SECRET_PAYLOAD_9941"
 export SECRET_PHRASE
 python3 - <<'PY'
@@ -58,7 +58,7 @@ alice_pass = os.environ["ALICE_PASS"]
 
 msg = (
     "From: alice@celeste-mja2.fsmp\r\n"
-    "To: bob@acme-dc73.fsmp\r\n"
+    "To: bob@acme.example.fsmp\r\n"
     "Subject: Thunderbird SMTP Loopback Test\r\n"
     "\r\n"
     f"Hello Bob, this is {secret_phrase} sealed inside X-Wing.\r\n"
@@ -67,7 +67,7 @@ with smtplib.SMTP("127.0.0.1", 1025, timeout=10) as s:
     code, resp = s.ehlo("thunderbird.local")
     assert code == 250, (code, resp)
     s.login("alice@celeste-mja2.fsmp", alice_pass)
-    s.sendmail("alice@celeste-mja2.fsmp", ["bob@acme-dc73.fsmp"], msg)
+    s.sendmail("alice@celeste-mja2.fsmp", ["bob@acme.example.fsmp"], msg)
 print("PASS SMTP loopback 127.0.0.1:1025 authenticated & accepted email -> 250 OK")
 PY
 
@@ -101,7 +101,7 @@ else:
     raise SystemExit("FAIL Bob did not receive SMTP-sent FSMP message in time")
 
 M = imaplib.IMAP4("127.0.0.1", 2143)
-M.login("bob@acme-dc73.fsmp", bob_pass)
+M.login("bob@acme.example.fsmp", bob_pass)
 typ, data = M.select("Requests")
 assert typ == "OK" and int(data[0]) >= 1, (typ, data)
 M.logout()
@@ -116,7 +116,7 @@ trust_res = json.loads(urllib.request.urlopen(trust_req, timeout=10).read())
 assert trust_res.get("ok") is True and "alice@celeste-mja2.fsmp" in trust_res.get("trustedContacts", []), trust_res
 
 M = imaplib.IMAP4("127.0.0.1", 2143)
-M.login("bob@acme-dc73.fsmp", bob_pass)
+M.login("bob@acme.example.fsmp", bob_pass)
 typ, data = M.select("INBOX")
 assert typ == "OK" and int(data[0]) >= 1, (typ, data)
 typ, fetch_data = M.fetch("1:*", "(RFC822)")
@@ -128,6 +128,7 @@ all_emails = "\n".join(
 )
 assert secret_phrase in all_emails, all_emails
 assert "alice@celeste-mja2.fsmp" in all_emails, all_emails
+assert "X-FSMP-Sender-Class: personal-open; domain=celeste-mja2" in all_emails, all_emails
 M.logout()
 print("PASS Bob promoted alice@celeste-mja2.fsmp via /api/contacts/trust and IMAP INBOX loopback 127.0.0.1:2143 returned decrypted RFC822 message")
 PY
@@ -139,7 +140,7 @@ import json, os, urllib.error, urllib.parse, urllib.request
 relay_url = os.environ["RELAY_URL"]
 resolved = json.loads(
     urllib.request.urlopen(
-        f"{relay_url}/api/v1/cds/resolve/" + urllib.parse.quote("bob@acme-dc73.fsmp", safe=""),
+        f"{relay_url}/api/v1/cds/resolve/" + urllib.parse.quote("bob@acme.example.fsmp", safe=""),
         timeout=10,
     ).read()
 )
@@ -323,7 +324,7 @@ subject = f"PDF_E2E_{expected_sha[:12]}"
 
 msg = EmailMessage()
 msg["From"] = "alice@celeste-mja2.fsmp"
-msg["To"] = "bob@acme-dc73.fsmp"
+msg["To"] = "bob@acme.example.fsmp"
 msg["Subject"] = subject
 msg.set_content("Attached signed PDF inside 256 KiB PADMÉ blind chunks.")
 msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="signed_contract.pdf")
@@ -358,7 +359,7 @@ dl = urllib.request.urlopen(dl_req).read()
 assert hashlib.sha256(dl).hexdigest() == expected_sha, "Web UI attachment SHA-256 mismatch"
 
 M = imaplib.IMAP4("127.0.0.1", 2143)
-M.login("bob@acme-dc73.fsmp", bob_pass)
+M.login("bob@acme.example.fsmp", bob_pass)
 typ, data = M.select("INBOX")
 assert typ == "OK"
 total = int(data[0])
@@ -405,7 +406,7 @@ subject = f"PHOTO_11MB_{expected_sha[:12]}"
 
 msg = EmailMessage()
 msg["From"] = "alice@celeste-mja2.fsmp"
-msg["To"] = "bob@acme-dc73.fsmp"
+msg["To"] = "bob@acme.example.fsmp"
 msg["Subject"] = subject
 msg.set_content("High-res mobile photo > 4096B manifest test.")
 msg.add_attachment(photo_bytes, maintype="image", subtype="jpeg", filename="camera_photo.jpg")
@@ -484,7 +485,7 @@ alice_pass = os.environ["ALICE_PASS"]
 subj = f"Oversize Test {int(time.time())}"
 msg = email.mime.multipart.MIMEMultipart()
 msg["From"] = "alice@celeste-mja2.fsmp"
-msg["To"] = "bob@acme-dc73.fsmp"
+msg["To"] = "bob@acme.example.fsmp"
 msg["Subject"] = subj
 msg.attach(email.mime.text.MIMEText("Oversize check", "plain"))
 
@@ -497,7 +498,7 @@ msg.attach(part)
 try:
     with smtplib.SMTP("127.0.0.1", 1025, timeout=30) as s:
         s.login("alice@celeste-mja2.fsmp", alice_pass)
-        s.sendmail("alice@celeste-mja2.fsmp", ["bob@acme-dc73.fsmp"], msg.as_string())
+        s.sendmail("alice@celeste-mja2.fsmp", ["bob@acme.example.fsmp"], msg.as_string())
     raise SystemExit("FAIL Expected 552 SMTPDataError for 26 MiB attachment")
 except smtplib.SMTPDataError as e:
     assert e.smtp_code == 552, f"Expected 552, got {e.smtp_code}: {e.smtp_error}"
@@ -554,19 +555,21 @@ python3 - <<'PY'
 import json, os, urllib.parse, urllib.request
 
 relay_url = os.environ["RELAY_URL"]
-org_info = json.loads(urllib.request.urlopen(f"{relay_url}/api/v1/cds/domain/acme-dc73", timeout=5).read())
-assert org_info["domainClaim"]["domain"] == "acme-dc73", org_info
+org_info = json.loads(urllib.request.urlopen(f"{relay_url}/api/v1/cds/domain/acme.example", timeout=5).read())
+assert org_info["domainClaim"]["domain"] == "acme.example", org_info
+assert org_info.get("anchorTier") == "dns-verified", org_info
+assert org_info.get("status") == "active", org_info
 org_pk = org_info["domainClaim"]["domainPkHex"]
 
 bob = json.loads(
     urllib.request.urlopen(
-        f"{relay_url}/api/v1/cds/resolve/" + urllib.parse.quote("bob@acme-dc73.fsmp", safe=""),
+        f"{relay_url}/api/v1/cds/resolve/" + urllib.parse.quote("bob@acme.example.fsmp", safe=""),
         timeout=5,
     ).read()
 )
 assert bob["claim"].get("domainPkHex") == org_pk, bob
 assert bob["claim"].get("orgCertSigHex"), bob
-print(f"PASS DomainRootClaim & signed delegation verified for acme-dc73 (rootPk={org_pk[:16]}...)")
+print(f"PASS DomainRootClaim & signed delegation verified for acme.example (rootPk={org_pk[:16]}...)")
 PY
 
 echo "=== 9. Milestone 1 Security Hardening & Live Multi-Account Multiplexing ==="
@@ -579,7 +582,7 @@ bob_tok = os.environ["BOB_TOKEN"]
 # 9a. Unauthenticated API calls must return 401
 for method, path, body in [
     ("GET", "/api/status", None),
-    ("POST", "/api/send", json.dumps({"to": "bob@acme-dc73.fsmp", "subject": "x", "body": "y"}).encode()),
+    ("POST", "/api/send", json.dumps({"to": "bob@acme.example.fsmp", "subject": "x", "body": "y"}).encode()),
 ]:
     req = urllib.request.Request(f"http://127.0.0.1:7780{path}", data=body, method=method)
     if body:
@@ -670,15 +673,15 @@ with smtplib.SMTP("127.0.0.1", 1025, timeout=10) as s:
     code, _ = s.mail("alice@celeste-mja2.fsmp")
     assert code == 550, f"Expected 550 for cross-account MAIL FROM, got {code}"
 
-# Send from alice.second@celeste-mja2.fsmp -> bob@acme-dc73.fsmp
+# Send from alice.second@celeste-mja2.fsmp -> bob@acme.example.fsmp
 marker_out = f"MULTI_ACC_OUT_{int(time.time())}"
 with smtplib.SMTP("127.0.0.1", 1025, timeout=10) as s:
     s.ehlo("thunderbird.local")
     s.login("alice.second@celeste-mja2.fsmp", acc2_pw)
     s.sendmail(
         "alice.second@celeste-mja2.fsmp",
-        ["bob@acme-dc73.fsmp"],
-        f"From: alice.second@celeste-mja2.fsmp\r\nTo: bob@acme-dc73.fsmp\r\nSubject: Multi-Account Out\r\n\r\n{marker_out}\r\n",
+        ["bob@acme.example.fsmp"],
+        f"From: alice.second@celeste-mja2.fsmp\r\nTo: bob@acme.example.fsmp\r\nSubject: Multi-Account Out\r\n\r\n{marker_out}\r\n",
     )
 
 # Verify Bob received from alice.second@celeste-mja2.fsmp and replies
@@ -746,7 +749,7 @@ receipt_subj = f"POD_RECEIPT_TEST_{int(time.time())}"
 send_req = urllib.request.Request(
     "http://127.0.0.1:7780/api/send",
     data=json.dumps({
-        "to": "bob@acme-dc73.fsmp",
+        "to": "bob@acme.example.fsmp",
         "subject": receipt_subj,
         "body": "Requesting recipient-bridge signed proof-of-delivery receipt.",
         "authMode": "signed",
@@ -769,7 +772,7 @@ for _ in range(30):
     hit = [m for m in msgs if m.get("msg_id") == sent_id]
     if hit and hit[0].get("delivery_receipt"):
         dr = hit[0]["delivery_receipt"]
-        assert dr["recipient_address"] == "bob@acme-dc73.fsmp", dr
+        assert dr["recipient_address"] == "bob@acme.example.fsmp", dr
         assert len(dr["sig_hex"]) == 128, dr
         assert dr["content_digest_hex"] == hit[0]["content_digest_hex"], (dr, hit[0])
         break
@@ -800,7 +803,7 @@ last_seq = ids[0].split()[-1]
 _, fetched = M.fetch(last_seq, "(BODY[HEADER])")
 hdr_txt = fetched[0][1].decode("utf-8", errors="replace")
 assert "X-FSMP-Content-Digest:" in hdr_txt, hdr_txt
-assert "X-FSMP-Delivery-Receipt: recipient=bob@acme-dc73.fsmp;" in hdr_txt, hdr_txt
+assert "X-FSMP-Delivery-Receipt: recipient=bob@acme.example.fsmp;" in hdr_txt, hdr_txt
 M.logout()
 print("PASS Client-signed SignedDeliveryReceipt E2E + FSMP02 CRDT replication + IMAP headers verified!")
 PY
@@ -817,7 +820,7 @@ const powBits = health.claimPowBits ?? 14;
 const priv = ed25519.utils.randomPrivateKey();
 const edPk = ed25519.getPublicKey(priv);
 const base = {
-  address: 'intruder@acme-dc73.fsmp',
+  address: 'intruder@acme.example.fsmp',
   ed25519PkHex: bytesToHex(edPk),
   x25519PkHex: bytesToHex(crypto.randomBytes(32)),
   mlkem768PkHex: bytesToHex(crypto.randomBytes(1184)),
@@ -841,9 +844,9 @@ const res = await fetch(`${relayUrl}/api/v1/cds/claim`, {
   body: JSON.stringify(claim),
 });
 if (res.status !== 403) {
-  throw new Error(`Expected 403 for unsigned intruder@acme-dc73.fsmp claim, got ${res.status}`);
+  throw new Error(`Expected 403 for unsigned intruder@acme.example.fsmp claim, got ${res.status}`);
 }
-console.log('PASS Unauthorized intruder@acme-dc73.fsmp claim rejected with HTTP 403');
+console.log('PASS Unauthorized intruder@acme.example.fsmp claim rejected with HTTP 403');
 JS
 fi
 
@@ -860,7 +863,7 @@ const relayUrl = process.env.RELAY_URL;
 const bobTok = process.env.BOB_TOKEN;
 const health = await (await fetch(`${relayUrl}/health`)).json();
 const stampBits = health.stampPowBits ?? 12;
-const bob = await (await fetch(`${relayUrl}/api/v1/cds/resolve/` + encodeURIComponent('bob@acme-dc73.fsmp'))).json();
+const bob = await (await fetch(`${relayUrl}/api/v1/cds/resolve/` + encodeURIComponent('bob@acme.example.fsmp'))).json();
 const alice = await (await fetch(`${relayUrl}/api/v1/cds/resolve/` + encodeURIComponent('alice@celeste-mja2.fsmp'))).json();
 
 const attacker = deriveIdentityFromSeed('alice@celeste-mja2.fsmp', randomBytes(32));
@@ -969,12 +972,12 @@ for _ in range(15):
 before_otk = st_bob.get("localOneTimePrekeysCount", 0)
 assert before_otk >= 1, f"Expected bob-acme to publish one-time prekeys, got {st_bob}"
 
-# Send message alice-pc -> bob@acme-dc73.fsmp and confirm one-time prekey is consumed & deleted on bob-acme
+# Send message alice-pc -> bob@acme.example.fsmp and confirm one-time prekey is consumed & deleted on bob-acme
 marker = f"PQXDH_M4_{int(time.time())}"
 urllib.request.urlopen(
     urllib.request.Request(
         "http://127.0.0.1:7780/api/send",
-        data=json.dumps({"to": "bob@acme-dc73.fsmp", "subject": "PQXDH Forward Secrecy", "body": marker, "authMode": "deniable"}).encode(),
+        data=json.dumps({"to": "bob@acme.example.fsmp", "subject": "PQXDH Forward Secrecy", "body": marker, "authMode": "deniable"}).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {alice_tok}"},
         method="POST",
     ),
@@ -1081,12 +1084,12 @@ const confRes = await fetch(`${relayUrl}/api/v1/cds/claim`, {
 });
 assert.equal(confRes.status, 409);
 
-// 2. Verify live KT STH, inclusion proof for bob@acme-dc73.fsmp, and consistency proof 1 -> treeSize
-const sth = await (await fetch(`${relayUrl}/api/v1/cds/domain/acme-dc73/kt/sth`)).json();
+// 2. Verify live KT STH, inclusion proof for bob@acme.example.fsmp, and consistency proof 1 -> treeSize
+const sth = await (await fetch(`${relayUrl}/api/v1/cds/domain/acme.example/kt/sth`)).json();
 verifyKtSth(sth);
-const bobResolved = await (await fetch(`${relayUrl}/api/v1/cds/resolve/` + encodeURIComponent('bob@acme-dc73.fsmp'))).json();
+const bobResolved = await (await fetch(`${relayUrl}/api/v1/cds/resolve/` + encodeURIComponent('bob@acme.example.fsmp'))).json();
 verifyKtInclusionProof(bobResolved.ktProof, bobResolved.sth);
-const cons = await (await fetch(`${relayUrl}/api/v1/cds/domain/acme-dc73/kt/consistency?from=1&to=${sth.treeSize}`)).json();
+const cons = await (await fetch(`${relayUrl}/api/v1/cds/domain/acme.example/kt/consistency?from=1&to=${sth.treeSize}`)).json();
 verifyKtConsistencyProof(1, sth.treeSize, cons.fromRootHex, sth.rootHex, cons.proof);
 console.log(`PASS M4 Relay checks: Confusable 409 rejected, KT STH treeSize=${sth.treeSize} & consistency proof 1->${sth.treeSize} verified!`);
 JS

@@ -33,6 +33,12 @@ export class RelayStorage {
     this.dbPath = path.join(this.dataDir, 'relay.sqlite');
     this.ktKeyPath = path.join(this.dataDir, 'relay_kt_key.json');
     this.cdsKeyPath = path.join(this.dataDir, 'cds_domain_key.json');
+    this.setupTokenPath = path.join(this.dataDir, 'setup_token');
+    this.domainPowBitsDefault = Number(
+      options.domainPowBits ??
+        (options.claimPowBits !== undefined ? Number(options.claimPowBits) + 2 : undefined) ??
+        (Number(process.env.FSMP_POW_BITS ?? 14) + 2),
+    );
 
     this.maxFramesPerMailbox = Number(
       options.maxFramesPerMailbox ?? process.env.FSMP_MAX_FRAMES_PER_MAILBOX ?? 2000,
@@ -231,6 +237,165 @@ export class RelayStorage {
     this.#loadOrCreateKtKey();
     this.#initKtLogsCache();
     this.#bootstrapLocalCds(options);
+    this.#initSetupState(options);
+  }
+
+  #getMeta(key) {
+    const row = this.db.prepare(`SELECT val FROM meta WHERE key = ?`).get(key);
+    return row ? row.val : null;
+  }
+
+  #setMeta(key, val) {
+    this.db
+      .prepare(`INSERT INTO meta (key, val) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET val = excluded.val`)
+      .run(key, String(val));
+  }
+
+  #initSetupState(options = {}) {
+    if (this.localCdsDomain) {
+      this.#setMeta('setup_completed', '1');
+      this.#setMeta('setup_mode', 'open');
+      this.#setMeta('setup_domain', this.localCdsDomain);
+      return;
+    }
+    const rawOrgDomain = options.orgDomain ?? process.env.FSMP_ORG_DOMAIN ?? '';
+    const cleanOrg = String(rawOrgDomain).trim().toLowerCase().replace(/\.fsmp$/, '');
+    if (cleanOrg) {
+      const parsed = parseDomainName(cleanOrg);
+      if (parsed.kind !== 'dns') {
+        throw new Error(`FSMP_ORG_DOMAIN must be an official DNS FQDN (e.g. company.it): ${rawOrgDomain}`);
+      }
+      this.#setMeta('setup_completed', '1');
+      this.#setMeta('setup_mode', 'org');
+      this.#setMeta('setup_domain', parsed.domain);
+    }
+  }
+
+  getSetupState() {
+    const completed = this.#getMeta('setup_completed') === '1';
+    const mode = this.#getMeta('setup_mode') || (this.localCdsDomain ? 'open' : null);
+    const domain = this.#getMeta('setup_domain') || this.localCdsDomain || null;
+    return { completed, mode, domain };
+  }
+
+  isSetupCompleted() {
+    return this.getSetupState().completed;
+  }
+
+  ensureSetupToken() {
+    if (this.isSetupCompleted()) return null;
+    if (fs.existsSync(this.setupTokenPath)) {
+      const existing = fs.readFileSync(this.setupTokenPath, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(existing)) {
+        return existing.toLowerCase();
+      }
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(this.setupTokenPath, `${token}\n`, { mode: 0o600 });
+    try {
+      fs.chmodSync(this.setupTokenPath, 0o600);
+    } catch {}
+    return token;
+  }
+
+  verifySetupToken(candidate) {
+    if (this.isSetupCompleted()) return false;
+    const expected = this.ensureSetupToken();
+    if (!expected || typeof candidate !== 'string') return false;
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(candidate.trim().toLowerCase(), 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  #removeSetupToken() {
+    try {
+      if (fs.existsSync(this.setupTokenPath)) fs.unlinkSync(this.setupTokenPath);
+    } catch {}
+  }
+
+  completeOpenSetup(rawBase, rawSeedHex = null, powBitsOverride = null) {
+    const base = String(rawBase || '').trim().toLowerCase();
+    const seedHex =
+      rawSeedHex && /^[0-9a-f]{64}$/i.test(String(rawSeedHex).trim())
+        ? String(rawSeedHex).trim().toLowerCase()
+        : crypto.randomBytes(32).toString('hex');
+    const privKey = blake3(
+      Buffer.concat([Buffer.from('FSMP-DOMAIN-ROOT-SK-v2', 'utf8'), Buffer.from(seedHex, 'hex')]),
+    );
+    const pkBytes = ed25519.getPublicKey(privKey);
+    const domain = deriveSovereignDomain(base, pkBytes);
+    const domainPkHex = bytesToHex(pkBytes);
+    const powBits = Number(powBitsOverride ?? this.domainPowBitsDefault);
+    const now = Date.now();
+    const domainClaim = mineAndSignDomainRootClaim({
+      domain,
+      domainSk: privKey,
+      mode: 'open',
+      defaultPolicyTag: 'model-a',
+      originRelayPkHex: this.ktPkHex,
+      epoch: 1,
+      createdAtMs: now,
+      difficultyBits: powBits,
+    });
+    const claimHashHex = bytesToHex(
+      blake3(
+        utf8(
+          `FSMP-DOMAIN-ROOT-v2|${domainClaim.domain}|${domainClaim.domainPkHex}|${domainClaim.mode}|${domainClaim.defaultPolicyTag}|${domainClaim.originRelayPkHex}|${domainClaim.epoch}|${domainClaim.createdAtMs}|${domainClaim.powNonce}`,
+        ),
+      ),
+    );
+    fs.writeFileSync(
+      this.cdsKeyPath,
+      JSON.stringify({ base, domain, seedHex, domainSkHex: bytesToHex(privKey) }, null, 2),
+      { mode: 0o600 },
+    );
+    try {
+      fs.chmodSync(this.cdsKeyPath, 0o600);
+    } catch {}
+    this.localCdsPrivKey = privKey;
+    this.localCdsPkHex = domainPkHex;
+    this.localCdsDomain = domain;
+    this.putDomain({
+      domainClaim,
+      claimHashHex,
+      status: 'active',
+      anchorTier: 'sovereign-pow',
+      anchorMethod: null,
+      originSubnet: '',
+      createdAtMs: domainClaim.createdAtMs,
+      updatedAtMs: now,
+      lastOriginSeenMs: now,
+      expiresAtMs: now + 730 * MS_PER_DAY,
+    });
+    this.appendKtEntry('__domains__', {
+      entryType: 'domain_claim',
+      subject: domain,
+      pkHex: domainPkHex,
+      claimHashHex,
+      epoch: 1,
+      timestampMs: now,
+    });
+    this.#setMeta('setup_completed', '1');
+    this.#setMeta('setup_mode', 'open');
+    this.#setMeta('setup_domain', domain);
+    this.#removeSetupToken();
+    return { domain, domainPkHex, seedHex, domainClaim, claimHashHex };
+  }
+
+  completeOrgSetup(rawFqdn) {
+    const parsed = parseDomainName(String(rawFqdn || '').trim().toLowerCase().replace(/\.fsmp$/, ''));
+    if (parsed.kind !== 'dns') {
+      throw new Error('Organizational setup requires an official DNS FQDN (e.g. company.it)');
+    }
+    this.localCdsDomain = null;
+    this.localCdsPrivKey = null;
+    this.localCdsPkHex = null;
+    this.#setMeta('setup_completed', '1');
+    this.#setMeta('setup_mode', 'org');
+    this.#setMeta('setup_domain', parsed.domain);
+    this.#removeSetupToken();
+    return { mode: 'org', domain: parsed.domain };
   }
 
   #loadOrCreateKtKey() {
@@ -255,11 +420,21 @@ export class RelayStorage {
   }
 
   #bootstrapLocalCds(options = {}) {
-    const rawBase = options.cdsBaseName ?? process.env.FSMP_CDS_BASE ?? '';
-    const base = String(rawBase).trim().toLowerCase();
+    let rawBase = options.cdsBaseName ?? process.env.FSMP_CDS_BASE ?? '';
+    let base = String(rawBase).trim().toLowerCase();
     this.localCdsDomain = null;
     this.localCdsPrivKey = null;
     this.localCdsPkHex = null;
+
+    let savedKey = null;
+    if (fs.existsSync(this.cdsKeyPath)) {
+      try {
+        savedKey = JSON.parse(fs.readFileSync(this.cdsKeyPath, 'utf8'));
+        if (!base && savedKey?.base) {
+          base = String(savedKey.base).trim().toLowerCase();
+        }
+      } catch {}
+    }
     if (!base) return;
 
     const rawSeedHex = options.cdsSeedHex ?? process.env.FSMP_CDS_SEED_HEX ?? '';
@@ -267,11 +442,8 @@ export class RelayStorage {
       this.localCdsPrivKey = blake3(
         Buffer.concat([Buffer.from('FSMP-DOMAIN-ROOT-SK-v2', 'utf8'), Buffer.from(rawSeedHex.trim(), 'hex')]),
       );
-    } else if (fs.existsSync(this.cdsKeyPath)) {
-      const parsed = JSON.parse(fs.readFileSync(this.cdsKeyPath, 'utf8'));
-      if (parsed?.domainSkHex && /^[0-9a-f]{64}$/i.test(parsed.domainSkHex)) {
-        this.localCdsPrivKey = hexToBytes(parsed.domainSkHex);
-      }
+    } else if (savedKey?.domainSkHex && /^[0-9a-f]{64}$/i.test(savedKey.domainSkHex)) {
+      this.localCdsPrivKey = hexToBytes(savedKey.domainSkHex);
     }
     if (!this.localCdsPrivKey) {
       this.localCdsPrivKey = new Uint8Array(crypto.randomBytes(32));
@@ -1341,12 +1513,16 @@ export class RelayStorage {
       .prepare(`SELECT val FROM meta WHERE key = 'deletedOnAckCount'`)
       .get();
     const domKt = this.ktLogs.get('__domains__');
+    const setup = this.getSetupState();
     return {
       storageEngine: 'sqlite-wal',
       claimCount,
       domainCount,
       conflictCount,
       localCdsDomain: this.localCdsDomain,
+      cdsMode: setup.mode,
+      dedicatedOrgDomain: setup.mode === 'org' ? setup.domain : null,
+      setupCompleted: setup.completed,
       ktTreeSize: domKt ? domKt.leaves.length : 0,
       relayKtPkHex: this.ktPkHex,
       mailboxCount,

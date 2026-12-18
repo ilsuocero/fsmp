@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node --no-warnings src/index.js",
+    "setup": "node --no-warnings src/setup-cli.js",
     "test": "node --no-warnings --test test/*.test.js"
   },
   "license": "MIT OR Apache-2.0",

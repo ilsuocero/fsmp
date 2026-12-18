@@ -65,10 +65,10 @@ export const ORG_PORTAL_HTML = `<!doctype html>
 
 <main>
   <section class="card">
-    <h2>1. Found New Domain Authority (.fsmp)</h2>
-    <div class="sub">Claims your sovereign <code>&lt;base&gt;-&lt;tag4&gt;.fsmp</code> or DNS-anchored <code>&lt;fqdn&gt;.fsmp</code> domain on the CDS Merkle Ledger, prepares your <code>3-of-5</code> Multi-USB Shamir Recovery Kit, and downloads your encrypted <code>.fsmp-org</code> root vault.</div>
-    <label>Domain Base Name or FQDN (e.g. acme-corp or acme.example)</label>
-    <input id="fOrg" placeholder="acme-corp or acme.example" />
+    <h2>1. Found New Organizational Domain (.fsmp)</h2>
+    <div class="sub">Organizational domains (<code>mode=org</code>) <strong>must</strong> use an official DNS domain FQDN (<code>&lt;fqdn&gt;.fsmp</code>, e.g. <code>casadelcuscinetto.it.fsmp</code>) verified via a signed <code>_fsmp.&lt;fqdn&gt;</code> DNS <code>TXT</code> record (<code>/.well-known/fsmp-domain.json</code> is optional). Prepares your <code>3-of-5</code> Multi-USB Shamir Recovery Kit and downloads your encrypted <code>.fsmp-org</code> root vault.</div>
+    <label>Official DNS Domain FQDN (without .fsmp, e.g. casadelcuscinetto.it or acme.example)</label>
+    <input id="fOrg" placeholder="casadelcuscinetto.it or acme.example" />
     <label>Default Policy</label>
     <select id="fPolicy">
       <option value="model-a">Model A — Pure Zero-Knowledge (Default)</option>
@@ -119,7 +119,7 @@ export const ORG_PORTAL_HTML = `<!doctype html>
       <div id="uShareStatus3" class="usb-slot-status">No USB share loaded yet.</div>
     </div>
     <label>Domain Name (auto-filled from .fsmp-share)</label>
-    <input id="rOrg" placeholder="acme-corp-k4m2 or acme.example" />
+    <input id="rOrg" placeholder="casadelcuscinetto.it or acme.example" />
     <label>New Master Passphrase (min 16 chars)</label>
     <div class="pw-wrap">
       <input id="rPass" type="password" minlength="16" placeholder="New .fsmp-org passphrase (min 16 chars)" />
@@ -282,7 +282,9 @@ async function foundOrg() {
       .value.trim()
       .toLowerCase()
       .replace(/\.fsmp$/, '');
-    if (!rawDomainInput) throw new Error('Enter a domain base name (e.g. acme-corp) or FQDN');
+    if (!rawDomainInput || !rawDomainInput.includes('.')) {
+      throw new Error('Enter an official DNS domain FQDN (e.g. casadelcuscinetto.it or acme.example)');
+    }
     if (!relayKtPkHex) await initHealth();
     const pol = document.getElementById('fPolicy').value;
     const pass = document.getElementById('fPass').value;
@@ -321,10 +323,11 @@ async function foundOrg() {
     unlockedVault = vault;
     downloadedShareFlags = [false, false, false, false, false];
     showUnlocked();
+    const txtRec = FsmpCert.formatDomainDnsTxtRecord(dom, seedHex, 'org');
     const out = document.getElementById('foundOut');
     out.style.display = 'block';
-    out.textContent = \`Founded \${dom}.fsmp!\\ndomainPkHex: \${vault.domainPkHex}\\nDownloaded \${dom}.fsmp-org.\\nIMPORTANT: Now save the 5 individual USB shares (.fsmp-share) in the 3-of-5 Kit panel below!\`;
-    setBanner(\`Domain \${dom}.fsmp founded! Save the 5 USB .fsmp-share files below.\`);
+    out.textContent = \`Staged \${dom}.fsmp (status=\${body.status})!\\ndomainPkHex: \${vault.domainPkHex}\\nDownloaded \${dom}.fsmp-org.\\n\\nPublish this DNS TXT record at your registrar:\\nHost:  \${txtRec.host}\\nType:  TXT\\nValue: \${txtRec.value}\\n\\nThen click "Verify DNS / .well-known" in panel 3 below. Also save all 5 USB .fsmp-share files!\`;
+    setBanner(\`Domain \${dom}.fsmp staged! Publish the _fsmp.\${dom} DNS TXT record and save the 5 USB shares.\`);
   } catch (e) {
     setBanner('Found domain error: ' + e.message, true);
   }
