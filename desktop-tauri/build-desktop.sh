@@ -6,14 +6,21 @@ DIST_DIR="${ROOT_DIR}/dist"
 CARGO_CACHE="${FSMP_DESKTOP_CARGO_CACHE:-${HOME}/.cache/fsmp-cargo-desktop}"
 DEB_STAGE="${ROOT_DIR}/desktop-tauri/.deb-stage"
 
+trap 'rm -rf "${DEB_STAGE}" "${ROOT_DIR}/Cargo.lock" "${ROOT_DIR}/desktop-tauri/src-tauri/Cargo.lock" 2>/dev/null || true' EXIT
+
 mkdir -p "${DIST_DIR}" "${CARGO_CACHE}/cargo-home" "${CARGO_CACHE}/target"
 
 echo "=== 1. Compiling FSMP Mail Desktop (Tauri v2) inside rust:1-bookworm ==="
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
 docker run --rm \
   -v "${ROOT_DIR}:/work" \
   -v "${CARGO_CACHE}:/cargo-cache" \
+  -e HOST_UID="${HOST_UID}" \
+  -e HOST_GID="${HOST_GID}" \
   rust:1-bookworm \
   bash -euo pipefail -c '
+    trap '\''rm -f /work/Cargo.lock /work/desktop-tauri/src-tauri/Cargo.lock; chown -R "${HOST_UID}:${HOST_GID}" /work/dist 2>/dev/null || true'\'' EXIT
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends \
@@ -32,7 +39,6 @@ docker run --rm \
     cargo build --release
     strip /cargo-cache/target/release/fsmp-mail-desktop -o /work/dist/fsmp-mail-desktop
     chmod 0755 /work/dist/fsmp-mail-desktop
-    chown -R "$(stat -c %u:%g /work)" /work/dist
   '
 
 echo "=== 2. Building Debian Installer Package (.deb) ==="
