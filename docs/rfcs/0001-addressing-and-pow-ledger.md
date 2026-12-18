@@ -3,7 +3,7 @@
 - **Status:** Implemented in `v0.9.0` *(Supersedes `v0.7.0` flat `p:` / `o:` addressing)*
 - **Date:** 2026-12-18
 - **License:** CC0 1.0 Universal (Public Domain)
-- **Related ADR:** [ADR-0001](../adr/0001-cryptographic-domains-and-fsmp-addressing.md)
+- **Related ADRs:** [ADR-0001](../adr/0001-cryptographic-domains-and-fsmp-addressing.md), [ADR-0002](../adr/0002-strict-open-vs-dns-org-domains-and-mandatory-cds-setup.md)
 - **Test Vectors:** [`tests/vectors/fsmp-v0.9-vectors.json`](../../tests/vectors/fsmp-v0.9-vectors.json)
 
 ---
@@ -18,7 +18,7 @@ local-part        = label *( "." label )
 domain-part       = sovereign-domain / dns-domain
 sovereign-domain  = base-label "-" dom-tag4
 dns-domain        = label 1*( "." label )
-base-label        = label               ; must NOT match reserved brand/TLD skeleton list
+base-label        = ALPHA 3*23( ALPHA / DIGIT / "-" ) ; 4..=24 chars, ends alnum, no "--", not reserved
 label             = 1*( ALPHA / DIGIT / "-" / "_" )   ; max 64 chars per label
 dom-tag4          = 4( "a"-"z" / "2"-"7" )            ; lowercase RFC 4648 base32 (20 bits)
 ```
@@ -46,13 +46,14 @@ Every node computes the deterministic ASCII/homoglyph skeleton `label_skeleton(s
 2. Fold common visual confusables: `'0' -> 'o'`, `'1' -> 'l'`, `"rn" -> "m"`, `"vv" -> "w"`.
 
 For `sovereign-domain`:
-- Nodes MUST reject any `base-label` whose `label_skeleton(base-label)` collides with the versioned compiled blocklist **`FSMP-RESERVED-SKELETONS-v1`** (covering top global email providers, major consumer/financial brands, ICANN TLDs, and system terms such as `gmail`, `google`, `outlook`, `icloud`, `proton`, `unicredit`, `poste`, `bank`, `banca`, `admin`, `security`, `fsmp`, `root`).
+- Nodes MUST reject any `base-label` whose `label_skeleton(base-label)` collides with the versioned compiled multilingual blocklist **`FSMP-RESERVED-SKELETONS-v1`** (3,641 entries covering top global email providers, major consumer/financial brands, ICANN TLDs, protocol terms, and civic/governmental/postal/banking/police/judicial/tax/healthcare/diplomatic terms across **35+ languages** such as `gmail`, `google`, `unicredit`, `posta`, `poste`, `bank`, `banca`, `gov`, `ministero`, `comune`, `finanzamt`, `gendarmerie`, `ayuntamiento`, `shurta`, `zhengfu`, `keisatsu`, `admin`, `security`, `fsmp`, `root`). Exact skeleton matching allows creative fantasy compounds such as `postalibera`.
 - Nodes MUST reject two distinct active `base-label` registrations with the same `label_skeleton` only when they share the exact `<base>-<tag4>` domain identifier (or via local `local_skeleton` deduplication inside the same domain's mailbox namespace).
 
-### 1.3 Syntactic Disjointness & Non-DNS `.fsmp` Routing
-- **1 label before `.fsmp` (`roby@celeste-k4m2.fsmp`):** Always a sovereign cryptographic domain (`sovereign-domain`). No DNS lookup is performed or permitted.
-- **2+ labels before `.fsmp` (`info@unicredit.it.fsmp`):** Always a DNS-anchored domain (`dns-domain`). Accepted by relays and clients **only** when cryptographic DNS + HTTPS `.well-known` verification succeeds for `<fqdn>`.
+### 1.3 Strict 1:1 Domain Class Separation & Non-DNS `.fsmp` Routing (`ADR-0002`)
+- **1 label before `.fsmp` (`roby@celeste-k4m2.fsmp`):** Always a sovereign cryptographic domain (`sovereign-domain`) and **MUST** use `mode = "open"` (`default_policy_tag = "model-a"`). Claiming `mode = "org"` on a sovereign `<base>-<tag4>.fsmp` domain MUST be rejected (`400` / `InvalidPolicy`). No DNS lookup is performed or permitted.
+- **2+ labels before `.fsmp` (`info@company.it.fsmp`):** Always a DNS-anchored domain (`dns-domain`) and **MUST** use `mode = "org"`. Claiming `mode = "open"` on a DNS `<fqdn>.fsmp` domain MUST be rejected (`400` / `InvalidPolicy`). Accepted by relays and clients **only** when cryptographic DNS `TXT` verification on `_fsmp.<fqdn>` succeeds (`/.well-known/fsmp-domain.json` is an optional secondary reinforcement).
 - **Non-DNS isolation:** Conformant clients and local bridges MUST treat `*.fsmp` strictly as an internal protocol identifier (analogous to RFC 9476 special-use suffixes) and MUST NEVER leak `*.fsmp` queries to system or ISP DNS resolvers. Legacy non-`.fsmp` addresses route only if an explicit SMTP bridge is configured (see RFC-0005).
+- **Sender Class Transparency:** Local IMAP bridges MUST emit `X-FSMP-Sender-Class: org-dns-verified; domain=<fqdn>` for DNS-anchored organizational senders and `X-FSMP-Sender-Class: personal-open; domain=<base>-<tag4>` for sovereign open senders.
 
 ---
 
@@ -82,12 +83,13 @@ To prevent Sybil proliferation of sovereign domains:
    - `PRUNED / TOMBSTONED`: If a `PROBATION` or `ACTIVE` sovereign domain remains empty (`tree_size == 0`) after its grace window and its origin relay disappears, relays prune its state and record a permanent tombstone. **Tombstoned domains MUST NEVER be recycled.**
 
 ### 2.3 DNS-Anchored Verification (`dns-domain`)
-For `<fqdn>.fsmp` (`2+` labels before `.fsmp`):
-- The domain owner publishes:
-  1. DNS TXT record at `_fsmp.<fqdn>`: `v=fsmp1; pk=<domain_pk_hex>; mode=<mode>; sig=<sig_hex>`
-  2. HTTPS JSON at `https://<fqdn>/.well-known/fsmp-domain.json`: `{ "domain": "<fqdn>", "domainPkHex": "<domain_pk_hex>", "mode": "<mode>", "sigHex": "<sig_hex>" }`
-- `sigHex` signs `BLAKE3("FSMP-DOM-DNS-v2|" + fqdn + "|" + domain_pk_hex + "|" + mode)`.
-- Relays MUST validate SSRF rules (rejecting private/loopback/link-local IPs and HTTP redirects) before fetching `.well-known/fsmp-domain.json`.
+For `<fqdn>.fsmp` (`2+` labels before `.fsmp`, `mode = "org"` ONLY):
+- The domain owner **MUST** publish:
+  1. **Mandatory DNS TXT record** at `_fsmp.<fqdn>`: `v=fsmp1; domain=<fqdn>; mode=org; pk=<domain_pk_hex>; sig=<sig_hex>`
+- The domain owner **MAY optionally** also publish:
+  2. **Optional HTTPS JSON reinforcement** at `https://<fqdn>/.well-known/fsmp-domain.json`: `{ "domain": "<fqdn>", "domainPkHex": "<domain_pk_hex>", "mode": "org", "sigHex": "<sig_hex>" }`
+- `sigHex` signs `BLAKE3("FSMP-DOM-DNS-v2|" + fqdn + "|" + domain_pk_hex + "|org")`.
+- A valid DNS `TXT` signature alone is **mandatory and sufficient** (`method: "dns-txt"`); a matching `.well-known` JSON upgrades the recorded audit method to `"dns-txt+well-known"`. Relays MUST validate SSRF rules (rejecting private/loopback/link-local IPs and HTTP redirects) before fetching `.well-known/fsmp-domain.json`.
 
 ### 2.4 Open Domain Discovery & Random Selection
 Relays expose `GET /api/v1/cds/domains?mode=open&status=active` returning verified `ACTIVE` `mode = "open"` domains (`domain`, `domainPkHex`, `treeSize`, `createdAtMs`). Clients onboarding a new personal mailbox MUST present this catalog and offer a **CSPRNG uniform random domain picker** alongside manual choice.

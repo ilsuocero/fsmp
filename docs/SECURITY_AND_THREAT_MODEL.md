@@ -6,9 +6,11 @@
 
 ## 1. Core Security Mechanisms (`v0.9.0`)
 
-- **Disjoint `.fsmp` Domain Classes & Brand Protection:**
-  - **Sovereign (`<base>-<tag4>.fsmp`):** `tag4` binds 20 bits of `BLAKE3("FSMP-DOM-TAG-v1" || domain_pk)` to the domain key, preventing name races between founders picking the same base word (`ADR-0001`). `label_skeleton` + `FSMP-RESERVED-SKELETONS-v1` (3,099 entries) blocks lookalikes of major providers/brands (`403`).
-  - **DNS-Anchored (`<fqdn>.fsmp`):** Requires both `_fsmp.<fqdn>` DNS TXT and `https://<fqdn>/.well-known/fsmp-domain.json` signed by `K_domain` (`FSMP-DOM-DNS-v2`), checked with outbound SSRF IP filtering.
+- **Strict Disjoint `.fsmp` Domain Classes, Multilingual Blocklist & Anti-Phishing Badges (`ADR-0002`):**
+  - **Public Community Sovereign (`<base>-<tag4>.fsmp`, `mode = "open"` ONLY):** `tag4` binds 20 bits of `BLAKE3("FSMP-DOM-TAG-v1" || domain_pk)` to the domain key (`4..=24` `[a-z]` base). `label_skeleton` + `FSMP-RESERVED-SKELETONS-v1` (**3,641 entries across 35+ languages**) blocks lookalikes of major providers, brands, and civic/institutional terms (`403`) using exact skeleton matching (allowing creative names like `postalibera`).
+  - **DNS-Verified Organizational (`<fqdn>.fsmp`, `mode = "org"` ONLY):** Requires mandatory `_fsmp.<fqdn>` DNS `TXT` signed by `K_domain` (`FSMP-DOM-DNS-v2`; HTTPS `/.well-known/fsmp-domain.json` is an optional secondary reinforcement with SSRF IP filtering).
+  - **Anti-Phishing Sender Class Indicators:** Clients and IMAP loopback bridges (`X-FSMP-Sender-Class`) visually distinguish amber **`Personal / Public Node`** (`personal-open`) from emerald **`Verified Org (<fqdn>)`** (`org-dns-verified`) on every received message.
+  - **Locked First-Install Setup:** Fresh production relays gate normal writes (`503`) until configured via `/setup` or `npm run setup` with a single-use `0600` `setup_token`, after which `/setup` permanently returns `404`.
 - **Split-Plane CDS vs. Transport Separation:**
   - `DomainRootClaim`, `MailboxClaim`, and `DomainKtLog` forbid network IPs, relay preferences, and online presence.
   - Non-custodial `open` domains require CDS signature only at `epoch = 1` (`FSMP-CDS-BIND-v1`); `epoch > 1` rotations require `prevSigHex` from the user's prior Ed25519 key (`FSMP-MAILBOX-CLAIM-v2`); founder mailbox revocation is rejected (`403`); `FROZEN` sovereign domains continue authenticating existing users and dual-signed `AddressRedirect` migrations (`FSMP-REDIRECT-v1`).

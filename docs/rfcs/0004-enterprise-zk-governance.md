@@ -9,7 +9,7 @@
 
 ## 1. Organizational Domain Authority (`mode = "org"`)
 
-Organizations operate under `<local>@<base>-<tag4>.fsmp` or `<local>@<fqdn>.fsmp` (`mode = "org"` in `DomainRootClaim`), governed by an offline domain root key `K_domain` (`FSMP-ORG-ROOT-SK-v1` in `.fsmp-org` vaults, optionally split via `3-of-5` `.fsmp-share` Shamir recovery):
+Organizations operate **strictly** under DNS-verified `<local>@<fqdn>.fsmp` domains (`mode = "org"` in `DomainRootClaim`, per [ADR-0002](../adr/0002-strict-open-vs-dns-org-domains-and-mandatory-cds-setup.md)), proving ownership via a signed `_fsmp.<fqdn>` DNS `TXT` record (`FSMP-DOM-DNS-v2`; HTTPS `/.well-known/fsmp-domain.json` is optional). Sovereign `<base>-<tag4>.fsmp` domains are permanently forbidden from using `mode = "org"`. An organizational CDS-Relay serves CDS exclusively for its own `<fqdn>.fsmp` domain while participating in blind `mailbox_tag` relay transport. Governance uses an offline domain root key `K_domain` (`FSMP-ORG-ROOT-SK-v1` in `.fsmp-org` vaults, optionally split via `3-of-5` `.fsmp-share` Shamir recovery):
 
 1. **Bounded Direct Delegation (`cert2:`):**
    - Format: `cert2:<maxEpoch>:<expiresAtMs>:<sigHex>` signing `FSMP-ORG-CERT-v2|<address>|<ed25519PkHex>|<domainPkHex>|<policyTag>|<maxEpoch>|<expiresAtMs>`.

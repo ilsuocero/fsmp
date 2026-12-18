@@ -13,10 +13,8 @@
 
 **Please do NOT open a public GitHub Issue for security vulnerabilities, key-extraction bugs, KT bypasses, or remote DoS vectors.**
 
-1. **Preferred Channel — GitHub Security Advisories:**  
+1. **Private Vulnerability Disclosure — GitHub Security Advisories:**  
    Submit a private report at [`https://github.com/ilsuocero/fsmp/security/advisories/new`](https://github.com/ilsuocero/fsmp/security/advisories/new). *(Maintainer action before launch: ensure Private Vulnerability Reporting is toggled ON in Repository Settings -> Code security & analysis.)*
-2. **Encrypted Email Fallback:**  
-   Maintainer security contact: `security@<project-domain>` (replace with active maintainer security contact & OpenPGP fingerprint prior to public launch).
 
 Please include:
 - Affected component (`crates/fsmp-*`, `bins/fsmpd`, `server-node`, `android-app`, `desktop-tauri`, or RFC specification);

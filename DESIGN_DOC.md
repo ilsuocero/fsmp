@@ -10,7 +10,7 @@
 
 `FSMP v0.9.0` is an asynchronous, post-quantum hybrid encrypted mail protocol built around three strictly decoupled planes:
 
-1. **Naming, Domain Authority & Key Transparency Plane (CDS / Mirrors):** Universal `<local>@<domain>.fsmp` addresses split into self-authenticating **Sovereign Cryptographic Domains** (`<base>-<tag4>.fsmp`, bounded by 3,099 reserved brand skeletons) and **DNS-Anchored Domains** (`<fqdn>.fsmp`). Every domain maintains an **RFC 6962 Key Transparency Log (`DomainKtLog`)** signed with `FSMP-KT-STH-v2`, replicated automatically across `K = 5` Rendezvous-Hashed (`FSMP-MIRROR-v1`) peers in distinct `/24` IPv4 (`/48` IPv6) subnets. Conflicts are persisted (`/api/v1/cds/conflicts`) and surfaced in clients — never dropped silently.
+1. **Naming, Domain Authority & Key Transparency Plane (CDS / Mirrors):** Universal `<local>@<domain>.fsmp` addresses with strict 1:1 separation ([ADR-0002](docs/adr/0002-strict-open-vs-dns-org-domains-and-mandatory-cds-setup.md)): public non-custodial **Open Sovereign Domains** (`<base>-<tag4>.fsmp`, `mode = "open"` only, `4..=24` `[a-z]` base, 3,641 multilingual reserved skeletons across 35+ languages) and **DNS-Verified Organizational Domains** (`<fqdn>.fsmp`, `mode = "org"` only, mandatory `_fsmp.<fqdn>` DNS `TXT` `FSMP-DOM-DNS-v2` proof + optional `.well-known`). Every domain maintains an **RFC 6962 Key Transparency Log (`DomainKtLog`)** signed with `FSMP-KT-STH-v2`, replicated automatically across `K = 5` Rendezvous-Hashed (`FSMP-MIRROR-v1`) peers in distinct `/24` IPv4 (`/48` IPv6) subnets. Conflicts are persisted (`/api/v1/cds/conflicts`) and surfaced in clients — never dropped silently.
 2. **Opaque Transport & Wire Plane (`FSMP02` `4096 B`):** Senders resolve recipients on the CDS, derive the opaque `mailbox_tag` (`BLAKE3("FSMP-MBOX-TAG-v1" || ed25519_pk)`), rank transport relays via `HRW("FSMP-TRANSPORT-v1" || mailbox_tag)`, and prefer **Direct P2P HTTP Ingress (`:7790`) -> Zero-Disk Live Cut-Through (`/api/v1/relay/live/:tag`) -> Single-Relay Offline Parking + Delete-on-ACK (`/api/v1/relay/ack`)**. Every frame is strictly `4096` bytes sealed with **IETF `X-Wing`** (`ML-KEM-768 + X25519`) + `XChaCha20-Poly1305` and optional PQXDH one-time prekeys.
 3. **Blind Attachment & Local Multi-Account Plane:** Attachments (`<= 25 MiB`) are padded via `PADMÉ` and split into uniform `262,144`-byte (`256 KiB`) chunks (`FSMP-BLOB-CHUNK-v2` AAD). Personal devices sync via an encrypted **Causal Merkle-DAG CRDT** (`fsmp-crdt`), while `fsmpd` exposes a single authenticated loopback bridge (`127.0.0.1:1143` IMAP4rev1, `127.0.0.1:1025` ESMTP, `127.0.0.1:7780` HTTP UI) using 1:1 native `.fsmp` email addresses.
 
@@ -21,7 +21,7 @@ flowchart TD
     P2P["2a. Direct P2P Ingress (:7790)<br/>Online endpoint? Deliver directly"]
     Live["2b. Zero-Disk Live Cut-Through<br/>Recipient /api/v1/relay/live/:tag"]
     Park["2c. Blind Transport Relay (SQLite WAL)<br/>HRW('FSMP-TRANSPORT-v1' || mailbox_tag)<br/>4096 B FSMP02 + 256 KiB PADMÉ Chunks"]
-    Recv["Recipient Bridge (bob@acme-dc73.fsmp)<br/>Decrypt, Verify Sender & KT + Erase OTK<br/>Optional SignedDeliveryReceipt + CRDT Sync"]
+    Recv["Recipient Bridge (bob@acme.example.fsmp)<br/>Decrypt, Verify Sender & KT + Erase OTK<br/>Optional SignedDeliveryReceipt + CRDT Sync"]
 
     Sender -->|"GET /api/v1/cds/domain/:dom/bucket/:p4 + /kt/sth"| CDS
     Sender -->|"Upload 256 KiB PADMÉ chunks (or Direct P2P)"| Park
@@ -37,19 +37,19 @@ flowchart TD
 
 ## 2. Pillar I — Universal `.fsmp` Domains, Zooko's Triangle & Split-Plane CDS
 
-### 2.1 Addressing & Domain Classes ([RFC-0001](docs/rfcs/0001-addressing-and-pow-ledger.md), [ADR-0001](docs/adr/0001-cryptographic-domains-and-fsmp-addressing.md))
+### 2.1 Addressing & Domain Classes ([RFC-0001](docs/rfcs/0001-addressing-and-pow-ledger.md), [ADR-0001](docs/adr/0001-cryptographic-domains-and-fsmp-addressing.md), [ADR-0002](docs/adr/0002-strict-open-vs-dns-org-domains-and-mandatory-cds-setup.md))
 ```text
-# Sovereign Open Domain (personal, non-custodial user rotations after genesis):
+# Sovereign Open Domain (mode="open" ONLY — personal, non-custodial rotations after genesis):
 alice@celeste-mja2.fsmp      # tag4 = first 20 bits base32 of BLAKE3("FSMP-DOM-TAG-v1" || domain_pk)
+marco@postalibera-z3w5.fsmp  # IMAP: X-FSMP-Sender-Class: personal-open; domain=postalibera-z3w5
 
-# Sovereign Org Domain (managed delegations cert2:/invite2:, revocable):
-bob@acme-dc73.fsmp
-
-# DNS-Anchored Domain (2+ labels before .fsmp, verified via _fsmp.<fqdn> TXT + .well-known):
-info@company.it.fsmp
+# DNS-Verified Organizational Domain (mode="org" ONLY — mandatory _fsmp.<fqdn> DNS TXT):
+bob@acme.example.fsmp        # IMAP: X-FSMP-Sender-Class: org-dns-verified; domain=acme.example
+info@company.it.fsmp         # Optional secondary check: https://company.it/.well-known/fsmp-domain.json
 ```
 
-- **Brand Impersonation & Homoglyph Guard:** Sovereign `<base>` labels pass through `label_skeleton` (`0->o`, `1/i->l`, `rn->m`, `vv->w`) and are rejected (`403`) if they match any of the 3,099 entries in `FSMP-RESERVED-SKELETONS-v1`. Address local parts within each domain also reject confusable duplicates (`409`).
+- **Multilingual Brand & Institutional Guard:** Sovereign `<base>` labels (`4..=24` chars, `[a-z]` start) pass through `label_skeleton` (`0->o`, `1/i->l`, `rn->m`, `vv->w`) and are rejected (`403`) on exact skeleton match against 3,641 entries across 35+ languages (`FSMP-RESERVED-SKELETONS-v1`), allowing creative compounds like `postalibera` while blocking `posta`, `poste`, `banca`, `ministero`, `comune`, `finanzamt`, `gendarmerie`, `shurta`, `zhengfu`, and `keisatsu`. Address local parts within each domain also reject confusable duplicates (`409`).
+- **Mandatory First-Install Setup & Anti-Phishing Badges:** Fresh production relays lock behind a single-use `setup_token` (`/setup` or `npm run setup`) forcing an explicit Public (`mode = "open"`) vs Dedicated Organizational (`mode = "org"`) choice, then permanently return `404` on `/setup`. Clients display emerald **`Verified Org (<fqdn>)`** vs amber **`Personal / Public Node`** badges on every message.
 - **1-Relay-1-CDS & Domain Lifecycle:** A relay may originate at most 1 non-tombstoned sovereign `open` domain (`originRelayPkHex` + public `/24` IPv4 / `/48` IPv6 check). External sovereign domains enter `probation` until active burn-in, become `active`, transition to `frozen` if the origin vanishes while mailboxes exist (still serving mail and accepting user-signed `epoch > 1` rotations and `AddressRedirect`), or `tombstoned` if abandoned empty (`treeSize == 0`).
 - **Per-Domain Key Transparency & Conflict Evidence:** Every mutation appends a leaf (`FSMP-KT-LEAF-v1`) to `DomainKtLog`. Relays sign `FSMP-KT-STH-v2|<domain>|<treeSize>|<rootHex>|<timestampMs>`. Clients verify inclusion and RFC 6962 consistency proofs across mirrors; any rollback, domain split, or split-view mismatch logs a `CdsConflictRecord` to `/api/v1/cds/conflicts` and displays an alert in `/api/status` and `#cdsConflictBanner`.
 

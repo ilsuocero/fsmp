@@ -20,6 +20,12 @@
 - ✅ **CDS / Mirror Relay (`c29274a`):** Split-plane `/api/v1/cds/*`, `1-Relay-1-CDS`, `probation -> active -> frozen / tombstoned` domain lifecycle, per-domain RFC 6962 Key Transparency (`FSMP-KT-STH-v2`), `/24` IPv4 (`/48` IPv6) HRW mirroring (`FSMP-MIRROR-v1`), and persistent `/api/v1/cds/conflicts`.
 - ✅ **Daemon, CLI, UI, Android, Tauri & Lab (`355fd82`):** Migrated `fsmpd`, `fsmp-org`, `index.html`, Android Java, Tauri desktop, `docker-compose.yml` (`celeste-mja2.fsmp` & `acme-dc73.fsmp`), and `verify-lab.sh`; added active open-domain catalog + CSPRNG random picker and `#cdsConflictBanner`.
 
+### Architecture Refinement: Strict Open vs DNS-Verified Org Domains (`ADR-0002`)
+- ✅ **Strict 1:1 Class Separation & Multilingual Blocklist:** `<base>-<tag4>.fsmp` (`4..=24` `[a-z]` base) strictly `mode = "open"` (`model-a`); `<fqdn>.fsmp` strictly `mode = "org"` with mandatory `_fsmp.<fqdn>` DNS `TXT` Proof of Ownership (`FSMP-DOM-DNS-v2`; `.well-known` optional). `FSMP-RESERVED-SKELETONS-v1` expanded from `3,099` -> **`3,641` skeletons** (+542 multilingual civic/institutional/banking/postal/police/tax/healthcare terms across 35+ languages; `postalibera` allowed).
+- ✅ **First-Install CDS-Relay Setup Wizard (`/setup` & `npm run setup`):** Unconfigured production servers gate writes (`503`) behind a single-use `0600` `setup_token`, run client-side `K_domain` vault generation for `mode = "org"`, lock dedicated org servers to their own `<fqdn>.fsmp`, and permanently disable `/setup` (`404`) after completion.
+- ✅ **Anti-Phishing Sender Class Badges & DMZ/Intranet Architecture:** Emits `X-FSMP-Sender-Class` (`org-dns-verified` vs `personal-open`) in IMAP headers, renders emerald **`Verified Org (<fqdn>)`** vs amber **`Personal / Public Node`** pills in both `fsmpd` and Android Web UIs, documents DMZ/Intranet zero-inbound-port topology in [`ENTERPRISE_GUIDE.md`](ENTERPRISE_GUIDE.md) and [`DEPLOY_VPS.md`](../server-node/deploy/DEPLOY_VPS.md), and provides [`LIVE_DNS_TEST_GUIDE.md`](LIVE_DNS_TEST_GUIDE.md).
+- ✅ **Security Disclosure Policy (`SECURITY.md`):** Simplified to **GitHub Security Advisories** exclusively (removed fallback email placeholder).
+
 ### Phase 1: Documentation Honesty & Consistency
 - ✅ **`README.md` (`9cf6ce0`):** Added top **Experimental Alpha — Not Independently Audited** banner, exact observer visibility matrix (CDS/Mirror vs. Transport Relay vs. ISP vs. GPA), **Project Status** table (*Implemented / Partial / Future Roadmap*), verified loopback clients only (**Thunderbird Desktop**, **Thunderbird/K-9 Android**, built-in FSMP UIs, RFC 3501/5321 clients — removed untested third-party webmail claims), and replaced insecure APK install instructions with `sha256sum` & `apksigner verify --print-certs`.
 - ✅ **Manifesto, Design Doc, Threat Model, Guides & RFCs `0001`–`0005` (`9cf6ce0`):** Aligned every specification to `v0.9.0` code (`FSMP-KT-STH-v2`, `FSMP-STAMP-v2`, `FSMP-RELAY-AUTH-v2`, 26-byte `FSMP-BLOB-CHUNK-v2`), added explicit **Status**, **Test Vectors**, **Security Considerations**, and **Future Work** (`Sphinx/Nym` mixnet, `libp2p`, `OpenMLS`, `ML-DSA-65`, `FROST`, `Loro/Peritext`, external legacy SMTP gateway), and documented PoW economics vs. GPU botnets honestly.
@@ -74,14 +80,14 @@
    - Result: **PASS** — `0` formatting diffs, `0` clippy warnings across all targets, **`42 / 42` tests passed** (`fsmp-crdt`: 5, `fsmp-identity`: 6 unit + 1 vector test, `fsmp-recovery`: 5, `fsmp-wire`: 12 unit + 1 vector test, `fsmpd`: 12 unit), and all `4` `fuzz/` binary targets compiled cleanly.
 2. **Node.js CDS & Relay Test Suite (`server-node`):**
    - Command: `npm --prefix /home/roby/WebNodeApp/NewEmail/server-node test`
-   - Result: **PASS** — **`4 / 4` test suites passed, `0` failed** in `2.48s` (Core `.fsmp` domains, Lifecycle & HRW `/24` Sync & Conflict Log, Enterprise & KT Consistency & Anti-DoS, Canonical `v0.9.0` Test Vectors).
+   - Result: **PASS** — **`5 / 5` test suites passed, `0` failed** in `12.0s` (Core `.fsmp` domains, Lifecycle & HRW `/24` Sync & Conflict Log, Enterprise & DNS-TXT-only proof & KT Consistency & Anti-DoS, `ADR-0002` strict separation + multilingual blocklist + Web `/setup` open/org + `setup-cli.js`, Canonical `v0.9.0` Test Vectors).
 3. **Android Web Core & Cross-Language Parity (`android-app/web`):**
-   - Offline unit + vector run (`npm --prefix .../android-app/web test`): **PASS** (`2 / 2` unit + canonical vector tests passed, `1` live test skipped without live stack, `4.33s`).
-   - Live interop run against `fsmp-lab` (`FSMP_LIVE_INTEROP=1 LAB_ALICE_ADDR=alice@celeste-mja2.fsmp npm --prefix .../android-app/web test`): **PASS** — **`3 / 3` passed, `0` failed** (`5.72s`).
+   - Offline unit + vector run (`npm --prefix .../android-app/web test`): **PASS** (`2 / 2` unit + canonical vector tests passed, `1` live test skipped without live stack, `4.76s`).
+   - Live interop run against `fsmp-lab` (`FSMP_LIVE_INTEROP=1 LAB_ALICE_ADDR=alice@celeste-mja2.fsmp npm --prefix .../android-app/web test`): **PASS** — **`3 / 3` passed, `0` failed** (`1.81s` live interop).
 4. **Live 4-Container Docker Compose E2E Lab (`docker compose -p fsmp-lab`):**
    - Command: `docker compose -p fsmp-lab up -d --build && ./scripts/verify-lab.sh`
-   - Result: **PASS** — **All 12 E2E sections passed** in `25s` (Relay/Daemons `celeste-mja2` & `acme-dc73`, TCP SMTP `127.0.0.1:1025`, TCP IMAP `127.0.0.1:2143`, 4096B ZK/Delete-on-ACK, 2-DH Deniable & CRDT sync, PDF + 11.5 MiB 45-chunk PADMÉ attachments, 25 MiB oversize bounce, Federation/KT conflicts, DomainRootClaim & `mode=org`, Loopback `401`/`403`/`530`/`550` + Shamir 3-of-5 + Multi-Account isolation, `SignedDeliveryReceipt` + spoof frame drops, SQLite WAL live cut-through, PQXDH OTK deletion + device revocation + confusable `409` + RFC 6962 KT STH consistency proof).
-   - Lab torn down cleanly with `docker compose -p fsmp-lab down -v`.
+   - Result: **PASS** — **All 12 E2E sections passed** (Relay/Daemons `celeste-mja2` & DNS-verified `acme.example` with real `FSMP-DOM-DNS-v2` TXT verification, `X-FSMP-Sender-Class: personal-open; domain=celeste-mja2` in IMAP `INBOX`, TCP SMTP `127.0.0.1:1025`, TCP IMAP `127.0.0.1:2143`, 4096B ZK/Delete-on-ACK, 2-DH Deniable & CRDT sync, PDF + 11.5 MiB 45-chunk PADMÉ attachments, 25 MiB oversize bounce, Federation/KT conflicts, DomainRootClaim & `mode=org`, Loopback `401`/`403`/`530`/`550` + Shamir 3-of-5 + Multi-Account isolation, `SignedDeliveryReceipt` + spoof frame drops, SQLite WAL live cut-through, PQXDH OTK deletion + device revocation + confusable `409` + RFC 6962 KT STH consistency proof).
+   - Lab torn down cleanly with `docker compose -p fsmp-lab down -v` (`NONE` remaining `fsmp-*` containers).
 5. **UI Asset Parity:**
    - Command: `cmp -s bins/fsmpd/ui/index.html android-app/app/src/main/assets/www/index.html && cmp -s bins/fsmpd/ui/fsmp-cert.js android-app/app/src/main/assets/www/fsmp-cert.js`
    - Result: **PASS** (`UI_PARITY_OK`).
@@ -103,8 +109,8 @@
 
 1. **Android Offline Release Keystore & Fingerprint Publication:**
    - *Options:* (A) Generate an air-gapped/hardware-backed release keystore outside Git, build with `FSMP_RELEASE_MODE=1 FSMP_RELEASE_KEYSTORE=... ./android-app/build-apk.sh`, run `./scripts/release-checksums.sh`, and publish the SHA-256 certificate digest in `README.md` + GitHub Releases; or (B) rely primarily on F-Droid signing (`android-app/fdroid/org.fsmp.mail.yml`) for mobile distribution while signing Tauri Linux/macOS/Windows bundles via `.github/workflows/release-desktop.yml`.
-2. **GitHub Security Advisories & Maintainer Contact:**
-   - Toggle **Private vulnerability reporting** ON under `github.com/ilsuocero/fsmp` -> *Settings -> Code security & analysis*, and replace the `security@<project-domain>` placeholder (plus optional OpenPGP key fingerprint) in [`SECURITY.md`](../SECURITY.md).
+2. **GitHub Security Advisories:**
+   - Toggle **Private vulnerability reporting** ON under `github.com/ilsuocero/fsmp` -> *Settings -> Code security & analysis* (GitHub Security Advisories is the sole private reporting channel configured in [`SECURITY.md`](../SECURITY.md)).
 3. **Public Issue Backlog Seeding:**
    - Choose which subset (or all 14) of the pre-written issues in [`docs/CONTRIBUTOR_ISSUES_BACKLOG.md`](CONTRIBUTOR_ISSUES_BACKLOG.md) to publish on GitHub Issues with `good first issue`, `help wanted`, and `needs-crypto-review` labels.
 4. **External Audit & Grant Submissions (`docs/grants/`):**

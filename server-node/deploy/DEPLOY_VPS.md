@@ -2,7 +2,9 @@
 
 This guide deploys `server-node` (**Node.js `>= 22.5.0`** with built-in `node:sqlite` WAL storage) behind **Nginx** or **Apache `2.4.41+`** on Ubuntu/Debian.
 
-A node can run as a **pure blind transport relay & HRW domain mirror**, or additionally act as a **`1-Relay-1-CDS`** origin sponsoring **one** sovereign `open` domain (`FSMP_CDS_BASE`).
+A fresh production `server-node` starts locked behind a **First-Install Setup Wizard** (`/setup` or `npm run setup`, guarded by `<dataDir>/setup_token` mode `0600`) asking whether the node is dedicated to an organization (`mode = "org"`, `<fqdn>.fsmp` verified via DNS `TXT`) or serves as an open public community CDS-Relay (`mode = "open"`, `<base>-<tag4>.fsmp`). Once completed, `/setup` permanently returns HTTP `404`.
+
+> **Enterprise DMZ & Intranet Positioning:** Place `server-node` in your **public DMZ** (`tcp/443` inbound to TLS reverse proxy -> `127.0.0.1:7700`). Keep corporate `fsmpd` bridges and the `.fsmp-org` admin vault strictly inside the **private Intranet** with **zero inbound ports** opened to the LAN; `fsmpd` connects outbound on `tcp/443` HTTPS/WSS using Zero-Disk Live Cut-Through when NAT blocks Direct P2P (`:7790`). See [docs/ENTERPRISE_GUIDE.md](../../docs/ENTERPRISE_GUIDE.md) for the full Mermaid topology and firewall matrix.
 
 ---
 
@@ -33,10 +35,13 @@ FSMP_PEERS=https://relay2.example.org
 FSMP_ALLOW_PRIVATE_PEERS=0
 FSMP_IP_HMAC_SECRET=<64-hex-random-secret>
 
-# Optional: Sponsor 1 sovereign open domain on this relay (1-Relay-1-CDS)
-# Omit both lines to operate as a pure blind transport relay & HRW mirror.
-FSMP_CDS_BASE=celeste
-FSMP_CDS_SEED_HEX=<64-hex-random-domain-seed>
+# Pre-configure without the interactive /setup wizard:
+# Option A — Public community CDS-Relay (mode=open, 1-Relay-1-CDS):
+# FSMP_CDS_BASE=postalibera
+# FSMP_CDS_SEED_HEX=<64-hex-random-domain-seed>
+#
+# Option B — Dedicated organizational CDS-Relay (mode=org, DNS TXT verified):
+# FSMP_ORG_DOMAIN=company.it
 ```
 
 > **Security Note:** Never set `FSMP_ALLOW_PRIVATE_PEERS=1` in production (it disables outbound SSRF checks against RFC1918/loopback targets used only in the local Docker E2E lab). Keep `FSMP_CDS_SEED_HEX` backed up `chmod 0600`.

@@ -41,7 +41,7 @@ flowchart TD
 
 ## 2. Organizational Mailboxes (`mode = "org"`) — Two-Actor Workflow
 
-An organizational domain (`acme-dc73.fsmp` sovereign, or `company.it.fsmp` DNS-anchored) separates **Authority** (`Organization Admin`) from **Usage** (`Collaborator / Department`). `K_domain` generation, PoW mining, `cert2:` / `invite2:` signing, and revocations run strictly locally in the Admin's browser (`/org-admin`) or `fsmp-org` CLI.
+An organizational domain (`acme.example.fsmp` or `company.it.fsmp` — strictly DNS-verified `<fqdn>.fsmp`, `mode = "org"` per `ADR-0002`) separates **Authority** (`Organization Admin`) from **Usage** (`Collaborator / Department`). `K_domain` generation, PoW mining, `cert2:` / `invite2:` signing, and revocations run strictly locally in the Admin's browser (`/org`) or `fsmp-org` CLI. Received messages from `mode = "org"` domains display a green **`Verified Org (<fqdn>)`** badge (`X-FSMP-Sender-Class: org-dns-verified`), while open community addresses display an amber **`Personal / Public Node`** badge (`X-FSMP-Sender-Class: personal-open`).
 
 ```mermaid
 sequenceDiagram
