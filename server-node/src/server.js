@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns';
 import http from 'node:http';
+import https from 'node:https';
 import { WebSocketServer } from 'ws';
 import {
   BLOB_CHUNK_SIZE,
@@ -37,6 +38,20 @@ const MAX_SEEN_AUTH_SIGS = 65_536;
 const MAX_LIVE_WAITERS_PER_TAG = 8;
 const MAX_PAIRING_SESSIONS = 1024;
 const PAIRING_TTL_MS = 180_000;
+const MAX_PRESENCE_ENTRIES = 16_384;
+const MAX_PREKEY_RATE_ENTRIES = 16_384;
+const OTK_FETCH_WINDOW_MS = 60_000;
+const DEFAULT_MAX_OTK_POPS_PER_WINDOW = 8;
+
+const BASE_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+};
+
+const ORG_PORTAL_CSP =
+  "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 function constantTimeHexEq(aHex, bHex) {
   if (typeof aHex !== 'string' || typeof bHex !== 'string') return false;
@@ -89,14 +104,29 @@ export function createFsmpRelayServer(options = {}) {
   const allowPrivatePeers = Boolean(
     options.allowPrivatePeers ?? process.env.FSMP_ALLOW_PRIVATE_PEERS === '1',
   );
+  const maxOtkPopsPerWindow = Number(
+    options.maxOtkPopsPerWindow ??
+      process.env.FSMP_MAX_OTK_POPS_PER_WINDOW ??
+      DEFAULT_MAX_OTK_POPS_PER_WINDOW,
+  );
   const dnsTxtResolver =
     options.dnsTxtResolver ??
-    (async (domain) => dns.promises.resolveTxt(`_fsmp.${domain}`));
+    (async (domain) => {
+      try {
+        const orgRecs = await dns.promises.resolveTxt(`_fsmp-org.${domain}`);
+        if (Array.isArray(orgRecs) && orgRecs.length > 0) return orgRecs;
+      } catch {
+        // Fallback to legacy _fsmp.<domain> TXT record
+      }
+      return dns.promises.resolveTxt(`_fsmp.${domain}`);
+    });
   const wellKnownFetcher =
     options.wellKnownFetcher ??
     (async (domain) => {
-      const targetUrl = await assertSafeEndpointUrl(`https://${domain}/.well-known/fsmp-org.json`);
-      const res = await fetch(targetUrl, { signal: AbortSignal.timeout(4000) });
+      const res = await safeFetch(`https://${domain}/.well-known/fsmp-org.json`, {
+        timeoutMs: 4000,
+        maxBytes: 64 * 1024,
+      });
       if (!res.ok) return null;
       return res.json();
     });
@@ -131,13 +161,15 @@ export function createFsmpRelayServer(options = {}) {
   const pendingLiveAcks = new Map();
   // Ephemeral RAM-only PQ QR device pairing rendezvous sessions (never persisted to SQLite)
   const pairingSessions = new Map();
+  // Per-(ipKey, mailboxTag) rate limiter for one-time prekey popping
+  const prekeyOtkRateMap = new Map();
   let liveCutThroughCount = 0;
 
   function refreshMerkle() {
     merkleState = buildMerkleTree(storage.getClaims());
   }
 
-  async function assertSafeEndpointUrl(rawUrl) {
+  async function resolveSafeEndpoint(rawUrl) {
     let parsed;
     try {
       parsed = new URL(String(rawUrl));
@@ -147,28 +179,164 @@ export function createFsmpRelayServer(options = {}) {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw Object.assign(new Error('Endpoint URL must use http or https'), { statusCode: 400 });
     }
-    const host = parsed.hostname.toLowerCase();
+    if (parsed.username || parsed.password) {
+      throw Object.assign(new Error('Endpoint URL must not include credentials'), { statusCode: 400 });
+    }
+    const rawHost = parsed.hostname.toLowerCase();
+    const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+    let addresses = [];
     if (!allowPrivatePeers) {
       if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
         throw Object.assign(new Error('Blocked private/local host endpoint'), { statusCode: 403 });
       }
-      if (/^[\da-f:.]+$/i.test(host) && isPrivateOrLoopbackIp(host)) {
-        throw Object.assign(new Error('Blocked private/loopback IP endpoint'), { statusCode: 403 });
-      }
-      let resolved;
-      try {
-        resolved = await dns.promises.lookup(host, { all: true });
-      } catch {
-        throw Object.assign(new Error('Failed resolving peer hostname'), { statusCode: 403 });
-      }
-      if (!resolved.length || resolved.some((r) => isPrivateOrLoopbackIp(r.address))) {
-        throw Object.assign(new Error('Blocked peer resolving to private/loopback IP'), {
-          statusCode: 403,
-        });
+      if (/^[\da-f:.]+$/i.test(host) || host.includes(':')) {
+        if (isPrivateOrLoopbackIp(host)) {
+          throw Object.assign(new Error('Blocked private/loopback IP endpoint'), { statusCode: 403 });
+        }
+        addresses = [{ address: host, family: host.includes(':') ? 6 : 4 }];
+      } else {
+        let resolved;
+        try {
+          resolved = await dns.promises.lookup(host, { all: true });
+        } catch {
+          throw Object.assign(new Error('Failed resolving peer hostname'), { statusCode: 403 });
+        }
+        if (!resolved.length || resolved.some((r) => isPrivateOrLoopbackIp(r.address))) {
+          throw Object.assign(new Error('Blocked peer resolving to private/loopback IP'), {
+            statusCode: 403,
+          });
+        }
+        addresses = resolved.map((r) => ({
+          address: r.address,
+          family: r.family || (r.address.includes(':') ? 6 : 4),
+        }));
       }
     }
     const cleanPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
-    return `${parsed.origin}${cleanPath}`;
+    return { cleanUrl: `${parsed.origin}${cleanPath}`, parsed, addresses };
+  }
+
+  async function assertSafeEndpointUrl(rawUrl) {
+    const { cleanUrl } = await resolveSafeEndpoint(rawUrl);
+    return cleanUrl;
+  }
+
+  async function safeFetch(rawUrl, init = {}) {
+    const { parsed, addresses } = await resolveSafeEndpoint(rawUrl);
+    const timeoutMs = Number(init.timeoutMs ?? 6000);
+    const maxBytes = Number(init.maxBytes ?? 4 * 1024 * 1024);
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const pinnedLookup =
+      !allowPrivatePeers && addresses.length > 0
+        ? (hostname, opts, cb) => {
+            if (typeof opts === 'function') {
+              cb = opts;
+              opts = {};
+            }
+            if (opts?.all) {
+              return cb(null, addresses);
+            }
+            return cb(null, addresses[0].address, addresses[0].family);
+          }
+        : undefined;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err, val) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve(val);
+      };
+      const req = mod.request(
+        parsed,
+        {
+          method: init.method || 'GET',
+          headers: init.headers || {},
+          timeout: timeoutMs,
+          lookup: pinnedLookup,
+        },
+        (res) => {
+          const status = res.statusCode || 0;
+          if (status >= 300 && status < 400) {
+            res.resume();
+            return done(
+              Object.assign(new Error(`Blocked HTTP redirect (${status}) from remote endpoint`), {
+                statusCode: 403,
+              }),
+            );
+          }
+          const chunks = [];
+          let total = 0;
+          res.on('data', (chunk) => {
+            total += chunk.length;
+            if (total > maxBytes) {
+              res.destroy();
+              return done(
+                Object.assign(new Error('Remote endpoint response exceeded size limit'), {
+                  statusCode: 502,
+                }),
+              );
+            }
+            chunks.push(chunk);
+          });
+          res.on('end', () => {
+            const buf = Buffer.concat(chunks);
+            done(null, {
+              ok: status >= 200 && status < 300,
+              status,
+              json: async () => JSON.parse(buf.toString('utf8')),
+              text: async () => buf.toString('utf8'),
+            });
+          });
+          res.on('error', (err) => done(err));
+        },
+      );
+      req.on('timeout', () => {
+        req.destroy(Object.assign(new Error('Outbound fetch timed out'), { statusCode: 504 }));
+      });
+      req.on('error', (err) => done(err));
+      if (init.body !== undefined && init.body !== null) {
+        req.write(init.body);
+      }
+      req.end();
+    });
+  }
+
+  function evictMailboxRuntimeState(evictedClaims = []) {
+    for (const c of evictedClaims) {
+      if (!c?.mailboxTagHex) continue;
+      const tag = c.mailboxTagHex.toLowerCase();
+      presenceMap.delete(tag);
+      const subs = subscribers.get(tag);
+      if (subs) {
+        for (const ws of subs) {
+          try {
+            ws.close(1008, 'Mailbox revoked');
+          } catch {}
+        }
+        subscribers.delete(tag);
+      }
+      const waiters = liveWaiters.get(tag);
+      if (waiters) {
+        for (const waiter of waiters) {
+          try {
+            waiter.cleanup?.();
+            if (!waiter.res.writableEnded && !waiter.res.destroyed) {
+              sendJson(waiter.res, 403, { error: 'Mailbox revoked' });
+            }
+          } catch {}
+        }
+        liveWaiters.delete(tag);
+      }
+      for (const [tok, entry] of pendingLiveAcks.entries()) {
+        if (entry.tag === tag) {
+          clearTimeout(entry.timer);
+          pendingLiveAcks.delete(tok);
+          entry.resolve(false);
+        }
+      }
+    }
   }
 
   function extractAuthFromReq(req, body = null) {
@@ -178,7 +346,19 @@ export function createFsmpRelayServer(options = {}) {
     return { pkHex, tsMs, sigHex };
   }
 
-  function requireTagAuth(auth, action, mailboxTagHex, scope = '', preventReplay = false) {
+  function requireTagAuth(
+    auth,
+    action,
+    mailboxTagHex,
+    scope = '',
+    preventReplay = false,
+    requireRegisteredClaim = false,
+  ) {
+    if (typeof auth?.pkHex === 'string' && storage.isMailboxKeyRevoked(auth.pkHex)) {
+      throw Object.assign(new Error('Unauthorized: mailbox key has been revoked'), {
+        statusCode: 403,
+      });
+    }
     const claims = storage.getClaimsByMailboxTag(mailboxTagHex);
     const ok = verifyRelayAuthSignature({
       pkHex: auth?.pkHex,
@@ -188,6 +368,7 @@ export function createFsmpRelayServer(options = {}) {
       mailboxTagHex,
       scope,
       claimRecordsForTag: claims,
+      requireRegisteredClaim,
     });
     if (!ok) {
       throw Object.assign(new Error('Unauthorized: invalid or expired relay auth signature'), {
@@ -303,7 +484,7 @@ export function createFsmpRelayServer(options = {}) {
     return null;
   }
 
-  function importExternalOrgClaim(rawOrgClaim, { fromGossip = false, verifiedDnsAnchor = null } = {}) {
+  function importExternalOrgClaim(rawOrgClaim, { verifiedDnsAnchor = null } = {}) {
     const { normalizedOrgClaim, claimHashHex } = verifyOrgRootClaim(rawOrgClaim, orgPowBits);
     const now = Date.now();
     const skel = confusableOrgSkeleton(normalizedOrgClaim.org);
@@ -342,14 +523,8 @@ export function createFsmpRelayServer(options = {}) {
         normalizedOrgClaim.org.includes('.') &&
         verifiedDnsAnchor?.orgRootPkHex === normalizedOrgClaim.orgRootPkHex &&
         existing.anchorTier !== 'dns-verified';
-      const gossipTieBreak =
-        fromGossip &&
-        existing.anchorTier !== 'dns-verified' &&
-        normalizedOrgClaim.epoch === existing.orgClaim.epoch &&
-        now - (existing.firstSeenAtMs ?? existing.updatedAtMs) <= 10 * 60_000 &&
-        winsHashTieBreak(claimHashHex, existing.claimHashHex);
 
-      if (!isExpired && !sameOwner && !dnsReclaim && !gossipTieBreak) {
+      if (!isExpired && !sameOwner && !dnsReclaim) {
         const err = new Error('Organization already claimed by another root key');
         err.statusCode = 409;
         throw err;
@@ -360,11 +535,12 @@ export function createFsmpRelayServer(options = {}) {
         throw err;
       }
       if (dnsReclaim) {
-        const evictedCount = storage.deleteOrgClaimsByOrg(
+        const { removed, evictedClaims } = storage.deleteOrgClaimsByOrg(
           normalizedOrgClaim.org,
           existing.orgClaim.orgRootPkHex,
         );
-        if (evictedCount > 0) refreshMerkle();
+        if (evictedClaims.length > 0) evictMailboxRuntimeState(evictedClaims);
+        if (removed > 0) refreshMerkle();
       }
     }
 
@@ -397,11 +573,11 @@ export function createFsmpRelayServer(options = {}) {
 
   function gossipOrgClaimToPeers(orgClaim) {
     for (const peer of knownPeers) {
-      fetch(`${peer}/api/v1/ledger/org-claim?gossip=1`, {
+      safeFetch(`${peer}/api/v1/ledger/org-claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(orgClaim),
-        signal: AbortSignal.timeout(4000),
+        timeoutMs: 4000,
       }).catch(() => {});
     }
   }
@@ -430,8 +606,9 @@ export function createFsmpRelayServer(options = {}) {
         });
       }
     }
-    const evicted = storage.putOrgRevocation(rev);
+    const { evicted, evictedClaim } = storage.putOrgRevocation(rev);
     if (evicted) {
+      if (evictedClaim) evictMailboxRuntimeState([evictedClaim]);
       refreshMerkle();
     }
     const revDigestHex = bytesToHex(
@@ -455,16 +632,16 @@ export function createFsmpRelayServer(options = {}) {
 
   function gossipOrgRevocationToPeers(rev) {
     for (const peer of knownPeers) {
-      fetch(`${peer}/api/v1/ledger/org-revoke?gossip=1`, {
+      safeFetch(`${peer}/api/v1/ledger/org-revoke`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(rev),
-        signal: AbortSignal.timeout(4000),
+        timeoutMs: 4000,
       }).catch(() => {});
     }
   }
 
-  function importExternalClaim(rawClaim, { fromGossip = false } = {}) {
+  function importExternalClaim(rawClaim) {
     const {
       normalizedClaim,
       claimHashHex,
@@ -472,6 +649,7 @@ export function createFsmpRelayServer(options = {}) {
       certVersion,
       certMaxEpoch,
       certExpiresAtMs,
+      certInvitePkHex,
     } = verifyClaimSignatureAndPow(rawClaim, claimPowBits);
 
     const now = Date.now();
@@ -481,9 +659,17 @@ export function createFsmpRelayServer(options = {}) {
       throw err;
     }
 
+    if (storage.isMailboxKeyRevoked(normalizedClaim.ed25519PkHex)) {
+      const err = new Error('Revoked mailbox Ed25519 key rejected');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    let orgNameForClaim = '';
     if (normalizedClaim.address.startsWith('o:')) {
       const atIdx = normalizedClaim.address.indexOf('@');
       const org = atIdx >= 0 ? normalizedClaim.address.slice(atIdx + 1) : '';
+      orgNameForClaim = org;
       const orgRecord = storage.getOrg(org);
       if (!orgRecord) {
         const err = new Error(
@@ -523,8 +709,9 @@ export function createFsmpRelayServer(options = {}) {
           throw err;
         }
         if (
-          rev.revokedEd25519PkHex &&
-          normalizedClaim.ed25519PkHex === rev.revokedEd25519PkHex.toLowerCase()
+          (rev.revokedEd25519PkHex &&
+            normalizedClaim.ed25519PkHex === rev.revokedEd25519PkHex.toLowerCase()) ||
+          storage.isMailboxKeyRevoked(normalizedClaim.ed25519PkHex)
         ) {
           const err = new Error('Revoked mailbox Ed25519 key rejected');
           err.statusCode = 403;
@@ -550,6 +737,12 @@ export function createFsmpRelayServer(options = {}) {
       }
     }
 
+    if (certInvitePkHex && storage.isInviteConsumed(certInvitePkHex)) {
+      throw Object.assign(new Error('Invite voucher has already been consumed'), {
+        statusCode: 403,
+      });
+    }
+
     const skel = confusableAddressSkeleton(normalizedClaim.address);
     const confusable = storage.findConflictingClaimBySkeleton(
       skel,
@@ -566,14 +759,8 @@ export function createFsmpRelayServer(options = {}) {
       const orgAuthorizedRotation =
         normalizedClaim.address.startsWith('o:') &&
         normalizedClaim.epoch > existing.claim.epoch;
-      const gossipTieBreak =
-        fromGossip &&
-        !normalizedClaim.address.startsWith('o:') &&
-        normalizedClaim.epoch === existing.claim.epoch &&
-        now - (existing.firstSeenAtMs ?? existing.updatedAtMs) <= 10 * 60_000 &&
-        winsHashTieBreak(claimHashHex, existing.claimHashHex);
 
-      if (!isExpired && !sameOwner && !orgAuthorizedRotation && !gossipTieBreak) {
+      if (!isExpired && !sameOwner && !orgAuthorizedRotation) {
         const err = new Error('Address already claimed by another key');
         err.statusCode = 409;
         throw err;
@@ -593,6 +780,9 @@ export function createFsmpRelayServer(options = {}) {
       updatedAtMs: now,
       expiresAtMs: now + CLAIM_EXPIRY_DAYS * MS_PER_DAY,
     });
+    if (certInvitePkHex) {
+      storage.markInviteConsumed(certInvitePkHex, orgNameForClaim, normalizedClaim.address, now);
+    }
     refreshMerkle();
     storage.appendKtEntry({
       entryType: 'claim',
@@ -607,32 +797,34 @@ export function createFsmpRelayServer(options = {}) {
 
   function gossipClaimToPeers(claim) {
     for (const peer of knownPeers) {
-      fetch(`${peer}/api/v1/ledger/claim?gossip=1`, {
+      safeFetch(`${peer}/api/v1/ledger/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(claim),
-        signal: AbortSignal.timeout(4000),
+        timeoutMs: 4000,
       }).catch(() => {});
     }
   }
 
   async function syncWithPeer(peerUrl) {
     try {
-      const hRes = await fetch(`${peerUrl}/health`, { signal: AbortSignal.timeout(4000) });
+      const safePeerUrl = await assertSafeEndpointUrl(peerUrl);
+      const hRes = await safeFetch(`${safePeerUrl}/health`, { timeoutMs: 4000, maxBytes: 128 * 1024 });
       if (!hRes.ok) return;
       const hJson = await hRes.json();
       if (hJson.protocol !== 'FSMP') return;
 
       if (hJson.merkleRoot && hJson.merkleRoot !== merkleState.rootHex) {
-        const exRes = await fetch(`${peerUrl}/api/v1/ledger/export`, {
-          signal: AbortSignal.timeout(6000),
+        const exRes = await safeFetch(`${safePeerUrl}/api/v1/ledger/export`, {
+          timeoutMs: 6000,
+          maxBytes: 16 * 1024 * 1024,
         });
         if (exRes.ok) {
           const exJson = await exRes.json();
           if (Array.isArray(exJson.orgs)) {
             for (const o of exJson.orgs) {
               try {
-                importExternalOrgClaim(o, { fromGossip: true });
+                importExternalOrgClaim(o);
               } catch {
                 // Ignore invalid or conflicting external org claims
               }
@@ -650,7 +842,7 @@ export function createFsmpRelayServer(options = {}) {
           if (Array.isArray(exJson.claims)) {
             for (const c of exJson.claims) {
               try {
-                importExternalClaim(c, { fromGossip: true });
+                importExternalClaim(c);
               } catch {
                 // Ignore invalid or conflicting external claims
               }
@@ -659,8 +851,9 @@ export function createFsmpRelayServer(options = {}) {
         }
       }
 
-      const pRes = await fetch(`${peerUrl}/api/v1/peers`, {
-        signal: AbortSignal.timeout(4000),
+      const pRes = await safeFetch(`${safePeerUrl}/api/v1/peers`, {
+        timeoutMs: 4000,
+        maxBytes: 256 * 1024,
       });
       if (pRes.ok) {
         const pJson = await pRes.json();
@@ -668,13 +861,18 @@ export function createFsmpRelayServer(options = {}) {
           for (const candidate of pJson.peers) {
             const norm = normalizePeerUrl(candidate);
             if (norm && norm !== selfUrl && knownPeers.size < MAX_KNOWN_PEERS) {
-              knownPeers.add(norm);
+              try {
+                await assertSafeEndpointUrl(norm);
+                knownPeers.add(norm);
+              } catch {
+                // Skip unsafe or private peer URLs announced by remote peers
+              }
             }
           }
         }
       }
     } catch {
-      // Peer temporarily unreachable
+      // Peer temporarily unreachable or blocked by SSRF guard
     }
   }
 
@@ -834,6 +1032,9 @@ export function createFsmpRelayServer(options = {}) {
         (pathname.startsWith('/api/v1/ledger/') ||
           pathname.startsWith('/api/v1/pairing/') ||
           pathname === '/api/v1/relay/frame' ||
+          pathname === '/api/v1/passes/register' ||
+          pathname === '/api/v1/prekeys/publish' ||
+          pathname === '/api/v1/presence/heartbeat' ||
           pathname === '/api/v1/blobs' ||
           pathname === '/api/v1/peers/announce');
       if (checkRateLimit(ipKey, isWriteOp)) {
@@ -841,13 +1042,20 @@ export function createFsmpRelayServer(options = {}) {
       }
 
       if (req.method === 'GET' && (pathname === '/org' || pathname === '/org/')) {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': ORG_PORTAL_CSP,
+          ...BASE_SECURITY_HEADERS,
+        });
         res.end(ORG_PORTAL_HTML);
         return;
       }
 
       if (req.method === 'GET' && pathname === '/org/portal.js') {
-        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          ...BASE_SECURITY_HEADERS,
+        });
         res.end(ORG_PORTAL_BUNDLE_JS);
         return;
       }
@@ -884,12 +1092,13 @@ export function createFsmpRelayServer(options = {}) {
         if (!cleanUrl || cleanUrl === selfUrl) {
           return sendJson(res, 400, { error: 'Invalid or self peer URL' });
         }
-        await assertSafeEndpointUrl(cleanUrl);
-        if (knownPeers.size >= MAX_KNOWN_PEERS && !knownPeers.has(cleanUrl)) {
+        const safePeer = await assertSafeEndpointUrl(cleanUrl);
+        if (knownPeers.size >= MAX_KNOWN_PEERS && !knownPeers.has(safePeer)) {
           return sendJson(res, 429, { error: 'Peer capacity reached' });
         }
-        const probe = await fetch(`${cleanUrl}/health`, {
-          signal: AbortSignal.timeout(4000),
+        const probe = await safeFetch(`${safePeer}/health`, {
+          timeoutMs: 4000,
+          maxBytes: 128 * 1024,
         });
         if (!probe.ok) {
           return sendJson(res, 400, { error: 'Peer health probe failed' });
@@ -898,8 +1107,8 @@ export function createFsmpRelayServer(options = {}) {
         if (h.protocol !== 'FSMP') {
           return sendJson(res, 400, { error: 'Target is not an FSMP relay' });
         }
-        knownPeers.add(cleanUrl);
-        syncWithPeer(cleanUrl).catch(() => {});
+        knownPeers.add(safePeer);
+        syncWithPeer(safePeer).catch(() => {});
         return sendJson(res, 200, { peers: [...knownPeers] });
       }
 
@@ -915,7 +1124,6 @@ export function createFsmpRelayServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/v1/ledger/org-claim') {
         const body = await readJson(req, 16 * 1024);
-        const fromGossip = url.searchParams.get('gossip') === '1';
         let verifiedDnsAnchor = null;
         if (typeof body.org === 'string' && body.org.includes('.')) {
           try {
@@ -924,9 +1132,9 @@ export function createFsmpRelayServer(options = {}) {
         }
         const { changed, normalizedOrgClaim, claimHashHex, anchorTier } = importExternalOrgClaim(
           body,
-          { fromGossip, verifiedDnsAnchor },
+          { verifiedDnsAnchor },
         );
-        if (changed && !fromGossip) {
+        if (changed) {
           gossipOrgClaimToPeers(normalizedOrgClaim);
         }
         return sendJson(res, 200, {
@@ -954,7 +1162,7 @@ export function createFsmpRelayServer(options = {}) {
         const anchor = await resolveDomainOrgAnchor(org);
         if (!anchor) {
           return sendJson(res, 404, {
-            error: `No _fsmp.${org} TXT record or https://${org}/.well-known/fsmp-org.json anchor found`,
+            error: `No _fsmp-org.${org} / _fsmp.${org} TXT record or https://${org}/.well-known/fsmp-org.json anchor found`,
           });
         }
         if (anchor.orgRootPkHex !== orgRecord.orgClaim.orgRootPkHex.toLowerCase()) {
@@ -986,9 +1194,8 @@ export function createFsmpRelayServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/v1/ledger/org-revoke') {
         const body = await readJson(req, 16 * 1024);
-        const fromGossip = url.searchParams.get('gossip') === '1';
         const { changed, rev, evicted } = importExternalOrgRevocation(body);
-        if (changed && !fromGossip) {
+        if (changed) {
           gossipOrgRevocationToPeers(rev);
         }
         return sendJson(res, 200, {
@@ -1018,11 +1225,8 @@ export function createFsmpRelayServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/v1/ledger/claim') {
         const body = await readJson(req, 64 * 1024);
-        const fromGossip = url.searchParams.get('gossip') === '1';
-        const { changed, normalizedClaim, claimHashHex } = importExternalClaim(body, {
-          fromGossip,
-        });
-        if (changed && !fromGossip) {
+        const { changed, normalizedClaim, claimHashHex } = importExternalClaim(body);
+        if (changed) {
           gossipClaimToPeers(normalizedClaim);
         }
 
@@ -1048,7 +1252,8 @@ export function createFsmpRelayServer(options = {}) {
             (!existingCheck ||
               existingCheck.claim.epoch < rev.minValidEpoch ||
               (rev.revokedEd25519PkHex &&
-                existingCheck.claim.ed25519PkHex === rev.revokedEd25519PkHex.toLowerCase()))
+                existingCheck.claim.ed25519PkHex === rev.revokedEd25519PkHex.toLowerCase()) ||
+              storage.isMailboxKeyRevoked(existingCheck.claim.ed25519PkHex))
           ) {
             return sendJson(res, 403, { error: 'Mailbox has been revoked by organization authority' });
           }
@@ -1057,18 +1262,31 @@ export function createFsmpRelayServer(options = {}) {
         if (!existing) {
           return sendJson(res, 404, { error: 'Address not registered' });
         }
+        const now = Date.now();
+        const tsNum = Number(body.timestampMs);
+        if (!Number.isFinite(tsNum) || Math.abs(now - tsNum) > 300_000) {
+          return sendJson(res, 401, { error: 'Heartbeat timestamp outside +-5m window' });
+        }
         if (
           !verifyHeartbeatSignature(
             addr,
             existing.claim.epoch,
-            body.timestampMs,
+            tsNum,
             body.sigHex,
             existing.claim.ed25519PkHex,
           )
         ) {
           return sendJson(res, 401, { error: 'Invalid heartbeat signature' });
         }
-        const now = Date.now();
+        const hbReplayKey = `hb:${String(body.sigHex).toLowerCase()}`;
+        if (seenAuthSigs.has(hbReplayKey)) {
+          return sendJson(res, 401, { error: 'Heartbeat signature replay detected' });
+        }
+        if (seenAuthSigs.size >= MAX_SEEN_AUTH_SIGS) {
+          const oldestSig = seenAuthSigs.keys().next().value;
+          if (oldestSig !== undefined) seenAuthSigs.delete(oldestSig);
+        }
+        seenAuthSigs.set(hbReplayKey, now + 10 * 60_000);
         storage.putClaim({
           ...existing,
           updatedAtMs: now,
@@ -1102,15 +1320,12 @@ export function createFsmpRelayServer(options = {}) {
           return sendJson(res, 400, { error: 'Prefix must be 1..4 hex chars (up to 16-bit bucket)' });
         }
         const sth = storage.getKtSth();
-        const entries = storage
-          .getClaims()
-          .filter((r) => r.addressHashHex.startsWith(prefix))
-          .map((r) => ({
-            claim: r.claim,
-            claimHashHex: r.claimHashHex,
-            proof: merkleState.proofs.get(r.claim.address),
-            ktProof: storage.getKtInclusionProofForSubject(r.claim.address),
-          }));
+        const entries = storage.getClaimsByAddressHashPrefix(prefix).map((r) => ({
+          claim: r.claim,
+          claimHashHex: r.claimHashHex,
+          proof: merkleState.proofs.get(r.claim.address),
+          ktProof: storage.getKtInclusionProofForSubject(r.claim.address),
+        }));
         return sendJson(res, 200, {
           prefix,
           merkleRoot: merkleState.rootHex,
@@ -1159,7 +1374,7 @@ export function createFsmpRelayServer(options = {}) {
           ...oneTimeRaw.map((k) => `${k?.prekeyId}:${k?.x25519PkHex}`),
         ];
         const scope = bytesToHex(blake3(Buffer.from(scopeParts.join(','), 'utf8')));
-        requireTagAuth(extractAuthFromReq(req, body), 'prekeys_publish', tag, scope, true);
+        requireTagAuth(extractAuthFromReq(req, body), 'prekeys_publish', tag, scope, true, true);
 
         const claims = storage.getClaimsByMailboxTag(tag);
         const now = Date.now();
@@ -1188,7 +1403,20 @@ export function createFsmpRelayServer(options = {}) {
         if (!/^[0-9a-f]{64}$/.test(tag)) {
           return sendJson(res, 400, { error: 'mailboxTagHex must be 64 hex characters' });
         }
-        const bundle = storage.fetchPrekeyBundle(tag, Date.now());
+        const now = Date.now();
+        const otkRateKey = `${ipKey}:${tag}`;
+        let otkBucket = prekeyOtkRateMap.get(otkRateKey);
+        if (!otkBucket || now - otkBucket.windowStart >= OTK_FETCH_WINDOW_MS) {
+          if (!otkBucket && prekeyOtkRateMap.size >= MAX_PREKEY_RATE_ENTRIES) {
+            const oldestKey = prekeyOtkRateMap.keys().next().value;
+            if (oldestKey !== undefined) prekeyOtkRateMap.delete(oldestKey);
+          }
+          otkBucket = { windowStart: now, count: 0 };
+          prekeyOtkRateMap.set(otkRateKey, otkBucket);
+        }
+        otkBucket.count++;
+        const allowOneTimePop = otkBucket.count <= maxOtkPopsPerWindow;
+        const bundle = storage.fetchPrekeyBundle(tag, now, { allowOneTimePop });
         return sendJson(res, 200, {
           mailboxTagHex: tag,
           ...bundle,
@@ -1211,7 +1439,7 @@ export function createFsmpRelayServer(options = {}) {
         });
         const tag = body.mailboxTagHex.toLowerCase();
         const scope = bytesToHex(blake3(Buffer.from(valid.join(','), 'utf8')));
-        requireTagAuth(extractAuthFromReq(req, body), 'passes_register', tag, scope, true);
+        requireTagAuth(extractAuthFromReq(req, body), 'passes_register', tag, scope, true, true);
         storage.registerPasses(tag, valid);
         return sendJson(res, 200, { registered: valid.length });
       }
@@ -1226,10 +1454,23 @@ export function createFsmpRelayServer(options = {}) {
           typeof body.directEndpoint === 'string' && body.directEndpoint.trim()
             ? body.directEndpoint.trim()
             : null;
-        requireTagAuth(extractAuthFromReq(req, body), 'presence_heartbeat', tag, rawEp ?? '', true);
+        requireTagAuth(
+          extractAuthFromReq(req, body),
+          'presence_heartbeat',
+          tag,
+          rawEp ?? '',
+          true,
+          true,
+        );
         const cleanEp = rawEp ? await assertSafeEndpointUrl(rawEp) : null;
         const now = Date.now();
         const expiresAtMs = now + 90_000;
+        if (!presenceMap.has(tag) && presenceMap.size >= MAX_PRESENCE_ENTRIES) {
+          const oldestTag = presenceMap.keys().next().value;
+          if (oldestTag !== undefined) presenceMap.delete(oldestTag);
+        } else if (presenceMap.has(tag)) {
+          presenceMap.delete(tag);
+        }
         presenceMap.set(tag, { directEndpoint: cleanEp, updatedAtMs: now, expiresAtMs });
         return sendJson(res, 200, { ok: true, directEndpoint: cleanEp, expiresAtMs });
       }
@@ -1416,8 +1657,7 @@ export function createFsmpRelayServer(options = {}) {
           return sendJson(res, 409, { error: 'Pairing session ID already exists' });
         }
         if (pairingSessions.size >= MAX_PAIRING_SESSIONS) {
-          const oldestSid = pairingSessions.keys().next().value;
-          if (oldestSid !== undefined) pairingSessions.delete(oldestSid);
+          return sendJson(res, 429, { error: 'Pairing session capacity reached; retry shortly' });
         }
         const expiresAtMs = now + PAIRING_TTL_MS;
         pairingSessions.set(sessionIdHex, {
@@ -1517,6 +1757,7 @@ export function createFsmpRelayServer(options = {}) {
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
           'Content-Length': String(data.length),
+          ...BASE_SECURITY_HEADERS,
         });
         res.end(data);
         return;
@@ -1620,6 +1861,9 @@ export function createFsmpRelayServer(options = {}) {
     for (const [sid, p] of pairingSessions.entries()) {
       if (p.expiresAtMs <= now) pairingSessions.delete(sid);
     }
+    for (const [key, b] of prekeyOtkRateMap.entries()) {
+      if (now - b.windowStart >= OTK_FETCH_WINDOW_MS) prekeyOtkRateMap.delete(key);
+    }
   }, 10 * 60_000);
   pruneInterval.unref();
 
@@ -1664,6 +1908,7 @@ function sendJson(res, status, obj) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': String(payload.length),
+    ...BASE_SECURITY_HEADERS,
   });
   res.end(payload);
 }

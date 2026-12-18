@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 
-export const ORG_PORTAL_BUNDLE_JS = fs.readFileSync(
+const ORG_PORTAL_CRYPTO_JS = fs.readFileSync(
   new URL('./org-portal-bundle.js', import.meta.url),
   'utf8',
 );
@@ -76,16 +76,16 @@ export const ORG_PORTAL_HTML = `<!doctype html>
     </select>
     <label>Master Passphrase (encrypts .fsmp-org — min 16 chars)</label>
     <div class="pw-wrap">
-      <input id="fPass" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars, e.g. 4 words)" oninput="checkPwPair('fPass','fPass2','fPassHint')" />
-      <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('fPass', this)" aria-label="Show passphrase"></button>
+      <input id="fPass" type="password" minlength="16" placeholder="Strong passphrase (min 16 chars, e.g. 4 words)" />
+      <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="fPass" aria-label="Show passphrase"></button>
     </div>
     <label>Confirm Master Passphrase</label>
     <div class="pw-wrap">
-      <input id="fPass2" type="password" minlength="16" placeholder="Re-enter Master Passphrase" oninput="checkPwPair('fPass','fPass2','fPassHint')" />
-      <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('fPass2', this)" aria-label="Show passphrase"></button>
+      <input id="fPass2" type="password" minlength="16" placeholder="Re-enter Master Passphrase" />
+      <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="fPass2" aria-label="Show passphrase"></button>
     </div>
     <div id="fPassHint" class="pw-hint">Minimum 16 characters required for Post-Quantum offline backup safety.</div>
-    <button id="btnFound" type="button" onclick="foundOrg()">Mine PoW &amp; Found Organization</button>
+    <button id="btnFound" type="button">Mine PoW &amp; Found Organization</button>
     <pre id="foundOut" style="display:none;margin-top:10px"></pre>
   </section>
 
@@ -97,48 +97,48 @@ export const ORG_PORTAL_HTML = `<!doctype html>
     <label>Master Passphrase</label>
     <div class="pw-wrap">
       <input id="uPass" type="password" placeholder="Passphrase" />
-      <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('uPass', this)" aria-label="Show passphrase"></button>
+      <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="uPass" aria-label="Show passphrase"></button>
     </div>
-    <button type="button" onclick="unlockVault()">Unlock .fsmp-org Session</button>
+    <button id="btnUnlock" type="button">Unlock .fsmp-org Session</button>
     <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
     <strong style="color:var(--warn);font-size:13px">Forgot Master Passphrase? (3-of-5 Multi-USB Organization Standard)</strong>
     <div class="sub" style="margin-top:4px">Load 3 separate <code>.fsmp-share</code> files from 3 USB drives (even one USB stick at a time — each file stays in browser RAM once loaded).</div>
     <div class="usb-slot">
       <label style="margin:0 0 4px">USB Drive / Share Slot #1</label>
-      <input id="uShareSlot1" type="file" accept=".fsmp-share,.json" onchange="onRecoveryShareFile(0, this)" />
+      <input id="uShareSlot1" type="file" accept=".fsmp-share,.json" />
       <div id="uShareStatus1" class="usb-slot-status">No USB share loaded yet.</div>
     </div>
     <div class="usb-slot">
       <label style="margin:0 0 4px">USB Drive / Share Slot #2</label>
-      <input id="uShareSlot2" type="file" accept=".fsmp-share,.json" onchange="onRecoveryShareFile(1, this)" />
+      <input id="uShareSlot2" type="file" accept=".fsmp-share,.json" />
       <div id="uShareStatus2" class="usb-slot-status">No USB share loaded yet.</div>
     </div>
     <div class="usb-slot">
       <label style="margin:0 0 4px">USB Drive / Share Slot #3</label>
-      <input id="uShareSlot3" type="file" accept=".fsmp-share,.json" onchange="onRecoveryShareFile(2, this)" />
+      <input id="uShareSlot3" type="file" accept=".fsmp-share,.json" />
       <div id="uShareStatus3" class="usb-slot-status">No USB share loaded yet.</div>
     </div>
     <label>Organization Name (auto-filled from .fsmp-share)</label>
     <input id="rOrg" placeholder="Organization (e.g. acme-corp)" />
     <label>New Master Passphrase (min 16 chars)</label>
     <div class="pw-wrap">
-      <input id="rPass" type="password" minlength="16" placeholder="New .fsmp-org passphrase (min 16 chars)" oninput="checkPwPair('rPass','rPass2','rPassHint')" />
-      <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('rPass', this)" aria-label="Show passphrase"></button>
+      <input id="rPass" type="password" minlength="16" placeholder="New .fsmp-org passphrase (min 16 chars)" />
+      <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="rPass" aria-label="Show passphrase"></button>
     </div>
     <label>Confirm New Master Passphrase</label>
     <div class="pw-wrap">
-      <input id="rPass2" type="password" minlength="16" placeholder="Re-enter new Master Passphrase" oninput="checkPwPair('rPass','rPass2','rPassHint')" />
-      <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('rPass2', this)" aria-label="Show passphrase"></button>
+      <input id="rPass2" type="password" minlength="16" placeholder="Re-enter new Master Passphrase" />
+      <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="rPass2" aria-label="Show passphrase"></button>
     </div>
     <div id="rPassHint" class="pw-hint">Enter and confirm your new 16+ char Master Passphrase.</div>
-    <button class="secondary" type="button" onclick="recoverOrg()">Reconstruct Root Authority &amp; Export New .fsmp-org</button>
+    <button id="btnRecover" class="secondary" type="button">Reconstruct Root Authority &amp; Export New .fsmp-org</button>
   </section>
 
   <section id="usbKitCard" class="card full" style="display:none">
     <h2>3-of-5 Multi-USB Shamir Recovery Kit (<span id="kitOrgLabel">-</span>)</h2>
     <div class="sub"><strong>Recommended Organization Standard:</strong> Export all 5 independent <code>.fsmp-share</code> files onto 5 separate USB drives or trustees (e.g. Vault USB #1, Office USB #2, Partner/Legal USB #3-#5). Any <strong>3 of 5</strong> shares reconstruct full authority without needing any password.</div>
     <div id="shareButtonsGrid" class="share-grid"></div>
-    <button class="secondary" type="button" onclick="downloadAllShares()">Download All 5 USB Share Files (Staggered)</button>
+    <button id="btnDownloadAllShares" class="secondary" type="button">Download All 5 USB Share Files (Staggered)</button>
   </section>
 
   <section id="provisionCard" class="card full" style="display:none">
@@ -165,38 +165,41 @@ export const ORG_PORTAL_HTML = `<!doctype html>
       <div style="border:1px solid var(--border);border-radius:10px;padding:12px">
         <strong style="color:var(--ok);font-size:13px">Mode A — Collaborator Invite (.fsmp-invite)</strong>
         <div class="sub" style="margin-top:4px">Two-actor Zero-Knowledge onboarding: collaborator generates their own private keys on their device. Expires in 72h.</div>
-        <button type="button" onclick="createInvite()">Issue &amp; Download .fsmp-invite</button>
+        <button id="btnCreateInvite" type="button">Issue &amp; Download .fsmp-invite</button>
       </div>
       <div style="border:1px solid var(--border);border-radius:10px;padding:12px">
         <strong style="color:var(--accent);font-size:13px">Mode B — Pre-Configured Role Mailbox (.fsmpid)</strong>
         <div class="sub" style="margin-top:4px">Ready-to-run encrypted certificate (ideal for <code>info@</code>, <code>support@</code>, or dedicated Desktop/Docker bridges).</div>
         <label>Department Certificate Passphrase (min 16 chars)</label>
         <div class="pw-wrap">
-          <input id="pCertPass" type="password" minlength="16" placeholder="Strong passphrase for .fsmpid (min 16 chars)" oninput="checkPwPair('pCertPass','pCertPass2','pCertPassHint')" />
-          <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('pCertPass', this)" aria-label="Show passphrase"></button>
+          <input id="pCertPass" type="password" minlength="16" placeholder="Strong passphrase for .fsmpid (min 16 chars)" />
+          <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="pCertPass" aria-label="Show passphrase"></button>
         </div>
         <label>Confirm Department Certificate Passphrase</label>
         <div class="pw-wrap">
-          <input id="pCertPass2" type="password" minlength="16" placeholder="Re-enter Department Passphrase" oninput="checkPwPair('pCertPass','pCertPass2','pCertPassHint')" />
-          <button class="pw-eye" type="button" title="Show/Hide passphrase" onclick="togglePw('pCertPass2', this)" aria-label="Show passphrase"></button>
+          <input id="pCertPass2" type="password" minlength="16" placeholder="Re-enter Department Passphrase" />
+          <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="pCertPass2" aria-label="Show passphrase"></button>
         </div>
         <div id="pCertPassHint" class="pw-hint">Minimum 16 characters required.</div>
         <label>IMAP/SMTP Loopback Port Offset (optional: 0=1143/1025, 1=2143/2025, 2=3143/3025)</label>
         <input id="pPortOffset" type="number" value="2" min="0" max="50" />
-        <button class="secondary" type="button" onclick="createPreconfigured()">Issue &amp; Download .fsmpid + Docker Config</button>
+        <button id="btnCreatePreconfigured" class="secondary" type="button">Issue &amp; Download .fsmpid + Docker Config</button>
       </div>
     </div>
     <div class="row" style="margin-top:10px">
-      <div><button class="secondary" type="button" onclick="checkLedgerStatus()">Verify Handle Status on Ledger</button></div>
-      <div><button class="secondary" type="button" onclick="verifyDomainDns()">Verify DNS / .well-known Domain Anchor</button></div>
-      <div><button class="secondary" style="border-color:var(--danger);color:var(--danger)" type="button" onclick="revokeMailbox()">Revoke / Rotate Mailbox on Ledger</button></div>
+      <div><button id="btnCheckLedger" class="secondary" type="button">Verify Handle Status on Ledger</button></div>
+      <div><button id="btnVerifyDns" class="secondary" type="button">Verify DNS / .well-known Domain Anchor</button></div>
+      <div><button id="btnRevokeMailbox" class="secondary" style="border-color:var(--danger);color:var(--danger)" type="button">Revoke / Rotate Mailbox on Ledger</button></div>
     </div>
     <pre id="provisionOut" style="margin-top:12px">Waiting for action...</pre>
   </section>
 </main>
 
 <script src="/org/portal.js"></script>
-<script>
+</body>
+</html>`;
+
+const ORG_PORTAL_UI_JS = `(function () {
 let unlockedVault = null;
 let relayPowBits = 14;
 const loadedRecoveryShares = [null, null, null];
@@ -204,8 +207,6 @@ let downloadedShareFlags = [false, false, false, false, false];
 
 const EYE_OPEN_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
 const EYE_OFF_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
-
-document.querySelectorAll('.pw-eye').forEach((btn) => { btn.innerHTML = EYE_OPEN_SVG; });
 
 function togglePw(inputId, btn) {
   const inp = document.getElementById(inputId);
@@ -395,7 +396,7 @@ function renderShareKitButtons() {
     btn.type = 'button';
     btn.className = downloadedShareFlags[i] ? 'done-btn' : 'secondary';
     btn.textContent = downloadedShareFlags[i] ? \`Share #\${i + 1}/5 Downloaded\` : \`Download USB Share #\${i + 1} of 5\`;
-    btn.onclick = () => downloadSingleShare(i);
+    btn.addEventListener('click', () => downloadSingleShare(i));
     grid.appendChild(btn);
   }
 }
@@ -552,7 +553,41 @@ async function revokeMailbox() {
   }
 }
 
+document.querySelectorAll('.pw-eye').forEach((btn) => {
+  btn.innerHTML = EYE_OPEN_SVG;
+  btn.addEventListener('click', () => togglePw(btn.dataset.pwTarget, btn));
+});
+
+[
+  ['fPass', 'fPass2', 'fPassHint'],
+  ['rPass', 'rPass2', 'rPassHint'],
+  ['pCertPass', 'pCertPass2', 'pCertPassHint'],
+].forEach(([id1, id2, hintId]) => {
+  const handler = () => checkPwPair(id1, id2, hintId);
+  document.getElementById(id1)?.addEventListener('input', handler);
+  document.getElementById(id2)?.addEventListener('input', handler);
+});
+
+['uShareSlot1', 'uShareSlot2', 'uShareSlot3'].forEach((id, idx) => {
+  const el = document.getElementById(id);
+  el?.addEventListener('change', () => onRecoveryShareFile(idx, el));
+});
+
+[
+  ['btnFound', foundOrg],
+  ['btnUnlock', unlockVault],
+  ['btnRecover', recoverOrg],
+  ['btnDownloadAllShares', downloadAllShares],
+  ['btnCreateInvite', createInvite],
+  ['btnCreatePreconfigured', createPreconfigured],
+  ['btnCheckLedger', checkLedgerStatus],
+  ['btnVerifyDns', verifyDomainDns],
+  ['btnRevokeMailbox', revokeMailbox],
+].forEach(([id, fn]) => {
+  document.getElementById(id)?.addEventListener('click', fn);
+});
+
 initHealth();
-</script>
-</body>
-</html>`;
+})();`;
+
+export const ORG_PORTAL_BUNDLE_JS = `${ORG_PORTAL_CRYPTO_JS}\n;\n${ORG_PORTAL_UI_JS}`;

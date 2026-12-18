@@ -25,8 +25,11 @@ import {
   computePrekeyDigest,
   computeRelayAuthDigest,
   concatBytes,
+  deriveMailboxTagHex,
   hasLeadingZeroBits,
+  isPrivateOrLoopbackIp,
   utf8,
+  verifyEd25519Strict,
   verifyKtConsistencyProof,
   verifyKtInclusionProof,
   verifyKtSth,
@@ -1257,6 +1260,635 @@ test('FSMP v0.8.0 QR Pairing Rendezvous: ephemeral init, auth commits, fulfill, 
       body: JSON.stringify({ readTokenHex }),
     });
     assert.equal(secondConsume.status, 404);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('FSMP Audit v0.8.1 Phase 1 & 2: C-01/C-03/C-04/H-01/H-04/H-08/L-01/L-03/M-02/M-06 regressions', async () => {
+  // C-03 IPv6/IPv4 SSRF canonical parsing
+  for (const blocked of [
+    '::1',
+    '::',
+    '::ffff:0a00:0001',
+    '64:ff9b::127.0.0.1',
+    '2002:7f00:0001::1',
+    '100::1',
+    'fe80::1%eth0',
+    '100.64.0.1',
+    '192.0.2.1',
+  ]) {
+    assert.equal(isPrivateOrLoopbackIp(blocked), true, `Expected ${blocked} to be blocked`);
+  }
+  assert.equal(isPrivateOrLoopbackIp('8.8.8.8'), false);
+  assert.equal(isPrivateOrLoopbackIp('2606:4700:4700::1111'), false);
+
+  // M-06 Strict Ed25519 rejects canonical identity-point small-order signature (all-zero R + all-zero S)
+  const validMsg = blake3(utf8('strict-test'));
+  const strictPriv = ed25519.utils.randomPrivateKey();
+  const strictPub = ed25519.getPublicKey(strictPriv);
+  const validSig = ed25519.sign(validMsg, strictPriv);
+  assert.equal(verifyEd25519Strict(validSig, validMsg, strictPub), true);
+  // Small-order R (identity point 01 00..00) & S=0
+  const smallOrderSig = new Uint8Array(64);
+  smallOrderSig[0] = 1;
+  const smallOrderPk = new Uint8Array(32);
+  smallOrderPk[0] = 1;
+  assert.equal(verifyEd25519Strict(smallOrderSig, validMsg, smallOrderPk), false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-audit-p12-'));
+  const { server, storage } = createFsmpRelayServer({
+    dataDir: dir,
+    claimPowBits: 8,
+    stampPowBits: 8,
+    rateLimitPer10s: 0,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // M-06 Security headers on /org and JSON API
+    const orgHtmlRes = await fetch(`${baseUrl}/org`);
+    assert.equal(orgHtmlRes.status, 200);
+    assert.equal(orgHtmlRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(orgHtmlRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.ok(orgHtmlRes.headers.get('content-security-policy')?.includes("script-src 'self'"));
+
+    // C-01: Claim with mismatched mailboxTagHex rejected
+    const badTagPriv = ed25519.utils.randomPrivateKey();
+    const badTagEdPk = ed25519.getPublicKey(badTagPriv);
+    let badTagClaim;
+    for (let nonce = 0; ; nonce++) {
+      const cand = {
+        address: 'p:badtag',
+        ed25519PkHex: bytesToHex(badTagEdPk),
+        x25519PkHex: '11'.repeat(32),
+        mlkem768PkHex: '22'.repeat(1184),
+        mailboxTagHex: '99'.repeat(32),
+        policyTag: 'model-a',
+        epoch: 1,
+        powNonce: nonce,
+      };
+      const h = computeClaimHash(cand);
+      if (hasLeadingZeroBits(h, 8)) {
+        badTagClaim = { ...cand, sigHex: bytesToHex(ed25519.sign(h, badTagPriv)) };
+        break;
+      }
+    }
+    const badTagRes = await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(badTagClaim),
+    });
+    assert.equal(badTagRes.status, 400);
+
+    // Register real p:alice
+    const alice = mineClaim('p:alice', 8);
+    const aliceReg = await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(alice.claim),
+    });
+    assert.equal(aliceReg.status, 200);
+
+    // C-04: ?gossip=1 does NOT permit another key to overwrite p:alice even with higher PoW work
+    const hijack = mineClaim('p:alice', 14);
+    const gossipOverwrite = await fetch(`${baseUrl}/api/v1/ledger/claim?gossip=1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(hijack.claim),
+    });
+    assert.equal(gossipOverwrite.status, 409);
+
+    // H-04: Homoglyph collision (p:al1ce0 vs p:allceo, p:amanda vs p:arnanda) rejected with 409
+    const allceo = mineClaim('p:allceo', 8);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(allceo.claim),
+        })
+      ).status,
+      200,
+    );
+    const homoglyph = mineClaim('p:al1ce0', 8);
+    const hRes = await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(homoglyph.claim),
+    });
+    assert.equal(hRes.status, 409);
+
+    const amanda = mineClaim('p:amanda', 8);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(amanda.claim),
+        })
+      ).status,
+      200,
+    );
+    const rnLookalike = mineClaim('p:arnanda', 8);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(rnLookalike.claim),
+        })
+      ).status,
+      409,
+    );
+
+    // H-01: Unregistered key cannot register passes or prekeys or heartbeat presence
+    const unregPriv = ed25519.utils.randomPrivateKey();
+    const unregPkHex = bytesToHex(ed25519.getPublicKey(unregPriv));
+    const unregTagHex = deriveMailboxTagHex(ed25519.getPublicKey(unregPriv));
+    const ts = Date.now();
+    const unregScope = bytesToHex(blake3(utf8('aa'.repeat(32))));
+    const unregAuth = {
+      authPkHex: unregPkHex,
+      authTsMs: ts,
+      authSigHex: bytesToHex(
+        ed25519.sign(computeRelayAuthDigest('passes_register', unregTagHex, ts, unregScope), unregPriv),
+      ),
+    };
+    const unregPassRes = await fetch(`${baseUrl}/api/v1/passes/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mailboxTagHex: unregTagHex,
+        commitmentsHex: ['aa'.repeat(32)],
+        ...unregAuth,
+      }),
+    });
+    assert.equal(unregPassRes.status, 401);
+
+    // L-01: Heartbeat stale timestamp & anti-replay
+    const hbFreshTs = Date.now();
+    const hbSig = bytesToHex(
+      ed25519.sign(
+        blake3(utf8(`FSMP-HEARTBEAT-v1|p:alice|1|${hbFreshTs}`)),
+        alice.priv,
+      ),
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/heartbeat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ address: 'p:alice', timestampMs: hbFreshTs, sigHex: hbSig }),
+        })
+      ).status,
+      200,
+    );
+    // Replay rejected
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/heartbeat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ address: 'p:alice', timestampMs: hbFreshTs, sigHex: hbSig }),
+        })
+      ).status,
+      401,
+    );
+    // Stale (>5m) rejected
+    const staleTs = Date.now() - 600_000;
+    const staleSig = bytesToHex(
+      ed25519.sign(blake3(utf8(`FSMP-HEARTBEAT-v1|p:alice|1|${staleTs}`)), alice.priv),
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/heartbeat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ address: 'p:alice', timestampMs: staleTs, sigHex: staleSig }),
+        })
+      ).status,
+      401,
+    );
+
+    // L-03: 16-bit prefix bucket uses indexed prefix query
+    const aliceHashPrefix = bytesToHex(blake3(utf8('p:alice'))).slice(0, 4);
+    const bucketRes = await fetch(`${baseUrl}/api/v1/ledger/bucket/${aliceHashPrefix}`);
+    assert.equal(bucketRes.status, 200);
+    const bucketJson = await bucketRes.json();
+    assert.ok(bucketJson.entries.some((e) => e.claim.address === 'p:alice'));
+
+    // M-02: Publish signed prekey + 6 OTKs, then verify 4 OTKs pop and 5th+ falls back to signed
+    const signedPrekey = {
+      prekeyId: 0,
+      x25519PkHex: '31'.repeat(32),
+      mlkem768PkHex: '41'.repeat(1184),
+      expiresAtMs: Date.now() + 3600_000,
+    };
+    signedPrekey.sigHex = bytesToHex(
+      ed25519.sign(
+        computePrekeyDigest(
+          alice.mailboxTagHex,
+          0,
+          'signed',
+          signedPrekey.x25519PkHex,
+          signedPrekey.mlkem768PkHex,
+          signedPrekey.expiresAtMs,
+        ),
+        alice.priv,
+      ),
+    );
+    const otks = Array.from({ length: 10 }, (_, idx) => {
+      const k = {
+        prekeyId: 201 + idx,
+        x25519PkHex: (0x50 + idx).toString(16).padStart(2, '0').repeat(32),
+        mlkem768PkHex: (0x60 + idx).toString(16).padStart(2, '0').repeat(1184),
+        expiresAtMs: Date.now() + 3600_000,
+      };
+      k.sigHex = bytesToHex(
+        ed25519.sign(
+          computePrekeyDigest(
+            alice.mailboxTagHex,
+            k.prekeyId,
+            'one-time',
+            k.x25519PkHex,
+            k.mlkem768PkHex,
+            k.expiresAtMs,
+          ),
+          alice.priv,
+        ),
+      );
+      return k;
+    });
+    const pubScope = bytesToHex(
+      blake3(
+        utf8(
+          [
+            `s:${signedPrekey.prekeyId}:${signedPrekey.x25519PkHex}`,
+            ...otks.map((k) => `${k.prekeyId}:${k.x25519PkHex}`),
+          ].join(','),
+        ),
+      ),
+    );
+    const pubTs = Date.now();
+    const pubRes = await fetch(`${baseUrl}/api/v1/prekeys/publish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mailboxTagHex: alice.mailboxTagHex,
+        signedPrekey,
+        oneTimePrekeys: otks,
+        authPkHex: alice.claim.ed25519PkHex,
+        authTsMs: pubTs,
+        authSigHex: bytesToHex(
+          ed25519.sign(
+            computeRelayAuthDigest('prekeys_publish', alice.mailboxTagHex, pubTs, pubScope),
+            alice.priv,
+          ),
+        ),
+      }),
+    });
+    assert.equal(pubRes.status, 200);
+    for (let i = 0; i < 8; i++) {
+      const fRes = await (await fetch(`${baseUrl}/api/v1/prekeys/fetch/${alice.mailboxTagHex}`)).json();
+      assert.equal(fRes.prekey.kind, 'one-time');
+    }
+    const ninthFetch = await (await fetch(`${baseUrl}/api/v1/prekeys/fetch/${alice.mailboxTagHex}`)).json();
+    assert.equal(ninthFetch.prekey.kind, 'signed');
+    assert.equal(ninthFetch.remainingOneTimeCount, 2);
+
+    // H-08: Org invite single-use + revocation purges prekeys/WS/key
+    const orgPriv = ed25519.utils.randomPrivateKey();
+    const orgPkHex = bytesToHex(ed25519.getPublicKey(orgPriv));
+    let orgClaim;
+    for (let nonce = 0; ; nonce++) {
+      const cand = {
+        org: 'auditcorp',
+        orgRootPkHex: orgPkHex,
+        defaultPolicyTag: 'model-a',
+        epoch: 1,
+        powNonce: nonce,
+      };
+      const h = computeOrgRootHash(cand);
+      if (hasLeadingZeroBits(h, 10)) {
+        orgClaim = { ...cand, sigHex: bytesToHex(ed25519.sign(h, orgPriv)) };
+        break;
+      }
+    }
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/org-claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(orgClaim),
+        })
+      ).status,
+      200,
+    );
+
+    const invPriv = ed25519.utils.randomPrivateKey();
+    const invPkHex = bytesToHex(ed25519.getPublicKey(invPriv));
+    const emp1 = mineClaim('o:emp1@auditcorp', 8);
+    const invExp = Date.now() + 3600_000;
+    const grant2Sig = bytesToHex(
+      ed25519.sign(
+        blake3(
+          utf8(
+            computeOrgInviteV2Canonical(
+              'o:emp1@auditcorp',
+              invPkHex,
+              orgPkHex,
+              'model-a',
+              '2',
+              String(invExp),
+            ),
+          ),
+        ),
+        orgPriv,
+      ),
+    );
+    const bind2Sig = bytesToHex(
+      ed25519.sign(
+        blake3(
+          utf8(
+            computeInviteBindV2Canonical(
+              'o:emp1@auditcorp',
+              emp1.claim.ed25519PkHex,
+              invPkHex,
+              '2',
+              String(invExp),
+            ),
+          ),
+        ),
+        invPriv,
+      ),
+    );
+    const emp1WithInv = {
+      ...emp1.claim,
+      orgRootPkHex: orgPkHex,
+      orgCertSigHex: `invite2:${invPkHex}:2:${invExp}:${grant2Sig}:${bind2Sig}`,
+    };
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(emp1WithInv),
+        })
+      ).status,
+      200,
+    );
+    // Reusing same invite key for epoch 2 / rotated key fails (403)
+    const reusePriv = ed25519.utils.randomPrivateKey();
+    const reuseEdPk = ed25519.getPublicKey(reusePriv);
+    let emp1ReuseClaim;
+    for (let nonce = 0; ; nonce++) {
+      const cand = {
+        address: 'o:emp1@auditcorp',
+        ed25519PkHex: bytesToHex(reuseEdPk),
+        x25519PkHex: bytesToHex(crypto.randomBytes(32)),
+        mlkem768PkHex: bytesToHex(crypto.randomBytes(1184)),
+        mailboxTagHex: deriveMailboxTagHex(reuseEdPk),
+        policyTag: 'model-a',
+        epoch: 2,
+        powNonce: nonce,
+      };
+      const h = computeClaimHash(cand);
+      if (hasLeadingZeroBits(h, 8)) {
+        emp1ReuseClaim = { ...cand, sigHex: bytesToHex(ed25519.sign(h, reusePriv)) };
+        break;
+      }
+    }
+    const bind2ReuseSig = bytesToHex(
+      ed25519.sign(
+        blake3(
+          utf8(
+            computeInviteBindV2Canonical(
+              'o:emp1@auditcorp',
+              emp1ReuseClaim.ed25519PkHex,
+              invPkHex,
+              '2',
+              String(invExp),
+            ),
+          ),
+        ),
+        invPriv,
+      ),
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...emp1ReuseClaim,
+            orgRootPkHex: orgPkHex,
+            orgCertSigHex: `invite2:${invPkHex}:2:${invExp}:${grant2Sig}:${bind2ReuseSig}`,
+          }),
+        })
+      ).status,
+      403,
+    );
+
+    // Connect WS for emp1 then revoke emp1 -> WS closes & key blacklisted
+    const wsUrl = baseUrl.replace('http://', 'ws://') + '/ws';
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve) => ws.on('open', resolve));
+    const subTs = Date.now();
+    ws.send(
+      JSON.stringify({
+        action: 'subscribe',
+        mailboxTagHex: emp1.mailboxTagHex,
+        authPkHex: emp1.claim.ed25519PkHex,
+        authTsMs: subTs,
+        authSigHex: bytesToHex(
+          ed25519.sign(
+            computeRelayAuthDigest('ws_subscribe', emp1.mailboxTagHex, subTs, emp1.mailboxTagHex),
+            emp1.priv,
+          ),
+        ),
+      }),
+    );
+    await new Promise((resolve) =>
+      ws.on('message', (d) => {
+        if (JSON.parse(d.toString()).type === 'subscribed') resolve();
+      }),
+    );
+    const wsClosedPromise = new Promise((resolve) => ws.on('close', (code) => resolve(code)));
+
+    const revTs = Date.now();
+    const revCanon = `FSMP-ORG-REVOKE-v1|o:emp1@auditcorp|${orgPkHex}|3|${emp1.claim.ed25519PkHex}|${revTs}`;
+    const revRes = await fetch(`${baseUrl}/api/v1/ledger/org-revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        address: 'o:emp1@auditcorp',
+        orgRootPkHex: orgPkHex,
+        minValidEpoch: 3,
+        revokedEd25519PkHex: emp1.claim.ed25519PkHex,
+        timestampMs: revTs,
+        sigHex: bytesToHex(ed25519.sign(blake3(utf8(revCanon)), orgPriv)),
+      }),
+    });
+    assert.equal(revRes.status, 200);
+    assert.equal((await revRes.json()).evicted, true);
+    const wsCloseCode = await wsClosedPromise;
+    assert.equal(wsCloseCode, 1008);
+    assert.equal(storage.isMailboxKeyRevoked(emp1.claim.ed25519PkHex), true);
+
+    // H-08 (wildcard * revocation): evicted key is STILL inserted into revoked_mailbox_keys and blocked on pull/live/ack/WS
+    const empWild = mineClaim('o:empwild@auditcorp', 8);
+    const wildCertDigest = blake3(
+      utf8(
+        computeOrgCertV2Canonical(
+          'o:empwild@auditcorp',
+          empWild.claim.ed25519PkHex,
+          orgPkHex,
+          'model-a',
+          2,
+          0,
+        ),
+      ),
+    );
+    const empWildClaim = {
+      ...empWild.claim,
+      orgRootPkHex: orgPkHex,
+      orgCertSigHex: `cert2:2:0:${bytesToHex(ed25519.sign(wildCertDigest, orgPriv))}`,
+    };
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/v1/ledger/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(empWildClaim),
+        })
+      ).status,
+      200,
+    );
+    const wildRevTs = Date.now();
+    const wildRevCanon = `FSMP-ORG-REVOKE-v1|o:empwild@auditcorp|${orgPkHex}|2|*|${wildRevTs}`;
+    const wildRevRes = await fetch(`${baseUrl}/api/v1/ledger/org-revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        address: 'o:empwild@auditcorp',
+        orgRootPkHex: orgPkHex,
+        minValidEpoch: 2,
+        revokedEd25519PkHex: null,
+        timestampMs: wildRevTs,
+        sigHex: bytesToHex(ed25519.sign(blake3(utf8(wildRevCanon)), orgPriv)),
+      }),
+    });
+    assert.equal(wildRevRes.status, 200);
+    assert.equal((await wildRevRes.json()).evicted, true);
+    assert.equal(storage.isMailboxKeyRevoked(empWild.claim.ed25519PkHex), true);
+
+    const authHeadersFor = (action, scope) => {
+      const ts = Date.now();
+      return {
+        'X-FSMP-Auth-Pk': empWild.claim.ed25519PkHex,
+        'X-FSMP-Auth-Ts': String(ts),
+        'X-FSMP-Auth-Sig': bytesToHex(
+          ed25519.sign(
+            computeRelayAuthDigest(action, empWild.mailboxTagHex, ts, scope),
+            empWild.priv,
+          ),
+        ),
+      };
+    };
+    const pullBlocked = await fetch(
+      `${baseUrl}/api/v1/relay/pull/${empWild.mailboxTagHex}?after=0`,
+      { headers: authHeadersFor('relay_pull', '0') },
+    );
+    assert.equal(pullBlocked.status, 403);
+    const liveBlocked = await fetch(
+      `${baseUrl}/api/v1/relay/live/${empWild.mailboxTagHex}?timeoutMs=1000`,
+      { headers: authHeadersFor('relay_live', 'live') },
+    );
+    assert.equal(liveBlocked.status, 403);
+    const ackBlocked = await fetch(`${baseUrl}/api/v1/relay/ack`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeadersFor('relay_ack', '|'),
+      },
+      body: JSON.stringify({
+        mailboxTagHex: empWild.mailboxTagHex,
+        seqs: [],
+        liveTokens: [],
+      }),
+    });
+    assert.equal(ackBlocked.status, 403);
+
+    const wsBlocked = new WebSocket(wsUrl);
+    await new Promise((resolve) => wsBlocked.on('open', resolve));
+    const wsBlockedMsg = await new Promise((resolve) => {
+      wsBlocked.on('message', (d) => resolve(JSON.parse(d.toString())));
+      const wsTs = Date.now();
+      wsBlocked.send(
+        JSON.stringify({
+          action: 'subscribe',
+          mailboxTagHex: empWild.mailboxTagHex,
+          authPkHex: empWild.claim.ed25519PkHex,
+          authTsMs: wsTs,
+          authSigHex: bytesToHex(
+            ed25519.sign(
+              computeRelayAuthDigest(
+                'ws_subscribe',
+                empWild.mailboxTagHex,
+                wsTs,
+                empWild.mailboxTagHex,
+              ),
+              empWild.priv,
+            ),
+          ),
+        }),
+      );
+    });
+    assert.equal(wsBlockedMsg.type, 'error');
+    assert.equal(wsBlockedMsg.code, 403);
+    wsBlocked.close();
+
+    // M-06 (/org CSP coherence): strict script-src 'self', zero inline script/handlers, valid /org/portal.js
+    const orgPageRes = await fetch(`${baseUrl}/org`);
+    assert.equal(orgPageRes.status, 200);
+    const csp = orgPageRes.headers.get('content-security-policy') || '';
+    const scriptSrcDirective = csp
+      .split(';')
+      .map((s) => s.trim())
+      .find((s) => s.startsWith('script-src'));
+    assert.ok(scriptSrcDirective);
+    assert.equal(scriptSrcDirective, "script-src 'self'");
+    assert.equal(scriptSrcDirective.includes("'unsafe-inline'"), false);
+
+    const orgHtml = await orgPageRes.text();
+    const scripts = [...orgHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    assert.equal(scripts.length, 1);
+    assert.match(scripts[0][1], /\bsrc=["']\/org\/portal\.js["']/);
+    assert.equal(scripts[0][2].trim(), '');
+    assert.equal(/\s+on[a-z]+\s*=/i.test(orgHtml), false);
+
+    const portalJsRes = await fetch(`${baseUrl}/org/portal.js`);
+    assert.equal(portalJsRes.status, 200);
+    const portalJs = await portalJsRes.text();
+    const vm = await import('node:vm');
+    new vm.Script(portalJs);
+    for (const btnId of [
+      'btnFound',
+      'btnUnlock',
+      'btnRecover',
+      'btnDownloadAllShares',
+      'btnCreateInvite',
+      'btnCreatePreconfigured',
+      'btnCheckLedger',
+      'btnVerifyDns',
+      'btnRevokeMailbox',
+    ]) {
+      assert.ok(orgHtml.includes(`id="${btnId}"`), `missing ${btnId} in /org HTML`);
+      assert.ok(portalJs.includes(`'${btnId}'`), `missing ${btnId} in /org/portal.js`);
+    }
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });

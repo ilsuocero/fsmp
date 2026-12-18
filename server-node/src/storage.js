@@ -41,6 +41,9 @@ export class RelayStorage {
           : (process.env.FSMP_MAX_POW_FRAMES_PER_MAILBOX ?? 256)),
     );
     this.maxPassesPerMailbox = Number(options.maxPassesPerMailbox ?? 2048);
+    this.maxTotalPasses = Number(
+      options.maxTotalPasses ?? process.env.FSMP_MAX_TOTAL_PASSES ?? 200_000,
+    );
     this.maxTotalFrames = Number(
       options.maxTotalFrames ?? process.env.FSMP_MAX_TOTAL_FRAMES ?? 50_000,
     );
@@ -147,6 +150,21 @@ export class RelayStorage {
         PRIMARY KEY (mailbox_tag_hex, prekey_id)
       );
       CREATE INDEX IF NOT EXISTS idx_prekeys_tag_kind ON prekeys(mailbox_tag_hex, kind, expires_at_ms);
+      CREATE INDEX IF NOT EXISTS idx_passes_evict ON passes(spent DESC, registered_at_ms ASC);
+
+      CREATE TABLE IF NOT EXISTS consumed_invites (
+        invite_pk_hex TEXT PRIMARY KEY,
+        org TEXT NOT NULL,
+        address TEXT NOT NULL,
+        consumed_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS revoked_mailbox_keys (
+        ed25519_pk_hex TEXT PRIMARY KEY,
+        address TEXT NOT NULL,
+        org TEXT NOT NULL,
+        revoked_at_ms INTEGER NOT NULL
+      );
     `);
 
     this.#ensureColumn('claims', 'skeleton_key', "TEXT NOT NULL DEFAULT ''");
@@ -199,26 +217,42 @@ export class RelayStorage {
   }
 
   #backfillSkeletons() {
-    const claimRows = this.db
-      .prepare(`SELECT address, skeleton_key FROM claims WHERE skeleton_key = ''`)
-      .all();
+    const claimRows = this.db.prepare(`SELECT address, skeleton_key FROM claims`).all();
     if (claimRows.length > 0) {
-      const upd = this.db.prepare(`UPDATE claims SET skeleton_key = ? WHERE address = ?`);
-      for (const r of claimRows) {
-        try {
-          upd.run(confusableAddressSkeleton(r.address), r.address);
-        } catch {}
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const upd = this.db.prepare(`UPDATE claims SET skeleton_key = ? WHERE address = ?`);
+        for (const r of claimRows) {
+          try {
+            const nextSkel = confusableAddressSkeleton(r.address);
+            if (nextSkel !== r.skeleton_key) {
+              upd.run(nextSkel, r.address);
+            }
+          } catch {}
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
       }
     }
-    const orgRows = this.db
-      .prepare(`SELECT org, skeleton_key FROM orgs WHERE skeleton_key = ''`)
-      .all();
+    const orgRows = this.db.prepare(`SELECT org, skeleton_key FROM orgs`).all();
     if (orgRows.length > 0) {
-      const upd = this.db.prepare(`UPDATE orgs SET skeleton_key = ? WHERE org = ?`);
-      for (const r of orgRows) {
-        try {
-          upd.run(confusableOrgSkeleton(r.org), r.org);
-        } catch {}
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const upd = this.db.prepare(`UPDATE orgs SET skeleton_key = ? WHERE org = ?`);
+        for (const r of orgRows) {
+          try {
+            const nextSkel = confusableOrgSkeleton(r.org);
+            if (nextSkel !== r.skeleton_key) {
+              upd.run(nextSkel, r.org);
+            }
+          } catch {}
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
       }
     }
   }
@@ -264,6 +298,7 @@ export class RelayStorage {
       for (const e of preEntries) {
         this.appendKtEntry(e);
       }
+      this.cachedKtRootHex = bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, this.ktLeaves.length));
       return;
     }
 
@@ -281,6 +316,7 @@ export class RelayStorage {
       this.ktLeaves.push(hexToBytes(r.leaf_hash_hex));
       this.ktLatestBySubject.set(r.subject, idx);
     }
+    this.cachedKtRootHex = bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, this.ktLeaves.length));
   }
 
   #migrateLegacyStateJson() {
@@ -408,6 +444,54 @@ export class RelayStorage {
     return rows.map((r) => JSON.parse(r.record_json));
   }
 
+  getClaimsByAddressHashPrefix(prefixHex, nowMs = Date.now()) {
+    const prefix = String(prefixHex || '').toLowerCase();
+    if (!/^[0-9a-f]{1,8}$/.test(prefix)) return [];
+    const lastCharCode = prefix.charCodeAt(prefix.length - 1);
+    const upperBound = prefix.slice(0, -1) + String.fromCharCode(lastCharCode + 1);
+    const rows = this.db
+      .prepare(
+        `SELECT record_json FROM claims
+         WHERE address_hash_hex >= ? AND address_hash_hex < ? AND expires_at_ms > ?`,
+      )
+      .all(prefix, upperBound, nowMs);
+    return rows.map((r) => JSON.parse(r.record_json));
+  }
+
+  isInviteConsumed(invitePkHex) {
+    const pk = String(invitePkHex || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pk)) return false;
+    return !!this.db.prepare(`SELECT 1 FROM consumed_invites WHERE invite_pk_hex = ?`).get(pk);
+  }
+
+  markInviteConsumed(invitePkHex, org, address, consumedAtMs = Date.now()) {
+    const pk = String(invitePkHex || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pk)) return;
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO consumed_invites (invite_pk_hex, org, address, consumed_at_ms)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(pk, org.toLowerCase(), address.toLowerCase(), consumedAtMs);
+  }
+
+  isMailboxKeyRevoked(ed25519PkHex) {
+    const pk = String(ed25519PkHex || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pk)) return false;
+    return !!this.db.prepare(`SELECT 1 FROM revoked_mailbox_keys WHERE ed25519_pk_hex = ?`).get(pk);
+  }
+
+  markMailboxKeyRevoked(ed25519PkHex, address, org, revokedAtMs = Date.now()) {
+    const pk = String(ed25519PkHex || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pk)) return;
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO revoked_mailbox_keys (ed25519_pk_hex, address, org, revoked_at_ms)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(pk, address.toLowerCase(), org.toLowerCase(), revokedAtMs);
+  }
+
   putClaim(record) {
     const skel = confusableAddressSkeleton(record.claim.address);
     this.db
@@ -439,18 +523,54 @@ export class RelayStorage {
 
   deleteOrgClaimsByOrg(org, rootPkToEvict = null) {
     const suffix = `@${org.toLowerCase()}`;
+    const suffixLen = suffix.length;
     const rows = this.db
-      .prepare(`SELECT address, record_json FROM claims WHERE address LIKE ?`)
-      .all(`o:%${suffix}`);
-    let removed = 0;
-    for (const r of rows) {
-      const rec = JSON.parse(r.record_json);
-      if (!rootPkToEvict || rec.claim.orgRootPkHex === rootPkToEvict) {
-        this.db.prepare(`DELETE FROM claims WHERE address = ?`).run(r.address);
-        removed++;
+      .prepare(
+        `SELECT address, record_json FROM claims
+         WHERE SUBSTR(address, 1, 2) = 'o:'
+           AND LENGTH(address) > ?
+           AND SUBSTR(address, -?) = ?`,
+      )
+      .all(2 + suffixLen, suffixLen, suffix);
+    const evictedClaims = [];
+    const nowMs = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const delClaim = this.db.prepare(`DELETE FROM claims WHERE address = ?`);
+      const markRevokedKey = this.db.prepare(
+        `INSERT OR REPLACE INTO revoked_mailbox_keys (ed25519_pk_hex, address, org, revoked_at_ms)
+         VALUES (?, ?, ?, ?)`,
+      );
+      const countByTag = this.db.prepare(
+        `SELECT COUNT(*) AS cnt FROM claims WHERE mailbox_tag_hex = ?`,
+      );
+      const delPrekeys = this.db.prepare(`DELETE FROM prekeys WHERE mailbox_tag_hex = ?`);
+      const delPasses = this.db.prepare(`DELETE FROM passes WHERE mailbox_tag_hex = ?`);
+      for (const r of rows) {
+        const rec = JSON.parse(r.record_json);
+        if (!rootPkToEvict || rec.claim.orgRootPkHex === rootPkToEvict) {
+          delClaim.run(r.address);
+          const tagHex = rec.claim.mailboxTagHex.toLowerCase();
+          const pkHex = rec.claim.ed25519PkHex.toLowerCase();
+          markRevokedKey.run(pkHex, r.address.toLowerCase(), org.toLowerCase(), nowMs);
+          evictedClaims.push({
+            address: r.address,
+            mailboxTagHex: tagHex,
+            ed25519PkHex: pkHex,
+          });
+          const { cnt } = countByTag.get(tagHex);
+          if (cnt === 0) {
+            delPrekeys.run(tagHex);
+            delPasses.run(tagHex);
+          }
+        }
       }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
-    return removed;
+    return { removed: evictedClaims.length, evictedClaims };
   }
 
   getOrgs() {
@@ -505,6 +625,7 @@ export class RelayStorage {
     const addr = revRecord.address.toLowerCase();
     const existingClaim = this.getClaim(addr);
     let evicted = false;
+    let evictedClaim = null;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db
@@ -520,6 +641,19 @@ export class RelayStorage {
           JSON.stringify(revRecord),
           revRecord.timestampMs,
         );
+      if (revRecord.revokedEd25519PkHex) {
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO revoked_mailbox_keys (ed25519_pk_hex, address, org, revoked_at_ms)
+             VALUES (?, ?, ?, ?)`,
+          )
+          .run(
+            revRecord.revokedEd25519PkHex.toLowerCase(),
+            addr,
+            revRecord.org.toLowerCase(),
+            revRecord.timestampMs,
+          );
+      }
       if (existingClaim) {
         const epMatch = existingClaim.claim.epoch < revRecord.minValidEpoch;
         const pkMatch =
@@ -528,7 +662,27 @@ export class RelayStorage {
             revRecord.revokedEd25519PkHex.toLowerCase();
         if (epMatch || pkMatch) {
           this.db.prepare(`DELETE FROM claims WHERE address = ?`).run(addr);
+          const tagHex = existingClaim.claim.mailboxTagHex.toLowerCase();
+          const evictedPkHex = existingClaim.claim.ed25519PkHex.toLowerCase();
+          this.db
+            .prepare(
+              `INSERT OR REPLACE INTO revoked_mailbox_keys (ed25519_pk_hex, address, org, revoked_at_ms)
+               VALUES (?, ?, ?, ?)`,
+            )
+            .run(evictedPkHex, addr, revRecord.org.toLowerCase(), revRecord.timestampMs);
           evicted = true;
+          evictedClaim = {
+            address: addr,
+            mailboxTagHex: tagHex,
+            ed25519PkHex: evictedPkHex,
+          };
+          const { cnt } = this.db
+            .prepare(`SELECT COUNT(*) AS cnt FROM claims WHERE mailbox_tag_hex = ?`)
+            .get(tagHex);
+          if (cnt === 0) {
+            this.db.prepare(`DELETE FROM prekeys WHERE mailbox_tag_hex = ?`).run(tagHex);
+            this.db.prepare(`DELETE FROM passes WHERE mailbox_tag_hex = ?`).run(tagHex);
+          }
         }
       }
       this.db.exec('COMMIT');
@@ -536,7 +690,7 @@ export class RelayStorage {
       this.db.exec('ROLLBACK');
       throw err;
     }
-    return evicted;
+    return { evicted, evictedClaim };
   }
 
   appendKtEntry(entry) {
@@ -568,12 +722,13 @@ export class RelayStorage {
     this.ktEntries.push(normalized);
     this.ktLeaves.push(leafHash);
     this.ktLatestBySubject.set(normalized.subject, idx);
+    this.cachedKtRootHex = bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, this.ktLeaves.length));
     return { leafIndex: idx, treeSize: this.ktEntries.length, leafHashHex };
   }
 
   getKtSth(timestampMs = Date.now()) {
     const treeSize = this.ktLeaves.length;
-    const rootHex = bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, treeSize));
+    const rootHex = this.cachedKtRootHex || bytesToHex(computeKtTreeRoot(this.ktLeaves, 0, treeSize));
     return signKtSth(treeSize, rootHex, timestampMs, this.ktPrivKey, this.ktPkHex);
   }
 
@@ -675,8 +830,9 @@ export class RelayStorage {
     }
   }
 
-  fetchPrekeyBundle(mailboxTagHex, nowMs = Date.now()) {
+  fetchPrekeyBundle(mailboxTagHex, nowMs = Date.now(), options = {}) {
     const tag = mailboxTagHex.toLowerCase();
+    const allowOneTimePop = options.allowOneTimePop !== false;
     const mapRow = (r) =>
       r
         ? {
@@ -692,18 +848,21 @@ export class RelayStorage {
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const otkRow = this.db
-        .prepare(
-          `SELECT prekey_id, kind, x25519_pk_hex, mlkem768_pk_hex, created_at_ms, expires_at_ms, sig_hex
-           FROM prekeys
-           WHERE mailbox_tag_hex = ? AND kind = 'one-time' AND expires_at_ms > ?
-           ORDER BY prekey_id ASC LIMIT 1`,
-        )
-        .get(tag, nowMs);
-      if (otkRow) {
-        this.db
-          .prepare(`DELETE FROM prekeys WHERE mailbox_tag_hex = ? AND prekey_id = ?`)
-          .run(tag, otkRow.prekey_id);
+      let otkRow = null;
+      if (allowOneTimePop) {
+        otkRow = this.db
+          .prepare(
+            `SELECT prekey_id, kind, x25519_pk_hex, mlkem768_pk_hex, created_at_ms, expires_at_ms, sig_hex
+             FROM prekeys
+             WHERE mailbox_tag_hex = ? AND kind = 'one-time' AND expires_at_ms > ?
+             ORDER BY prekey_id ASC LIMIT 1`,
+          )
+          .get(tag, nowMs);
+        if (otkRow) {
+          this.db
+            .prepare(`DELETE FROM prekeys WHERE mailbox_tag_hex = ? AND prekey_id = ?`)
+            .run(tag, otkRow.prekey_id);
+        }
       }
       const signedRow = this.db
         .prepare(
@@ -757,6 +916,19 @@ export class RelayStorage {
              )`,
           )
           .run(tag, tag, overflow);
+      }
+      const { totalCnt } = this.db.prepare(`SELECT COUNT(*) AS totalCnt FROM passes`).get();
+      if (totalCnt > this.maxTotalPasses) {
+        const globalOverflow = totalCnt - this.maxTotalPasses;
+        this.db
+          .prepare(
+            `DELETE FROM passes WHERE rowid IN (
+               SELECT rowid FROM passes
+               ORDER BY spent DESC, registered_at_ms ASC
+               LIMIT ?
+             )`,
+          )
+          .run(globalOverflow);
       }
       this.db.exec('COMMIT');
     } catch (err) {
