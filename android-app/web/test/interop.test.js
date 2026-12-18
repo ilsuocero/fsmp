@@ -176,15 +176,15 @@ test('Android Core Unit: v0.9 .fsmp domains, IETF X-Wing PQ, FSMP02 frames, 2-DH
   const orgRootSeedHex = '33'.repeat(32);
   const escPol = deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, 3, 5);
   assert.ok(escPol.policyTag.startsWith('model-b:3-of-5:'));
-  const vault = { domain: 'unitcorp-aaaa', org: 'unitcorp-aaaa', relayUrl: 'https://fsmp.invalid', orgRootSeedHex, defaultPolicyTag: escPol.policyTag };
+  const vault = { domain: 'unitcorp.example', org: 'unitcorp.example', relayUrl: 'https://fsmp.invalid', orgRootSeedHex, defaultPolicyTag: escPol.policyTag };
   const inv2 = issueCollaboratorInvite(vault, 'carol', { maxEpoch: 2 });
   assert.equal(inv2.format, 'fsmp-org-invite-v2');
-  assert.equal(inv2.address, 'carol@unitcorp-aaaa.fsmp');
+  assert.equal(inv2.address, 'carol@unitcorp.example.fsmp');
   const red2 = redeemCollaboratorInvite(inv2);
   assert.ok(red2.fsmpOrgCert.includes(':invite2:'));
   const pre2 = issuePreconfiguredMailbox(vault, 'dave', { claimEpoch: 2, policyMode: 'model-b' });
   assert.ok(pre2.fsmpOrgCert.includes(':cert2:2:'));
-  assert.equal(pre2.bridgeEmail, 'dave@unitcorp-aaaa.fsmp');
+  assert.equal(pre2.bridgeEmail, 'dave@unitcorp.example.fsmp');
 
   // Audit v0.8.1 Phase 3: M-01 Model B AAD tamper, M-05 Shamir validation, H-04 homoglyphs, C-01 tag mismatch
   const escrowFrame = sealEnvelopeFrame({

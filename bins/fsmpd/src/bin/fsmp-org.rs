@@ -1,7 +1,7 @@
 use ed25519_dalek::SigningKey;
 use fsmp_identity::{
-    derive_sovereign_domain, sign_org_delegation_cert_v2, DomainMailboxRevocation, DomainMode,
-    DomainRootClaim, FsmpAddress,
+    sign_domain_dns_proof, sign_org_delegation_cert_v2, DomainMailboxRevocation, DomainMode,
+    DomainRootClaim, FsmpAddress, FsmpDomain,
 };
 use fsmp_recovery::{split_secret, VerifiableShare};
 use fsmp_wire::{derive_org_escrow_xwing, derive_org_model_b_policy};
@@ -76,7 +76,8 @@ fn print_usage() {
     eprintln!(
         "FSMP Organizational Domain Authority Tool (v0.9.0)\n\
          Usage:\n  \
-           fsmp-org init --org <base-or-fqdn> --relay <url> --vault <path.json> [--pow-bits 16] [--policy model-a|model-b] [--origin-relay-pk <64hex>]\n  \
+           fsmp-org init --org <fqdn> --relay <url> --vault <path.json> [--pow-bits 16] [--policy model-a|model-b] [--origin-relay-pk <64hex>]\n  \
+           fsmp-org verify-dns --vault <path.json>\n  \
            fsmp-org issue --vault <path.json> --handle <handle> [--policy model-a] [--max-epoch 1] [--valid-days 365] [--mailbox-pubkey-hex <64hex>] [--out <mailbox.json>]\n  \
            fsmp-org revoke --vault <path.json> --handle <handle> --min-epoch <n> [--revoked-pubkey-hex <64hex>]"
     );
@@ -92,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match args[1].as_str() {
         "init" => cmd_init(&args[2..]).await?,
+        "verify-dns" => cmd_verify_dns(&args[2..]).await?,
         "issue" => cmd_issue(&args[2..])?,
         "revoke" => cmd_revoke(&args[2..]).await?,
         _ => {
@@ -146,11 +148,19 @@ async fn cmd_init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let root_sk = SigningKey::from_bytes(&derive_key(b"FSMP-ORG-ROOT-SK-v1", &seed));
     let domain_pk_bytes = root_sk.verifying_key().to_bytes();
-    let domain = if raw_dom.contains('.') {
-        raw_dom.clone()
-    } else {
-        derive_sovereign_domain(&raw_dom, &domain_pk_bytes)?
-    };
+    let parsed_dom = FsmpDomain::parse(&raw_dom)?;
+    if !parsed_dom.is_dns_anchored() {
+        return Err(
+            "organizational domains (mode=org) MUST use an official DNS domain FQDN (e.g. company.it or acme.example)".into(),
+        );
+    }
+    let domain = parsed_dom.as_str();
+    let dns_sig_hex = sign_domain_dns_proof(&root_sk, &domain, DomainMode::Org)?;
+    let dns_txt_host = format!("_fsmp.{domain}");
+    let dns_txt_value = format!(
+        "v=fsmp1; domain={domain}; mode=org; pk={}; sig={dns_sig_hex}",
+        hex::encode(domain_pk_bytes)
+    );
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -184,6 +194,16 @@ async fn cmd_init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("relay rejected domain-claim ({status}): {body_text}").into());
     }
 
+    let dns_verify_resp = client
+        .post(format!("{relay}/api/v1/cds/domain-verify-dns"))
+        .json(&serde_json::json!({ "domain": domain }))
+        .send()
+        .await;
+    let dns_verified = dns_verify_resp
+        .as_ref()
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+
     let vault = OrgRootVault {
         domain: domain.clone(),
         relay_url: relay.clone(),
@@ -199,13 +219,40 @@ async fn cmd_init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "status": "registered",
+            "status": if dns_verified { "active" } else { "pending-dns" },
+            "anchorTier": if dns_verified { "dns-verified" } else { "pending-dns" },
             "domain": domain,
             "domainPkHex": vault.domain_pk_hex,
             "relayUrl": relay,
             "vaultPath": vault_path.display().to_string(),
+            "dnsTxtHost": dns_txt_host,
+            "dnsTxtValue": dns_txt_value,
         }))?
     );
+    Ok(())
+}
+
+async fn cmd_verify_dns(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let vault_path = PathBuf::from(get_arg(args, "--vault").ok_or("missing --vault")?);
+    let raw = std::fs::read(&vault_path)?;
+    let vault: OrgRootVault = serde_json::from_slice(&raw)?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let resp = client
+        .post(format!(
+            "{}/api/v1/cds/domain-verify-dns",
+            vault.relay_url.trim_end_matches('/')
+        ))
+        .json(&serde_json::json!({ "domain": vault.domain }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("DNS TXT verification failed ({status}): {body_text}").into());
+    }
+    println!("{body_text}");
     Ok(())
 }
 

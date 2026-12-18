@@ -163,6 +163,14 @@ fn build_prepared_mime_with_resolver(
             sanitize_header_val(&receipt.sig_hex)
         ));
     }
+    let sender_class_hdr = match FsmpAddress::parse(&msg.from) {
+        Ok(addr) => format!(
+            "{}; domain={}",
+            addr.sender_class_label(),
+            sanitize_header_val(&addr.domain_str())
+        ),
+        Err(_) => "unknown".to_string(),
+    };
     hdr.push_str(&format!(
         "From: {from_bridge}\r\n\
 To: {to_bridge}\r\n\
@@ -171,6 +179,7 @@ Date: {}\r\n\
 Message-ID: <{}@fsmp>\r\n\
 MIME-Version: 1.0\r\n\
 X-FSMP-Sender: {}\r\n\
+X-FSMP-Sender-Class: {sender_class_hdr}\r\n\
 X-FSMP-Auth: {auth_hdr}\r\n",
         sanitize_header_val(&msg.subject),
         sanitize_header_val(&msg.sent_at_utc),
@@ -1064,7 +1073,7 @@ mod tests {
             msg_id: "msg-0123456789abcdef0123".to_string(),
             thread_id: "thr-1".to_string(),
             from: "alice@celeste-k4m2.fsmp".to_string(),
-            to: "bob@acme-dc73.fsmp".to_string(),
+            to: "bob@acme.example.fsmp".to_string(),
             subject: "With Attachment".to_string(),
             body_markdown: "Hello Bob!".to_string(),
             sent_at_utc: "2026-12-16T09:00:00Z".to_string(),
@@ -1101,6 +1110,14 @@ mod tests {
         let full_str = String::from_utf8_lossy(&pm.full_rfc5322);
         assert!(full_str.contains("multipart/mixed"));
         assert!(full_str.contains("filename=\"report.pdf\""));
+        assert!(full_str.contains("X-FSMP-Sender-Class: personal-open; domain=celeste-k4m2\r\n"));
+
+        let mut org_msg = msg.clone();
+        org_msg.from = "bob@acme.example.fsmp".to_string();
+        org_msg.to = "alice@celeste-k4m2.fsmp".to_string();
+        let org_pm = build_prepared_mime_with_resolver(&org_msg, vec![pdf_bytes.clone()]);
+        let org_raw = String::from_utf8_lossy(&org_pm.full_rfc5322);
+        assert!(org_raw.contains("X-FSMP-Sender-Class: org-dns-verified; domain=acme.example\r\n"));
 
         let compact_b64: Vec<u8> = pm.parts[1]
             .body
@@ -1122,8 +1139,8 @@ mod tests {
             ))
         );
         assert_eq!(
-            extract_login_credentials("\"bob@acme-dc73.fsmp\" pass123"),
-            Some(("bob@acme-dc73.fsmp".to_string(), "pass123".to_string()))
+            extract_login_credentials("\"bob@acme.example.fsmp\" pass123"),
+            Some(("bob@acme.example.fsmp".to_string(), "pass123".to_string()))
         );
         let plain_b64 = B64.encode(b"\0alice.smith@celeste-k4m2.fsmp\0strong-pass");
         assert_eq!(
@@ -1141,7 +1158,7 @@ mod tests {
             msg_id: "à-🔥".to_string(),
             thread_id: "thr-1".to_string(),
             from: "alice@celeste-k4m2.fsmp".to_string(),
-            to: "bob@acme-dc73.fsmp".to_string(),
+            to: "bob@acme.example.fsmp".to_string(),
             subject: "Sub\r\nBcc: evil@attacker".to_string(),
             body_markdown: "Hi".to_string(),
             sent_at_utc: "2026-12-18T00:00:00Z\r\nX-Injected: yes".to_string(),

@@ -314,6 +314,18 @@ function escapeHtml(s) {
   })[c]);
 }
 
+function senderClassBadge(addr) {
+  const s = String(addr || '').trim().toLowerCase().replace(/^<|>$/g, '');
+  const at = s.indexOf('@');
+  if (at <= 0 || !s.endsWith('.fsmp')) return '';
+  const dom = s.slice(at + 1, -5);
+  if (!dom) return '';
+  if (dom.includes('.')) {
+    return `<span class="tag ok" style="border-color:#10b981;color:#34d399;background:rgba(16,185,129,0.16)">Verified Org (${escapeHtml(dom)})</span>`;
+  }
+  return '<span class="tag warn" style="border-color:#f59e0b;color:#fbbf24;background:rgba(245,158,11,0.14)">Personal / Public Node</span>';
+}
+
 function renderMessages() {
   const list = document.getElementById('inboxList');
   if (!list) return;
@@ -332,6 +344,7 @@ function renderMessages() {
       <div class="subj">${escapeHtml(m.subject)}</div>
       <div class="body">${escapeHtml(m.body)}</div>
       <div class="actions">
+        ${senderClassBadge(m.from)}
         <span class="tag">${escapeHtml(m.authMode)}</span>
         ${m.complianceAudited ? `<span class="tag warn">${escapeHtml(m.complianceNotice)}</span>` : ''}
         <button class="btn-sm" data-read="${escapeHtml(m.msgId)}">${m.read ? 'Unread' : 'Mark Read'}</button>

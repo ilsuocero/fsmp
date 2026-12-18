@@ -1122,6 +1122,15 @@ impl AppState {
                 if let Some(ref dom_claim) = pending_domain_claim {
                     let dom_url = format!("{relay_url}/api/v1/cds/domain-claim");
                     let _ = self.http.post(&dom_url).json(dom_claim).send().await;
+                    if dom_claim.domain.contains('.') {
+                        let verify_url = format!("{relay_url}/api/v1/cds/domain-verify-dns");
+                        let _ = self
+                            .http
+                            .post(&verify_url)
+                            .json(&serde_json::json!({ "domain": dom_claim.domain }))
+                            .send()
+                            .await;
+                    }
                 }
                 let mut claim_to_send = claim.clone();
                 if claim_to_send.org_cert_sig_hex.is_none()
@@ -3970,8 +3979,8 @@ mod tests {
         assert!(!is_non_public_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_non_public_ip("2606:4700:4700::1111".parse().unwrap()));
 
-        let bob = FsmpAddress::parse("bob@acme-dc73.fsmp").unwrap();
-        let alice_org = FsmpAddress::parse("alice@acme-dc73.fsmp").unwrap();
+        let bob = FsmpAddress::parse("bob@acme.example.fsmp").unwrap();
+        let alice_org = FsmpAddress::parse("alice@acme.example.fsmp").unwrap();
         let carol_other = FsmpAddress::parse("carol@other-a7b3.fsmp").unwrap();
         let pk_a = "aa".repeat(32);
         let pk_b = "bb".repeat(32);

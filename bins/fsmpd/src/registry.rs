@@ -1224,16 +1224,16 @@ mod tests {
             "k4m2"
         ));
 
-        let bob = FsmpAddress::parse("bob@acme-dc73.fsmp").unwrap();
+        let bob = FsmpAddress::parse("bob@acme.example.fsmp").unwrap();
         assert!(AccountRegistry::address_matches_account(
-            "bob@acme-dc73.fsmp",
+            "bob@acme.example.fsmp",
             &bob,
-            "dc73"
+            "acme.example"
         ));
         assert!(!AccountRegistry::address_matches_account(
-            "alice@acme-dc73.fsmp",
+            "alice@acme.example.fsmp",
             &bob,
-            "dc73"
+            "acme.example"
         ));
     }
 }

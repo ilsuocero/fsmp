@@ -44,6 +44,8 @@
   .pill.warn { border-color: var(--warn); color: var(--warn); }
   .pill.danger { border-color: var(--danger); color: var(--danger); }
   .pill.accent { border-color: var(--accent); color: var(--accent); }
+  .pill.personal { background: rgba(245, 158, 11, 0.14); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); font-weight: 600; }
+  .pill.org-verified { background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.5); font-weight: 600; }
   #banner { padding: 8px 16px; font-size: 12px; background: #091122; border-bottom: 1px solid var(--border); min-height: 32px; color: var(--ok); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   #browserAuthBar { padding: 10px 16px; background: #0f172a; border-bottom: 1px solid var(--border); display: none; gap: 8px; align-items: center; flex-wrap: wrap; }
   #browserAuthBar input { max-width: 340px; padding: 7px 10px; }
@@ -1369,6 +1371,18 @@ async function downloadAttachment(accountAddr, msgId, idx, fileName) {
   a.click();
 }
 
+function senderClassBadge(addr) {
+  const s = String(addr || '').trim().toLowerCase().replace(/^<|>$/g, '');
+  const at = s.indexOf('@');
+  if (at <= 0 || !s.endsWith('.fsmp')) return '';
+  const dom = s.slice(at + 1, -5);
+  if (!dom) return '';
+  if (dom.includes('.')) {
+    return `<span class="pill org-verified" title="Verified DNS Organization — domain ownership cryptographically proven via DNS TXT">Verified Org (${escHtml(dom)})</span>`;
+  }
+  return `<span class="pill personal" title="Private mailbox on an open public community node — NOT a verified company or institution">Personal / Public Node</span>`;
+}
+
 function renderMailListAndReader() {
   const counts = latestUnified.counts || {};
   const perAcc = counts.perAccount || {};
@@ -1410,6 +1424,7 @@ function renderMailListAndReader() {
       const dateStr = (m.sent_at_utc || '').slice(0, 16).replace('T', ' ');
       const attBadge = (m.attachments?.length || 0) > 0 ? ` &bull; ${m.attachments.length} file(s)` : '';
       const mbBadge = selectedMailboxFilter === '*' ? `<span class="pill accent">${escHtml(item.accountAddress)}</span>` : '';
+      const clsBadge = m.folder === 'Sent' ? '' : senderClassBadge(m.from);
       return `
         <div class="mail-row ${isUnread ? 'unread' : ''} ${isSel ? 'selected' : ''}" onclick="selectMessage(${escHtml(JSON.stringify(item.accountAddress))}, ${escHtml(JSON.stringify(m.msg_id))}, ${Boolean(m.read)})">
           <div class="mail-row-top">
@@ -1418,7 +1433,7 @@ function renderMailListAndReader() {
           </div>
           <div class="mail-subj">${m.starred ? '&#9733; ' : ''}${escHtml(m.subject || '(No Subject)')}</div>
           <div class="mail-prev">${escHtml((m.body_markdown || '').slice(0, 120))}</div>
-          ${mbBadge ? `<div style="margin-top:4px">${mbBadge}</div>` : ''}
+          ${(clsBadge || mbBadge) ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">${clsBadge}${mbBadge}</div>` : ''}
         </div>`;
     }).join('');
   }
@@ -1434,6 +1449,7 @@ function renderMailListAndReader() {
   const authBadge = m.auth_mode === 'DeniableConfidential'
     ? '<span class="pill accent">Deniable 2-DH</span>'
     : '<span class="pill ok">Signed Non-Repudiable</span>';
+  const fromClassBadge = senderClassBadge(m.from);
   const rcptBadge = m.delivery_receipt
     ? '<span class="pill ok">Delivery Receipt Verified</span>'
     : (m.request_delivery_receipt ? '<span class="pill warn">Receipt Requested</span>' : '');
@@ -1457,7 +1473,7 @@ function renderMailListAndReader() {
         <div class="sub">From: <code>${escHtml(m.from)}</code> &rarr; To: <code>${escHtml(m.to)}</code></div>
         <div class="sub">Mailbox: <code>${escHtml(activeItem.accountAddress)}</code> &bull; ${escHtml(m.sent_at_utc)}</div>
       </div>
-      <div class="badges" style="margin-top:0">${authBadge}${rcptBadge}${trBadge}</div>
+      <div class="badges" style="margin-top:0">${fromClassBadge}${authBadge}${rcptBadge}${trBadge}</div>
     </div>
     <div class="row" style="margin-top:10px">
       <button class="btn-sm primary" type="button" onclick="openCompose(activeReaderItem)">Reply</button>

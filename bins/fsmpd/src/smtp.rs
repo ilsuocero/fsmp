@@ -793,7 +793,7 @@ Content-Transfer-Encoding: quoted-printable\n\
         let pdf_b64 = B64.encode(pdf_bytes);
         let raw = format!(
             "From: alice@celeste-k4m2.fsmp\r\n\
-To: bob@acme-dc73.fsmp\r\n\
+To: bob@acme.example.fsmp\r\n\
 Subject: Document with PDF\r\n\
 Content-Type: multipart/mixed; boundary=\"MIX123\"\r\n\
 \r\n\
