@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
+  base64ToBytes,
   buildRelayAuthHeaders,
   bytesToHex,
+  computeClaimHash,
+  computeContentDigest,
+  computePrekeyHint,
+  confusableAddressSkeleton,
   deriveDomainTag4,
   deriveIdentityFromSeed,
   deriveSovereignDomain,
@@ -202,6 +210,67 @@ test('Android Core Unit: v0.9 .fsmp domains, IETF X-Wing PQ, FSMP02 frames, 2-DH
   assert.equal(labelSkeleton('arnanda'), labelSkeleton('amanda'));
   assert.throws(() => normalizeAddress('bad@a..b.fsmp'));
   assert.throws(() => verifyClaimAndProof({ ...aliceClaim, mailboxTagHex: 'aa'.repeat(32) }, '00'.repeat(32), { siblings: [], rootHex: '00'.repeat(32) }, 0));
+});
+
+test('Cross-language v0.9.0 test vectors parity (tests/vectors/fsmp-v0.9-vectors.json)', () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const vec = JSON.parse(
+    fs.readFileSync(path.resolve(here, '../../../tests/vectors/fsmp-v0.9-vectors.json'), 'utf8'),
+  );
+  const dt = vec.domainTagAndAddresses;
+  const alice = deriveIdentityFromSeed(dt.alice.address, hexToBytes(dt.alice.seedHex));
+  const bob = deriveIdentityFromSeed(dt.bob.address, hexToBytes(dt.bob.seedHex));
+
+  assert.equal(reservedSkeletonsCount(), vec.reservedSkeletons.count);
+  assert.equal(reservedSkeletonsBlake3Hex(), vec.reservedSkeletons.blake3Hex);
+  assert.equal(deriveDomainTag4(hexToBytes(dt.celeste.domainPkHex)), dt.celeste.tag4);
+  assert.equal(deriveSovereignDomain('celeste', hexToBytes(dt.celeste.domainPkHex)), dt.celeste.domain);
+  assert.equal(alice.mailboxTagHex, dt.alice.mailboxTagHex);
+  assert.equal(bytesToHex(alice.mlkemEk), dt.alice.mlkem768PkHex);
+  assert.equal(bob.mailboxTagHex, dt.bob.mailboxTagHex);
+  assert.equal(prefixBucketHex(alice.address), dt.alice.prefixBucketHex);
+  assert.equal(confusableAddressSkeleton(dt.alice.confusableSampleInput), dt.alice.confusableSampleSkeleton);
+
+  const mc = vec.mailboxClaimsAndRedirects;
+  assert.equal(bytesToHex(computeClaimHash(mc.aliceGenesisClaim)), mc.aliceGenesisClaimHashHex);
+  assert.equal(bytesToHex(computeClaimHash(mc.aliceEpoch2Claim)), mc.aliceEpoch2ClaimHashHex);
+  assert.equal(bytesToHex(computeClaimHash(mc.bobOrgClaim)), mc.bobOrgClaimHashHex);
+
+  const kt = vec.keyTransparencyAndHrw;
+  verifyKtSth(kt.sth1);
+  verifyKtSth(kt.sth3);
+  verifyKtInclusionProof(kt.inclusionLeaf1, kt.sth3);
+  verifyKtInclusionProof(kt.inclusionLeaf2, kt.sth3);
+  verifyKtConsistencyProof(1, 3, kt.sth1.rootHex, kt.sth3.rootHex, kt.consistency1To3);
+
+  const wc = vec.wireAndCrypto;
+  verifyPrekeyRecord(wc.prekeyRecord, dt.bob.mailboxTagHex, dt.bob.ed25519PkHex, vec.fixedTimestampMs);
+  assert.equal(
+    bytesToHex(computePrekeyHint(hexToBytes(wc.xwingCombiner.ephemXPkHex), hexToBytes(wc.xwingCombiner.recipXPkHex))),
+    wc.xwingCombiner.prekeyHintHex,
+  );
+  verifyDeliveryReceipt(wc.deliveryReceipt);
+  assert.equal(bytesToHex(computeContentDigest(wc.contentDigest.content)), wc.contentDigest.digestHex);
+
+  const openedSa = openAsymmetricFrame(base64ToBytes(wc.frames.signedModelABase64), alice);
+  assert.equal(openedSa.authVerified, true);
+  verifySenderClaimBinding(openedSa.content, mc.bobOrgClaim);
+
+  const openedDa = openAsymmetricFrame(base64ToBytes(wc.frames.deniableModelABase64), alice);
+  assert.equal(openedDa.authVerified, true);
+  verifySenderClaimBinding(openedDa.content, mc.bobOrgClaim);
+
+  const openedSb = openAsymmetricFrame(base64ToBytes(wc.frames.signedModelBBase64), bob);
+  assert.equal(openedSb.authVerified, true);
+  verifySenderClaimBinding(openedSb.content, mc.aliceGenesisClaim);
+
+  const a2 = wc.argon2id;
+  assert.equal(
+    bytesToHex(deriveCertKeyArgon2id(a2.passphrase, hexToBytes(a2.saltHex), a2.mCostKib, a2.tCost, a2.pCost)),
+    a2.derivedKeyHex,
+  );
+  const decCert = decryptSovereignCert(wc.encryptedCertV2, a2.passphrase);
+  assert.equal(decCert.seedHex, dt.alice.seedHex);
 });
 
 test(

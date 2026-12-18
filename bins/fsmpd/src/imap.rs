@@ -1039,6 +1039,19 @@ fn matches_seq_set(seq: u32, spec: &str) -> bool {
     false
 }
 
+/// Exercises internal IMAP token/section/sequence parsers without I/O (used by cargo-fuzz).
+pub fn fuzz_imap_parsers(input: &str) {
+    let _ = parse_folder(input);
+    let _ = extract_login_credentials(input);
+    let _ = extract_plain_credentials(input);
+    let _ = find_body_requests(&input.to_ascii_uppercase());
+    let _ = extract_partial_range(input);
+    let _ = parse_list_pattern(input);
+    let _ = parse_imap_literal(input);
+    let _ = parse_appended_headers(input);
+    let _ = matches_seq_set(1, input);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
