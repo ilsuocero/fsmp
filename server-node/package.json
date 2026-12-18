@@ -15,7 +15,7 @@
   "license": "MIT OR Apache-2.0",
   "dependencies": {
     "@noble/curves": "^1.8.1",
-    "@noble/hashes": "^1.7.1",
+    "@noble/hashes": "^2.5.0",
     "ws": "^8.18.1"
   }
 }
