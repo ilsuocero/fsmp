@@ -849,8 +849,8 @@ mod tests {
         StoredMessage {
             msg_id: id.to_string(),
             thread_id: "thr-1".to_string(),
-            from: "o:bob@acme".to_string(),
-            to: "p:alice".to_string(),
+            from: "bob@acme-aaaa.fsmp".to_string(),
+            to: "alice@celeste-aaaa.fsmp".to_string(),
             subject: "Hello CRDT".to_string(),
             body_markdown: "Secret body".to_string(),
             sent_at_utc: "2026-12-15T12:00:00Z".to_string(),
@@ -933,7 +933,7 @@ mod tests {
         let mut phone = MailboxCrdtEngine::new([2; 8], 2000);
 
         let mut req_msg = sample_msg("m-req");
-        req_msg.from = "p:stranger".to_string();
+        req_msg.from = "stranger@celeste-aaaa.fsmp".to_string();
         req_msg.folder = Folder::Requests;
         let op1 = pc
             .create_local_op(
@@ -949,7 +949,7 @@ mod tests {
         let op2 = pc
             .create_local_op(
                 CrdtMutation::TrustContact {
-                    address: "p:stranger".to_string(),
+                    address: "stranger@celeste-aaaa.fsmp".to_string(),
                 },
                 2005,
                 &sync_key,
@@ -959,7 +959,7 @@ mod tests {
         phone.apply_remote_op(op2, 2006, &sync_key).unwrap();
         assert_eq!(pc.messages["m-req"].folder, Folder::Inbox);
         assert_eq!(phone.messages["m-req"].folder, Folder::Inbox);
-        assert!(phone.trusted_contacts.contains("p:stranger"));
+        assert!(phone.trusted_contacts.contains("stranger@celeste-aaaa.fsmp"));
     }
 
     #[test]
@@ -972,7 +972,7 @@ mod tests {
 
         let mut sent = sample_msg("m-pod");
         sent.folder = Folder::Sent;
-        sent.to = "o:bob@acme".to_string();
+        sent.to = "bob@acme-aaaa.fsmp".to_string();
         sent.content_digest_hex = Some("ab".repeat(32));
         let op_msg = pc
             .create_local_op(
@@ -986,7 +986,7 @@ mod tests {
         let receipt = SignedDeliveryReceipt {
             msg_id: "m-pod".to_string(),
             content_digest_hex: "ab".repeat(32),
-            recipient_address: "o:bob@acme".to_string(),
+            recipient_address: "bob@acme-aaaa.fsmp".to_string(),
             recipient_ed25519_pk: [9u8; 32],
             delivered_at_utc: "2026-12-17T11:00:00Z".to_string(),
             sig_hex: "cd".repeat(64),
@@ -1205,7 +1205,7 @@ mod tests {
         let bad_rcpt = SignedDeliveryReceipt {
             msg_id: "m-inbox".to_string(),
             content_digest_hex: "ab".repeat(32),
-            recipient_address: "p:alice".to_string(),
+            recipient_address: "alice@celeste-aaaa.fsmp".to_string(),
             recipient_ed25519_pk: [9u8; 32],
             delivered_at_utc: "2026-12-18T00:00:00Z".to_string(),
             sig_hex: "cd".repeat(64),

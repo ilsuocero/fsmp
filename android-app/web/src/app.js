@@ -21,10 +21,10 @@ import {
 const STORAGE_KEY = 'fsmp_mobile_state_v1';
 
 const defaultConfig = () => ({
-  address: 'p:alice.phone',
+  address: 'alice.phone@celeste-aaaa.fsmp',
   seedHex: bytesToHex(randomBytes(32)),
-  relayUrl: 'http://fsmp.lan',
-  lanIpOverride: '192.168.11.59',
+  relayUrl: 'http://127.0.0.1:7700',
+  lanIpOverride: '',
   claimPowBits: 14,
   stampPowBits: 12,
   cursor: 0,
@@ -102,7 +102,7 @@ async function registerIdentity() {
     const claim = mineAndSignClaim(identity, state.claimPowBits);
     const res = await nativeFetch(
       'POST',
-      `${state.relayUrl}/api/v1/ledger/claim`,
+      `${state.relayUrl}/api/v1/cds/claim`,
       { 'Content-Type': 'application/json' },
       new TextEncoder().encode(JSON.stringify(claim)),
       state.lanIpOverride,
@@ -112,7 +112,7 @@ async function registerIdentity() {
     verifyClaimAndProof(claim, body.claimHashHex, body.proof, state.claimPowBits);
     state.registeredRoot = body.merkleRoot;
     saveState(state);
-    setStatusBanner(`Registered ${identity.address} (#${identity.mnemonicTag}) on relay`);
+    setStatusBanner(`Registered ${identity.address} on CDS`);
     renderHeader();
   } catch (err) {
     setStatusBanner(`Claim failed: ${err.message}`, true);
@@ -143,9 +143,10 @@ async function pollInbox() {
         if (opened.kind !== 0x01 && opened.kind !== 0x02) continue;
         const senderAddr = normalizeAddress(opened.content.senderAddress);
         const senderPrefix = prefixBucketHex(senderAddr);
+        const senderDom = senderAddr.split('@')[1].replace(/\.fsmp$/, '');
         const bRes = await nativeFetch(
           'GET',
-          `${state.relayUrl}/api/v1/ledger/bucket/${senderPrefix}`,
+          `${state.relayUrl}/api/v1/cds/domain/${encodeURIComponent(senderDom)}/bucket/${senderPrefix}`,
           {},
           null,
           state.lanIpOverride,
@@ -220,9 +221,10 @@ async function sendMobileMessage() {
     const targetAddr = normalizeAddress(toRaw);
     setStatusBanner(`k-anon bucket lookup for ${targetAddr}...`);
     const prefix = prefixBucketHex(targetAddr);
+    const targetDom = targetAddr.split('@')[1].replace(/\.fsmp$/, '');
     const bucketRes = await nativeFetch(
       'GET',
-      `${state.relayUrl}/api/v1/ledger/bucket/${prefix}`,
+      `${state.relayUrl}/api/v1/cds/domain/${encodeURIComponent(targetDom)}/bucket/${prefix}`,
       {},
       null,
       state.lanIpOverride,
@@ -298,7 +300,7 @@ function shredMessage(msgId) {
 }
 
 function renderHeader() {
-  document.getElementById('hdrAddr').textContent = `${identity.address} (#${identity.mnemonicTag})`;
+  document.getElementById('hdrAddr').textContent = identity.address;
   document.getElementById('hdrRelay').textContent = `${state.relayUrl}${state.registeredRoot ? ' • Verified' : ' • Unclaimed'}`;
 }
 
@@ -374,10 +376,10 @@ window.addEventListener('DOMContentLoaded', () => {
   });
   document.getElementById('btnSend').addEventListener('click', sendMobileMessage);
   document.getElementById('btnQuickAlice').addEventListener('click', () => {
-    document.getElementById('composeTo').value = 'p:alice';
+    document.getElementById('composeTo').value = 'alice@celeste-aaaa.fsmp';
   });
   document.getElementById('btnQuickBob').addEventListener('click', () => {
-    document.getElementById('composeTo').value = 'o:bob@acme';
+    document.getElementById('composeTo').value = 'bob@acme-aaaa.fsmp';
   });
 
   document.getElementById('btnSaveSettings').addEventListener('click', async () => {
@@ -401,8 +403,8 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   document.getElementById('btnPresetLan').addEventListener('click', () => {
-    document.getElementById('cfgRelay').value = 'http://fsmp.lan';
-    document.getElementById('cfgLanIp').value = '192.168.11.59';
+    document.getElementById('cfgRelay').value = 'http://127.0.0.1:7700';
+    document.getElementById('cfgLanIp').value = '';
   });
   document.getElementById('btnPresetVps').addEventListener('click', () => {
     document.getElementById('cfgRelay').value = 'https://fsmp.acme.example';

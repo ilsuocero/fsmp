@@ -14,7 +14,7 @@ pub enum RecoveryError {
     CorruptedShare(u8),
     #[error("recovered secret failed VSS commitment verification")]
     CommitmentMismatch,
-    #[error("5-question USB recovery vault is reserved for personal (p:) mailboxes")]
+    #[error("5-question USB recovery vault requires a valid .fsmp address")]
     PersonalAddressRequired,
     #[error("invalid USB recovery question set: {0}")]
     InvalidQuestionSet(String),
@@ -82,7 +82,7 @@ fn sanitize_share_filename_part(raw: &str) -> String {
     }
 }
 
-/// Exports a high-entropy M-of-N Shamir recovery kit (`fsmp-shamir-share-v2`) unified for `p:` and `o:`.
+/// Exports a high-entropy M-of-N Shamir recovery kit (`fsmp-shamir-share-v2`) unified for personal and org `.fsmp` mailboxes.
 pub fn export_shamir_share_kit(
     scope: &str,
     target: &str,
@@ -311,7 +311,7 @@ pub fn derive_usb_qa_mask(salt: &[u8; 16], slot_index: u8, normalized_answer: &s
     state
 }
 
-/// Creates a 3-of-5 single-USB 5-question recovery vault for a personal (`p:`) mailbox.
+/// Creates a 3-of-5 single-USB 5-question recovery vault for a `.fsmp` mailbox.
 #[deprecated(note = "Deprecated in v0.7.0 due to OSINT risk; use 3-of-5 SovereignShamirShareFile kit")]
 pub fn create_personal_usb_recovery(
     address: &str,
@@ -320,7 +320,7 @@ pub fn create_personal_usb_recovery(
     qa: &[UsbQuestionInput],
 ) -> Result<PersonalUsbRecoveryFile, RecoveryError> {
     let clean_addr = address.trim().to_ascii_lowercase();
-    if !clean_addr.starts_with("p:") {
+    if !clean_addr.contains('@') || !clean_addr.ends_with(".fsmp") {
         return Err(RecoveryError::PersonalAddressRequired);
     }
     if qa.len() != 5 {
@@ -705,7 +705,7 @@ mod tests {
 
         assert!(matches!(
             create_personal_usb_recovery(
-                "o:bob@acme-corp",
+                "invalid-not-fsmp",
                 &seed,
                 vec!["https://fsmp.acme.example".to_string()],
                 &qa,
@@ -714,7 +714,7 @@ mod tests {
         ));
 
         let vault = create_personal_usb_recovery(
-            "p:alice.smith",
+            "alice.smith@celeste-aaaa.fsmp",
             &seed,
             vec!["https://fsmp.acme.example".to_string()],
             &qa,
@@ -765,7 +765,7 @@ mod tests {
         let personal_seed = [0x5Cu8; 32];
         let personal_kit = export_shamir_share_kit(
             "personal",
-            "p:alice.smith",
+            "alice.smith@celeste-aaaa.fsmp",
             &personal_seed,
             vec!["https://fsmp.acme.example/".to_string()],
             3,
@@ -773,7 +773,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(personal_kit.len(), 5);
-        assert_eq!(personal_kit[0].0, "alice.smith-share-1-of-5.fsmp-share");
+        assert_eq!(personal_kit[0].0, "alice.smith_celeste-aaaa.fsmp-share-1-of-5.fsmp-share");
 
         let subset = vec![
             personal_kit[0].1.clone(),
@@ -781,7 +781,7 @@ mod tests {
             personal_kit[4].1.clone(),
         ];
         let (target, relays, recovered) = recover_from_shamir_share_files(&subset).unwrap();
-        assert_eq!(target, "p:alice.smith");
+        assert_eq!(target, "alice.smith@celeste-aaaa.fsmp");
         assert_eq!(relays, vec!["https://fsmp.acme.example".to_string()]);
         assert_eq!(recovered, personal_seed);
 

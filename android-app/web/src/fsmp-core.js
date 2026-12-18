@@ -3,6 +3,7 @@ import { sha3_256 } from '@noble/hashes/sha3';
 import { ed25519, x25519 } from '@noble/curves/ed25519';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha';
 import { ml_kem768 } from '@noble/post-quantum/ml-kem';
+import { RESERVED_SKELETONS } from './reserved-skeletons.js';
 
 export const FRAME_SIZE = 4096;
 export const HEADER_SIZE = 80;
@@ -18,15 +19,20 @@ export const XWING_LABEL = new Uint8Array([0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]);
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 
-const SYLLABLES = [
-  'alba', 'argo', 'aura', 'brio', 'coda', 'coro', 'duna', 'echo', 'elba', 'faro', 'fiat', 'gala',
-  'giro', 'halo', 'iris', 'juno', 'kilo', 'lago', 'lama', 'lira', 'luna', 'mago', 'mare', 'mira',
-  'modo', 'mora', 'moto', 'nido', 'nodo', 'nora', 'nova', 'onda', 'orbe', 'oroa', 'palo', 'pila',
-  'polo', 'puma', 'pura', 'ramo', 'rara', 'remo', 'riva', 'rosa', 'rota', 'rupe', 'sala', 'selo',
-  'sena', 'sila', 'sole', 'soma', 'stel', 'tala', 'tema', 'toga', 'toro', 'vela', 'vena', 'vera',
-  'viva', 'volo', 'zero', 'zona',
-];
+export function reservedSkeletonsCount() {
+  return RESERVED_SKELETONS.size;
+}
+
+export function reservedSkeletonsBlake3Hex() {
+  const sorted = [...RESERVED_SKELETONS].sort();
+  return bytesToHex(blake3(utf8(sorted.join('\n'))));
+}
+
+export function isReservedDomainSkeleton(skel) {
+  return RESERVED_SKELETONS.has(String(skel || '').trim().toLowerCase());
+}
 
 export function utf8(str) {
   return encoder.encode(str);
@@ -115,9 +121,11 @@ export function labelSkeleton(s) {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '')
+    .replace(/vv/g, 'w')
+    .replace(/rn/g, 'm')
     .replace(/0/g, 'o')
     .replace(/1/g, 'l')
-    .replace(/rn/g, 'm');
+    .replace(/i/g, 'l');
 }
 
 export function isValidLabel(s) {
@@ -133,74 +141,132 @@ export function isValidLabel(s) {
   );
 }
 
-export function normalizeOrgName(org) {
-  if (typeof org !== 'string') throw new Error('Organization name must be a string');
-  const trimmed = org.trim().toLowerCase();
-  if (!isValidLabel(trimmed)) {
-    throw new Error('Invalid organization name');
+function isValidSovereignBase(s) {
+  return (
+    typeof s === 'string' &&
+    s.length >= 3 &&
+    s.length <= 32 &&
+    /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(s) &&
+    !s.includes('--') &&
+    labelSkeleton(s).length > 0
+  );
+}
+
+function isValidDnsLabel(s) {
+  return (
+    typeof s === 'string' &&
+    s.length >= 1 &&
+    s.length <= 63 &&
+    /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(s)
+  );
+}
+
+function isValidDnsTld(s) {
+  if (typeof s !== 'string') return false;
+  if (s.startsWith('xn--')) {
+    return s.length > 4 && s.length <= 24 && /^xn--[a-z0-9-]*[a-z0-9]$/.test(s);
   }
-  if (trimmed.includes('.')) {
-    const parts = trimmed.split('.');
-    if (parts.length < 2 || parts.some((seg) => !isValidLabel(seg))) {
-      throw new Error('Invalid domain organization name');
+  return s.length >= 2 && s.length <= 24 && /^[a-z]+$/.test(s) && s !== 'fsmp';
+}
+
+export function deriveDomainTag4(domainEd25519Pk) {
+  const pkBytes = typeof domainEd25519Pk === 'string' ? hexToBytes(domainEd25519Pk) : domainEd25519Pk;
+  if (!(pkBytes instanceof Uint8Array) || pkBytes.length !== 32) {
+    throw new Error('domainEd25519Pk must be 32 bytes');
+  }
+  const b = blake3(concatBytes([utf8('FSMP-DOM-TAG-v1'), pkBytes]));
+  const idx0 = (b[0] >> 3) & 0x1f;
+  const idx1 = ((b[0] & 0x07) << 2) | ((b[1] >> 6) & 0x03);
+  const idx2 = (b[1] >> 1) & 0x1f;
+  const idx3 = ((b[1] & 0x01) << 4) | ((b[2] >> 4) & 0x0f);
+  return (
+    BASE32_ALPHABET[idx0] +
+    BASE32_ALPHABET[idx1] +
+    BASE32_ALPHABET[idx2] +
+    BASE32_ALPHABET[idx3]
+  );
+}
+
+export function deriveSovereignDomain(base, domainEd25519Pk) {
+  const cleanBase = String(base || '').trim().toLowerCase();
+  if (!isValidSovereignBase(cleanBase)) {
+    throw new Error(`Invalid sovereign domain base: ${base}`);
+  }
+  if (isReservedDomainSkeleton(labelSkeleton(cleanBase))) {
+    throw new Error(`Reserved brand or system domain skeleton: ${cleanBase}`);
+  }
+  return `${cleanBase}-${deriveDomainTag4(domainEd25519Pk)}`;
+}
+
+export function parseDomainName(rawDomain) {
+  if (typeof rawDomain !== 'string') throw new Error('Domain must be a string');
+  let clean = rawDomain.trim().toLowerCase();
+  if (clean.endsWith('.fsmp')) clean = clean.slice(0, -5);
+  if (!clean || clean.length > 180) throw new Error(`Invalid domain length: ${rawDomain}`);
+  if (clean.includes('.')) {
+    const parts = clean.split('.');
+    if (
+      parts.length < 2 ||
+      parts.some((p) => !isValidDnsLabel(p)) ||
+      !isValidDnsTld(parts[parts.length - 1])
+    ) {
+      throw new Error(`Invalid DNS-anchored domain: ${rawDomain}`);
     }
+    return { kind: 'dns', domain: clean, fqdn: clean };
   }
-  return trimmed;
+  const dashIdx = clean.lastIndexOf('-');
+  if (dashIdx <= 0) throw new Error(`Sovereign domain must be <base>-<tag4>: ${rawDomain}`);
+  const base = clean.slice(0, dashIdx);
+  const tag4 = clean.slice(dashIdx + 1);
+  if (!isValidSovereignBase(base) || !/^[a-z2-7]{4}$/.test(tag4)) {
+    throw new Error(`Invalid sovereign domain syntax: ${rawDomain}`);
+  }
+  if (isReservedDomainSkeleton(labelSkeleton(base))) {
+    throw new Error(`Reserved brand or system domain skeleton: ${base}`);
+  }
+  return { kind: 'sovereign', domain: clean, base, tag4 };
+}
+
+export function normalizeDomainName(rawDomain) {
+  return parseDomainName(rawDomain).domain;
+}
+
+export const normalizeOrgName = normalizeDomainName;
+
+export function parseFsmpAddress(raw) {
+  if (typeof raw !== 'string') throw new Error('Address must be a string');
+  let trimmed = raw.trim().toLowerCase();
+  if (trimmed.startsWith('<') && trimmed.endsWith('>')) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed || trimmed.length > 254) {
+    throw new Error('Address length out of bounds');
+  }
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 0 || trimmed.indexOf('@', atIdx + 1) >= 0) {
+    throw new Error('FSMP address must have exact <local>@<domain>.fsmp structure');
+  }
+  const local = trimmed.slice(0, atIdx);
+  const domWithSuffix = trimmed.slice(atIdx + 1);
+  if (!isValidLabel(local) || !domWithSuffix.endsWith('.fsmp')) {
+    throw new Error(`Invalid FSMP address: ${raw}`);
+  }
+  const dom = parseDomainName(domWithSuffix.slice(0, -5));
+  return {
+    local,
+    domain: dom.domain,
+    domainInfo: dom,
+    canonical: `${local}@${dom.domain}.fsmp`,
+  };
 }
 
 export function normalizeAddress(raw) {
-  if (typeof raw !== 'string') throw new Error('Address must be a string');
-  const trimmed = raw.trim().toLowerCase();
-  if (!trimmed.startsWith('p:') && !trimmed.startsWith('o:')) {
-    throw new Error('Address must start with p: or o:');
-  }
-  if (trimmed.length < 3 || trimmed.length > 160) {
-    throw new Error('Invalid address length');
-  }
-  if (trimmed.startsWith('p:')) {
-    const rest = trimmed.slice(2);
-    const hashIdx = rest.indexOf('#');
-    if (hashIdx >= 0) {
-      if (rest.indexOf('#', hashIdx + 1) >= 0) {
-        throw new Error('Invalid p: address tag delimiter');
-      }
-      const alias = rest.slice(0, hashIdx);
-      const tag = rest.slice(hashIdx + 1);
-      if (!isValidLabel(alias) || !/^[a-z0-9]{4,16}$/.test(tag)) {
-        throw new Error('Invalid p: address alias or tag');
-      }
-    } else if (!isValidLabel(rest)) {
-      throw new Error('Invalid p: address handle');
-    }
-    return trimmed;
-  }
-  const rest = trimmed.slice(2);
-  const atIdx = rest.indexOf('@');
-  if (atIdx <= 0 || rest.indexOf('@', atIdx + 1) >= 0) {
-    throw new Error('o: address must have exact handle@org structure');
-  }
-  const handle = rest.slice(0, atIdx);
-  const org = rest.slice(atIdx + 1);
-  if (!isValidLabel(handle)) {
-    throw new Error('Invalid o: address handle');
-  }
-  normalizeOrgName(org);
-  return trimmed;
+  return parseFsmpAddress(raw).canonical;
 }
 
 export function confusableAddressSkeleton(rawAddr) {
-  const addr = normalizeAddress(rawAddr);
-  if (addr.startsWith('p:')) {
-    const rest = addr.slice(2);
-    const hashIdx = rest.indexOf('#');
-    if (hashIdx >= 0) {
-      return `p:${labelSkeleton(rest.slice(0, hashIdx))}#${rest.slice(hashIdx + 1)}`;
-    }
-    return `p:${labelSkeleton(rest)}`;
-  }
-  const rest = addr.slice(2);
-  const atIdx = rest.indexOf('@');
-  return `o:${labelSkeleton(rest.slice(0, atIdx))}@${rest.slice(atIdx + 1)}`;
+  const parsed = parseFsmpAddress(rawAddr);
+  return `${labelSkeleton(parsed.local)}@${parsed.domain}.fsmp`;
 }
 
 export function computePrekeyHint(ephemX25519Pk, targetX25519Pk) {
@@ -270,13 +336,6 @@ export function hasLeadingZeroBits(bytes, bits) {
   return true;
 }
 
-export function deriveMnemonicTag(ed25519Pk) {
-  const digest = blake3(concatBytes([utf8('FSMP-TAG-v1'), ed25519Pk]));
-  const word = SYLLABLES[digest[0] % SYLLABLES.length];
-  const num = ((digest[1] << 8) | digest[2]) % 100;
-  return `${word}${String(num).padStart(2, '0')}`;
-}
-
 export function deriveIdentityFromSeed(address, seed32) {
   const normAddr = normalizeAddress(address);
   const masterSk = blake3(concatBytes([utf8('FSMP-MASTER-SK-v1'), seed32]));
@@ -289,7 +348,6 @@ export function deriveIdentityFromSeed(address, seed32) {
   const mlKem = ml_kem768.keygen(concatBytes([mlD, mlZ]));
 
   const mailboxTag = blake3(concatBytes([utf8('FSMP-MBOX-TAG-v1'), masterPk]));
-  const mnemonicTag = deriveMnemonicTag(masterPk);
 
   return {
     address: normAddr,
@@ -302,26 +360,53 @@ export function deriveIdentityFromSeed(address, seed32) {
     mlkemDk: mlKem.secretKey,
     mailboxTag,
     mailboxTagHex: bytesToHex(mailboxTag),
-    mnemonicTag,
   };
 }
 
-export function computeClaimHash(claim) {
-  const canonical = [
-    'FSMP-CLAIM-v1',
-    normalizeAddress(claim.address),
-    claim.ed25519PkHex.toLowerCase(),
-    claim.x25519PkHex.toLowerCase(),
-    claim.mlkem768PkHex.toLowerCase(),
-    claim.mailboxTagHex.toLowerCase(),
-    claim.policyTag,
-    String(claim.epoch),
-    String(claim.powNonce),
-  ].join('|');
-  return blake3(utf8(canonical));
+export function computeCdsBindDigest(address, ed25519PkHex) {
+  const canon = `FSMP-CDS-BIND-v1|${normalizeAddress(address)}|${String(ed25519PkHex).trim().toLowerCase()}|1`;
+  return blake3(utf8(canon));
 }
 
-export function mineAndSignClaim(identity, difficultyBits = 14, epoch = 1, policyTag = 'model-a') {
+export function signCdsGenesisBind(domainSk, address, ed25519PkHex) {
+  const sk = typeof domainSk === 'string' ? hexToBytes(domainSk) : domainSk;
+  return bytesToHex(ed25519.sign(computeCdsBindDigest(address, ed25519PkHex), sk));
+}
+
+export function verifyCdsGenesisBind(address, ed25519PkHex, domainPkHex, cdsBindSigHex) {
+  return verifyEd25519Strict(
+    hexToBytes(cdsBindSigHex),
+    computeCdsBindDigest(address, ed25519PkHex),
+    hexToBytes(domainPkHex),
+  );
+}
+
+export function computeClaimCanonical(claim) {
+  return [
+    'FSMP-MAILBOX-CLAIM-v2',
+    normalizeAddress(claim.address),
+    String(claim.ed25519PkHex).trim().toLowerCase(),
+    String(claim.x25519PkHex).trim().toLowerCase(),
+    String(claim.mlkem768PkHex).trim().toLowerCase(),
+    String(claim.mailboxTagHex).trim().toLowerCase(),
+    claim.policyTag,
+    String(claim.epoch),
+    String(claim.prevPkHex || '').trim().toLowerCase(),
+    String(claim.powNonce),
+  ].join('|');
+}
+
+export function computeClaimHash(claim) {
+  return blake3(utf8(computeClaimCanonical(claim)));
+}
+
+export function mineAndSignClaim(
+  identity,
+  difficultyBits = 14,
+  epoch = 1,
+  policyTag = 'model-a',
+  { prevPkHex = '', prevSk = null } = {},
+) {
   const base = {
     address: identity.address,
     ed25519PkHex: bytesToHex(identity.masterPk),
@@ -330,6 +415,7 @@ export function mineAndSignClaim(identity, difficultyBits = 14, epoch = 1, polic
     mailboxTagHex: identity.mailboxTagHex,
     policyTag,
     epoch,
+    prevPkHex: String(prevPkHex || '').trim().toLowerCase(),
     powNonce: 0,
   };
 
@@ -338,17 +424,22 @@ export function mineAndSignClaim(identity, difficultyBits = 14, epoch = 1, polic
     const hash = computeClaimHash(candidate);
     if (hasLeadingZeroBits(hash, difficultyBits)) {
       const sig = ed25519.sign(hash, identity.masterSk);
-      return { ...candidate, sigHex: bytesToHex(sig) };
+      const signed = { ...candidate, sigHex: bytesToHex(sig) };
+      if (prevSk) {
+        const pSk = typeof prevSk === 'string' ? hexToBytes(prevSk) : prevSk;
+        signed.prevSigHex = bytesToHex(ed25519.sign(hash, pSk));
+      }
+      return signed;
     }
   }
 }
 
-export function verifyClaimAndProof(claim, claimHashHex, proof, requiredPowBits = 14) {
+export function verifyClaimAndProof(claim, claimHashHex, proof, requiredPowBits = 14, domainClaim = null) {
   const hash = computeClaimHash(claim);
   if (!hasLeadingZeroBits(hash, requiredPowBits)) {
     throw new Error('Claim PoW difficulty insufficient');
   }
-  if (bytesToHex(hash) !== claimHashHex.toLowerCase()) {
+  if (bytesToHex(hash) !== String(claimHashHex).toLowerCase()) {
     throw new Error('Claim hash mismatch');
   }
   const edPk = hexToBytes(claim.ed25519PkHex);
@@ -357,6 +448,28 @@ export function verifyClaimAndProof(claim, claimHashHex, proof, requiredPowBits 
   }
   if (!verifyEd25519Strict(hexToBytes(claim.sigHex), hash, edPk)) {
     throw new Error('Invalid claim Ed25519 signature');
+  }
+  if (domainClaim) {
+    const parsedAddr = parseFsmpAddress(claim.address);
+    const domName = normalizeDomainName(domainClaim.domain);
+    if (parsedAddr.domain !== domName) {
+      throw new Error('Claim address does not match domainClaim.domain');
+    }
+    if (claim.domainPkHex && claim.domainPkHex.toLowerCase() !== domainClaim.domainPkHex.toLowerCase()) {
+      throw new Error('Claim domainPkHex mismatch');
+    }
+    if (domainClaim.mode === 'open') {
+      if (claim.policyTag !== 'model-a') throw new Error('Open domain requires model-a');
+      if (claim.epoch === 1) {
+        if (!claim.cdsBindSigHex || !verifyCdsGenesisBind(claim.address, claim.ed25519PkHex, domainClaim.domainPkHex, claim.cdsBindSigHex)) {
+          throw new Error('Invalid or missing CDS genesis bind signature');
+        }
+      } else {
+        if (!claim.prevPkHex || !claim.prevSigHex || !verifyEd25519Strict(hexToBytes(claim.prevSigHex), hash, hexToBytes(claim.prevPkHex))) {
+          throw new Error('Invalid or missing previous-key rotation signature');
+        }
+      }
+    }
   }
   const addrHash = addressHash(claim.address);
   let current = blake3(concatBytes([utf8('FSMP-MERKLE-LEAF-v1'), addrHash, hash]));
@@ -989,12 +1102,15 @@ function ktParentHash(left, right) {
 }
 
 export function verifyKtSth(sth) {
+  const cleanDom = String(sth.domain || '').trim().toLowerCase();
+  if (!cleanDom) throw new Error('STH domain is required');
+  if (cleanDom !== '__domains__') normalizeDomainName(cleanDom);
   const root = hexToBytes(sth.rootHex);
   if (root.length !== 32) throw new Error('Invalid STH rootHex');
   if (sth.treeSize === 0 && bytesToHex(root) !== KT_EMPTY_ROOT_HEX) {
     throw new Error('Empty KT tree root mismatch');
   }
-  const digest = blake3(utf8(`FSMP-KT-STH-v1|${sth.treeSize}|${bytesToHex(root)}|${sth.timestampMs}`));
+  const digest = blake3(utf8(`FSMP-KT-STH-v2|${cleanDom}|${sth.treeSize}|${bytesToHex(root)}|${sth.timestampMs}`));
   if (!verifyEd25519Strict(hexToBytes(sth.sigHex), digest, hexToBytes(sth.relayKtPkHex))) {
     throw new Error('Invalid STH Ed25519 signature');
   }

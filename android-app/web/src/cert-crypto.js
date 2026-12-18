@@ -6,10 +6,12 @@ import { xchacha20poly1305 } from '@noble/ciphers/chacha';
 import {
   bytesToHex,
   concatBytes,
-  deriveMnemonicTag,
+  deriveDomainTag4,
+  deriveSovereignDomain,
   hasLeadingZeroBits,
   hexToBytes,
   normalizeAddress,
+  normalizeDomainName,
   randomBytes,
   recoverSecret,
   splitSecret,
@@ -156,6 +158,16 @@ export function deriveOrgRootSkFromSeedHex(orgRootSeedHex) {
   return blake3(concatBytes([utf8('FSMP-ORG-ROOT-SK-v1'), hexToBytes(orgRootSeedHex)]));
 }
 
+export function deriveDomainRootInfo(baseOrFqdn, orgRootSeedHex) {
+  const rootSk = deriveOrgRootSkFromSeedHex(orgRootSeedHex);
+  const domainPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
+  const clean = String(baseOrFqdn || '').trim().toLowerCase().replace(/\.fsmp$/, '');
+  const domain = clean.includes('.')
+    ? normalizeDomainName(clean)
+    : deriveSovereignDomain(clean, hexToBytes(domainPkHex));
+  return { domain, domainPkHex, tag4: deriveDomainTag4(hexToBytes(domainPkHex)) };
+}
+
 export function deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, threshold = 3, total = 5) {
   const escrowSeed = blake3(concatBytes([utf8('FSMP-ORG-ESCROW-SEED-v1'), hexToBytes(orgRootSeedHex)]));
   const xSk = blake3(concatBytes([utf8('FSMP-ESCROW-X-v1'), escrowSeed]));
@@ -173,39 +185,57 @@ export function deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, threshold = 3, 
   };
 }
 
-export function deriveSuggestedPersonalTag(seedHex) {
-  const sk = deriveMasterSkFromSeedHex(seedHex);
-  return deriveMnemonicTag(ed25519.getPublicKey(sk));
-}
-
 export function normalizeOrgLabel(rawOrg) {
-  const org = String(rawOrg || '').trim().toLowerCase();
-  if (!org || org.length > 64 || !/^[a-z0-9._-]+$/.test(org) || org.startsWith('.') || org.endsWith('.')) {
-    throw new Error('Invalid organization name (use lowercase letters, digits, -, _, .)');
-  }
-  return org;
+  return normalizeDomainName(rawOrg);
 }
 
-export function mineOrgRootClaim(orgName, orgRootSeedHex, powBits = 16, defaultPolicyTag = 'model-a') {
-  const org = normalizeOrgLabel(orgName);
-  const resolvedPolicyTag =
-    defaultPolicyTag === 'model-b'
-      ? deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, 3, 5).policyTag
-      : defaultPolicyTag;
+function normalizeLocalHandle(rawLocal) {
+  const h = String(rawLocal || '').trim().toLowerCase();
+  if (!h || h.length > 64 || !/^[a-z0-9._-]+$/.test(h) || h.startsWith('.') || h.endsWith('.') || h.includes('..')) {
+    throw new Error('Invalid local handle (use lowercase letters, digits, -, _, .)');
+  }
+  return h;
+}
+
+export function mineOrgRootClaim(
+  baseOrFqdn,
+  orgRootSeedHex,
+  powBits = 16,
+  defaultPolicyTag = 'model-a',
+  { originRelayPkHex = '', mode = 'org', createdAtMs = Date.now() } = {},
+) {
   const rootSk = deriveOrgRootSkFromSeedHex(orgRootSeedHex);
-  const orgRootPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
-  const prefix = `FSMP-ORG-ROOT-v1|${org}|${orgRootPkHex}|${resolvedPolicyTag}|1|`;
+  const domainPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
+  const clean = String(baseOrFqdn || '').trim().toLowerCase().replace(/\.fsmp$/, '');
+  const domain = clean.includes('.')
+    ? normalizeDomainName(clean)
+    : clean.includes('-') && /^[a-z2-7]{4}$/.test(clean.split('-').pop()) && clean.split('-').pop() === deriveDomainTag4(hexToBytes(domainPkHex))
+      ? normalizeDomainName(clean)
+      : deriveSovereignDomain(clean, hexToBytes(domainPkHex));
+  const resolvedPolicyTag =
+    mode === 'open'
+      ? 'model-a'
+      : defaultPolicyTag === 'model-b'
+        ? deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, 3, 5).policyTag
+        : defaultPolicyTag;
+  const originPk = String(originRelayPkHex || '').trim().toLowerCase() || domainPkHex;
+  const prefix = `FSMP-DOMAIN-ROOT-v2|${domain}|${domainPkHex}|${mode}|${resolvedPolicyTag}|${originPk}|1|${createdAtMs}|`;
   for (let nonce = 0; ; nonce++) {
     const hash = blake3(utf8(`${prefix}${nonce}`));
     if (hasLeadingZeroBits(hash, powBits)) {
       const sigHex = bytesToHex(ed25519.sign(hash, rootSk));
       return {
-        orgRootPkHex,
-        orgClaim: {
-          org,
-          orgRootPkHex,
+        domain,
+        domainPkHex,
+        orgRootPkHex: domainPkHex,
+        domainClaim: {
+          domain,
+          domainPkHex,
+          mode,
           defaultPolicyTag: resolvedPolicyTag,
+          originRelayPkHex: originPk,
           epoch: 1,
+          createdAtMs,
           powNonce: nonce,
           sigHex,
         },
@@ -214,20 +244,31 @@ export function mineOrgRootClaim(orgName, orgRootSeedHex, powBits = 16, defaultP
   }
 }
 
-export function buildOrgRootVaultPayload(orgName, relayUrl, orgRootSeedHex, orgClaim, defaultPolicyTag = 'model-a') {
-  const org = normalizeOrgLabel(orgName);
-  const pol = orgClaim?.defaultPolicyTag || defaultPolicyTag;
+export function signDomainDnsProof(fqdn, orgRootSeedHex, mode = 'org') {
+  const clean = normalizeDomainName(fqdn);
+  const rootSk = deriveOrgRootSkFromSeedHex(orgRootSeedHex);
+  const domainPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
+  const digest = blake3(utf8(`FSMP-DOM-DNS-v2|${clean}|${domainPkHex}|${mode}`));
+  return bytesToHex(ed25519.sign(digest, rootSk));
+}
+
+export function buildOrgRootVaultPayload(domainName, relayUrl, orgRootSeedHex, domainClaim, defaultPolicyTag = 'model-a') {
+  const domain = normalizeDomainName(domainName);
+  const pol = domainClaim?.defaultPolicyTag || defaultPolicyTag;
   const escrowInfo = pol.startsWith('model-b:') ? deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, 3, 5) : null;
+  const domainPkHex = (domainClaim.domainPkHex || domainClaim.orgRootPkHex).toLowerCase();
   return {
-    version: 2,
-    org,
+    version: 3,
+    domain,
+    org: domain,
     relayUrl: String(relayUrl || '').trim().replace(/\/+$/, ''),
     defaultPolicyTag: pol,
     orgRootSeedHex: orgRootSeedHex.toLowerCase(),
-    orgRootPkHex: orgClaim.orgRootPkHex.toLowerCase(),
+    domainPkHex,
+    orgRootPkHex: domainPkHex,
     shamirShares: splitShamir3of5(orgRootSeedHex),
     ...(escrowInfo ? { escrowShamirShares: splitShamir3of5(escrowInfo.escrowSeedHex) } : {}),
-    orgClaim,
+    domainClaim,
   };
 }
 
@@ -236,8 +277,9 @@ export function issueCollaboratorInvite(
   handle,
   { policyTag, validHours = 72, maxEpoch = 1 } = {},
 ) {
-  const cleanHandle = normalizeOrgLabel(handle);
-  const address = normalizeAddress(`o:${cleanHandle}@${vaultPayload.org}`);
+  const cleanHandle = normalizeLocalHandle(handle);
+  const domain = normalizeDomainName(vaultPayload.domain || vaultPayload.org);
+  const address = normalizeAddress(`${cleanHandle}@${domain}.fsmp`);
   const pol =
     policyTag === 'model-b'
       ? vaultPayload.defaultPolicyTag?.startsWith('model-b:')
@@ -261,7 +303,8 @@ export function issueCollaboratorInvite(
 
   return {
     format: 'fsmp-org-invite-v2',
-    org: vaultPayload.org,
+    domain,
+    org: domain,
     address,
     relayUrl: vaultPayload.relayUrl,
     policyTag: pol,
@@ -279,8 +322,9 @@ export function issuePreconfiguredMailbox(
   handle,
   { claimEpoch = 1, maxEpoch = claimEpoch, validDays = 365, policyMode = 'model-a', mailboxSeedHex = null } = {},
 ) {
-  const cleanHandle = normalizeOrgLabel(handle);
-  const address = normalizeAddress(`o:${cleanHandle}@${vaultPayload.org}`);
+  const cleanHandle = normalizeLocalHandle(handle);
+  const domain = normalizeDomainName(vaultPayload.domain || vaultPayload.org);
+  const address = normalizeAddress(`${cleanHandle}@${domain}.fsmp`);
   const seedHex = (mailboxSeedHex || bytesToHex(randomBytes(32))).toLowerCase();
   const mailboxSk = deriveMasterSkFromSeedHex(seedHex);
   const mailboxPkHex = bytesToHex(ed25519.getPublicKey(mailboxSk));
@@ -303,9 +347,9 @@ export function issuePreconfiguredMailbox(
   const cert2 = `cert2:${boundedMaxEpoch}:${expiresAtMs}:${certSigHex}`;
 
   return {
-    version: 2,
+    version: 3,
     address,
-    bridgeEmail: `${cleanHandle}@${vaultPayload.org}.o.fsmp`,
+    bridgeEmail: address,
     seedHex,
     relayUrls: [vaultPayload.relayUrl],
     policyMode: pol,
@@ -317,11 +361,8 @@ export function issuePreconfiguredMailbox(
 }
 
 export function redeemCollaboratorInvite(invite, mailboxSeedHex = null) {
-  if (
-    !invite ||
-    (invite.format !== 'fsmp-org-invite-v2' && invite.format !== 'fsmp-org-invite-v1')
-  ) {
-    throw new Error('Invalid .fsmp-invite file');
+  if (!invite || invite.format !== 'fsmp-org-invite-v2') {
+    throw new Error('Invalid .fsmp-invite file (v0.9 requires fsmp-org-invite-v2)');
   }
   const address = normalizeAddress(invite.address);
   const seedHex = (mailboxSeedHex || bytesToHex(randomBytes(32))).toLowerCase();
@@ -330,21 +371,14 @@ export function redeemCollaboratorInvite(invite, mailboxSeedHex = null) {
   const inviteSk = hexToBytes(invite.inviteSkHex);
   const invitePkHex = bytesToHex(ed25519.getPublicKey(inviteSk));
 
-  let chained;
-  if (invite.format === 'fsmp-org-invite-v2') {
-    const maxEpoch = Math.max(1, Number(invite.maxEpoch) || 1);
-    const digest = blake3(
-      utf8(
-        `FSMP-INVITE-BIND-v2|${address}|${mailboxPkHex}|${invitePkHex}|${maxEpoch}|${invite.expiresAtMs}`,
-      ),
-    );
-    const bindSigHex = bytesToHex(ed25519.sign(digest, inviteSk));
-    chained = `invite2:${invitePkHex}:${maxEpoch}:${invite.expiresAtMs}:${invite.grantSigHex.toLowerCase()}:${bindSigHex}`;
-  } else {
-    const digest = blake3(utf8(`FSMP-INVITE-BIND-v1|${address}|${mailboxPkHex}|${invitePkHex}`));
-    const bindSigHex = bytesToHex(ed25519.sign(digest, inviteSk));
-    chained = `invite1:${invitePkHex}:${invite.expiresAtMs}:${invite.grantSigHex.toLowerCase()}:${bindSigHex}`;
-  }
+  const maxEpoch = Math.max(1, Number(invite.maxEpoch) || 1);
+  const digest = blake3(
+    utf8(
+      `FSMP-INVITE-BIND-v2|${address}|${mailboxPkHex}|${invitePkHex}|${maxEpoch}|${invite.expiresAtMs}`,
+    ),
+  );
+  const bindSigHex = bytesToHex(ed25519.sign(digest, inviteSk));
+  const chained = `invite2:${invitePkHex}:${maxEpoch}:${invite.expiresAtMs}:${invite.grantSigHex.toLowerCase()}:${bindSigHex}`;
 
   return {
     address,
@@ -361,10 +395,11 @@ export function signOrgMailboxRevocation(
   handle,
   { minValidEpoch = 2, revokedEd25519PkHex = '*' } = {},
 ) {
-  const cleanHandle = normalizeOrgLabel(handle);
-  const address = normalizeAddress(`o:${cleanHandle}@${vaultPayload.org}`);
+  const cleanHandle = normalizeLocalHandle(handle);
+  const domain = normalizeDomainName(vaultPayload.domain || vaultPayload.org);
+  const address = normalizeAddress(`${cleanHandle}@${domain}.fsmp`);
   const rootSk = deriveOrgRootSkFromSeedHex(vaultPayload.orgRootSeedHex);
-  const orgRootPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
+  const domainPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
   const minEp = Math.max(2, Number(minValidEpoch) || 2);
   const timestampMs = Date.now();
   const revokedNorm =
@@ -372,12 +407,12 @@ export function signOrgMailboxRevocation(
       ? revokedEd25519PkHex.trim().toLowerCase()
       : '*';
   const digest = blake3(
-    utf8(`FSMP-ORG-REVOKE-v1|${address}|${orgRootPkHex}|${minEp}|${revokedNorm}|${timestampMs}`),
+    utf8(`FSMP-ORG-REVOKE-v1|${address}|${domainPkHex}|${minEp}|${revokedNorm}|${timestampMs}`),
   );
   const sigHex = bytesToHex(ed25519.sign(digest, rootSk));
   return {
     address,
-    orgRootPkHex,
+    domainPkHex,
     minValidEpoch: minEp,
     ...(revokedNorm !== '*' ? { revokedEd25519PkHex: revokedNorm } : {}),
     timestampMs,
@@ -428,9 +463,6 @@ export function deriveUsbQaMask(saltBytes, slotIndex, normalizedAnswer) {
 
 export function createPersonalUsbRecovery({ address, seedHex, relayUrls = [], qaList = [] }) {
   const cleanAddr = normalizeAddress(address);
-  if (!cleanAddr.startsWith('p:')) {
-    throw new Error('5-question USB recovery vault is reserved for personal (p:) mailboxes');
-  }
   if (!Array.isArray(qaList) || qaList.length !== 5) {
     throw new Error('Exactly 5 recovery questions and answers are required');
   }

@@ -10,8 +10,8 @@ use fips203::{
     traits::{Decaps, Encaps, KeyGen, SerDes},
 };
 use fsmp_identity::{
-    bind_org_invite_voucher, bind_org_invite_voucher_v2, derive_mailbox_tag, has_leading_zero_bits,
-    EnterprisePolicy, FsmpAddress,
+    bind_org_invite_voucher_v2, derive_mailbox_tag, has_leading_zero_bits, EnterprisePolicy,
+    FsmpAddress,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -1364,7 +1364,7 @@ pub fn open_asymmetric_frame_with_escrow(
 }
 
 /// Verifies that sender's claimed address, Ed25519 key, and X25519 static key inside the
-/// envelope match the resolved ledger `NameClaim` (preventing key-substitution spoofing).
+/// envelope match the resolved ledger `MailboxClaim` (preventing key-substitution spoofing).
 pub fn verify_sender_claim_binding(
     content: &EnvelopeContent,
     claim_address: &str,
@@ -1373,17 +1373,17 @@ pub fn verify_sender_claim_binding(
 ) -> Result<(), WireError> {
     if normalize_address(&content.sender_address) != normalize_address(claim_address) {
         return Err(WireError::AuthenticationFailed(
-            "sender address mismatch against verified NameClaim".to_string(),
+            "sender address mismatch against verified MailboxClaim".to_string(),
         ));
     }
     if hex::encode(content.sender_ed25519_pk) != claim_ed25519_pk_hex.to_ascii_lowercase() {
         return Err(WireError::AuthenticationFailed(
-            "sender Ed25519 key does not match verified NameClaim".to_string(),
+            "sender Ed25519 key does not match verified MailboxClaim".to_string(),
         ));
     }
     if hex::encode(content.sender_x25519_pk) != claim_x25519_pk_hex.to_ascii_lowercase() {
         return Err(WireError::AuthenticationFailed(
-            "sender X25519 static key does not match verified NameClaim".to_string(),
+            "sender X25519 static key does not match verified MailboxClaim".to_string(),
         ));
     }
     if let Some(ref receipt) = content.delivery_receipt {
@@ -1935,7 +1935,7 @@ pub fn redeem_org_invite_file(
     invite: &OrgInviteFile,
     mailbox_seed: &[u8; 32],
 ) -> Result<(FsmpAddress, String), WireError> {
-    if invite.format != "fsmp-org-invite-v2" && invite.format != "fsmp-org-invite-v1" {
+    if invite.format != "fsmp-org-invite-v2" {
         return Err(WireError::InvalidMagic);
     }
     let addr = FsmpAddress::parse(&invite.address)
@@ -1954,26 +1954,15 @@ pub fn redeem_org_invite_file(
     let master_sk = SigningKey::from_bytes(&master_sk_bytes);
     let emp_pk_hex = hex::encode(master_sk.verifying_key().to_bytes());
 
-    let chained_cert = if invite.format == "fsmp-org-invite-v2" {
-        bind_org_invite_voucher_v2(
-            &invite_sk,
-            &addr,
-            &emp_pk_hex,
-            invite.max_epoch.unwrap_or(1).max(1),
-            invite.expires_at_ms,
-            &invite.grant_sig_hex,
-        )
-        .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?
-    } else {
-        bind_org_invite_voucher(
-            &invite_sk,
-            &addr,
-            &emp_pk_hex,
-            invite.expires_at_ms,
-            &invite.grant_sig_hex,
-        )
-        .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?
-    };
+    let chained_cert = bind_org_invite_voucher_v2(
+        &invite_sk,
+        &addr,
+        &emp_pk_hex,
+        invite.max_epoch.unwrap_or(1).max(1),
+        invite.expires_at_ms,
+        &invite.grant_sig_hex,
+    )
+    .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?;
 
     let _policy = EnterprisePolicy::from_policy_tag(&invite.policy_tag)
         .map_err(|e| WireError::AuthenticationFailed(e.to_string()))?;
@@ -2431,10 +2420,10 @@ mod tests {
             thread_id: "thr-001".to_string(),
             in_reply_to: None,
             sent_at_utc: "2026-12-17T10:00:00Z".to_string(),
-            sender_address: "p:alice".to_string(),
+            sender_address: "alice@celeste-aaaa.fsmp".to_string(),
             sender_ed25519_pk: sender_ed_pk,
             sender_x25519_pk: sender_x_pk,
-            recipient_address: "o:bob@acme".to_string(),
+            recipient_address: "bob@acme-aaaa.fsmp".to_string(),
             subject: "FSMP02 Sovereign Test".to_string(),
             body_markdown: "Hello Post-Quantum World!".to_string(),
             reply_pass_token: Some([99u8; 32]),
@@ -2500,7 +2489,7 @@ mod tests {
                 assert_eq!(env.content.body_markdown, "Hello Post-Quantum World!");
                 assert!(verify_sender_claim_binding(
                     &env.content,
-                    "p:alice",
+                    "alice@celeste-aaaa.fsmp",
                     &hex::encode(sender_ed.verifying_key().to_bytes()),
                     &hex::encode(sender_x_pub),
                 )
@@ -2529,7 +2518,7 @@ mod tests {
         // while writing Alice's keys inside content: verify_sender_claim_binding rejects it OR MAC fails!
         // First: if Eve tries using Alice's sender_x_pk inside EnvelopeContent while encrypting with Eve's key:
         let mut fake_content = base_content(sender_ed.verifying_key().to_bytes(), sender_x_pk);
-        fake_content.sender_address = "p:alice".to_string();
+        fake_content.sender_address = "alice@celeste-aaaa.fsmp".to_string();
         let frame_from_eve = seal_envelope(
             fake_content,
             AuthMode::DeniableConfidential,
@@ -2547,10 +2536,10 @@ mod tests {
 
         let opened = open_asymmetric_frame(&frame_from_eve, &recipient_kp).unwrap();
         let env = opened.envelope.unwrap();
-        // Eve's true static key inside the envelope fails Alice's NameClaim binding!
+        // Eve's true static key inside the envelope fails Alice's MailboxClaim binding!
         assert!(verify_sender_claim_binding(
             &env.content,
-            "p:alice",
+            "alice@celeste-aaaa.fsmp",
             &hex::encode(sender_ed.verifying_key().to_bytes()),
             &hex::encode(sender_x_pk),
         )
@@ -2595,7 +2584,7 @@ mod tests {
         let receipt = sign_delivery_receipt(
             "msg-001",
             &hex::encode([0xABu8; 32]),
-            "o:bob@acme",
+            "bob@acme-aaaa.fsmp",
             &recip_ed,
             "2026-12-17T10:05:00Z",
         );
@@ -2657,7 +2646,7 @@ mod tests {
     fn argon2id_cert_roundtrip_and_v1_fallback() {
         let payload = MailboxCertPayload {
             version: 1,
-            address: "p:alice.smith".to_string(),
+            address: "alice.smith@celeste-aaaa.fsmp".to_string(),
             seed_hex: "11".repeat(32),
             relay_urls: vec!["https://relay-a.acme.example".to_string()],
             policy_mode: "model-a".to_string(),
@@ -2666,14 +2655,14 @@ mod tests {
         };
         assert!(encrypt_sovereign_cert(
             "personal-or-mailbox",
-            "p:alice.smith",
+            "alice.smith@celeste-aaaa.fsmp",
             "too-short-12ch",
             &payload
         )
         .is_err());
         let env = encrypt_sovereign_cert(
             "personal-or-mailbox",
-            "p:alice.smith",
+            "alice.smith@celeste-aaaa.fsmp",
             "luna-bosco-fiume-sole-2026",
             &payload,
         )
@@ -2682,7 +2671,7 @@ mod tests {
         assert!(env.kdf.starts_with("argon2id-"));
         let decoded: MailboxCertPayload =
             decrypt_sovereign_cert(&env, "luna-bosco-fiume-sole-2026").unwrap();
-        assert_eq!(decoded.address, "p:alice.smith");
+        assert_eq!(decoded.address, "alice.smith@celeste-aaaa.fsmp");
         assert!(decrypt_sovereign_cert::<MailboxCertPayload>(&env, "wrong-pass-at-least-16").is_err());
 
         // Cross-language Argon2id test vector matching @noble/hashes in Node/Web
@@ -2807,7 +2796,7 @@ mod tests {
         let accounts = vec![
             MailboxCertPayload {
                 version: 1,
-                address: "p:alice.stel01".to_string(),
+                address: "alice@celeste-aaaa.fsmp".to_string(),
                 seed_hex: "11".repeat(32),
                 relay_urls: vec![
                     "https://relay-a.acme.example".to_string(),
@@ -2819,7 +2808,7 @@ mod tests {
             },
             MailboxCertPayload {
                 version: 1,
-                address: "o:alice@acme".to_string(),
+                address: "alice@acme-bbbb.fsmp".to_string(),
                 seed_hex: "22".repeat(32),
                 relay_urls: vec!["https://relay-a.acme.example".to_string()],
                 policy_mode: "model-a".to_string(),
@@ -2837,20 +2826,20 @@ mod tests {
         assert_eq!(vault_env.cert_kind, "multi-account-vault");
         let restored = decrypt_any_vault_or_cert(&vault_env, &pass).unwrap();
         assert_eq!(restored.len(), 2);
-        assert_eq!(restored[0].address, "p:alice.stel01");
-        assert_eq!(restored[1].address, "o:alice@acme");
+        assert_eq!(restored[0].address, "alice@celeste-aaaa.fsmp");
+        assert_eq!(restored[1].address, "alice@acme-bbbb.fsmp");
 
         // Backward-compatible single .fsmpid decryption via unified helper
         let single_env = encrypt_sovereign_cert(
             "personal-or-mailbox",
-            "p:alice.stel01",
+            "alice@celeste-aaaa.fsmp",
             &pass,
             &accounts[0],
         )
         .unwrap();
         let restored_single = decrypt_any_vault_or_cert(&single_env, &pass).unwrap();
         assert_eq!(restored_single.len(), 1);
-        assert_eq!(restored_single[0].address, "p:alice.stel01");
+        assert_eq!(restored_single[0].address, "alice@celeste-aaaa.fsmp");
     }
 
     #[test]
@@ -2869,7 +2858,7 @@ mod tests {
             exported_at_utc: "2026-12-17T18:05:00Z".to_string(),
             accounts: vec![MailboxCertPayload {
                 version: 1,
-                address: "p:bob.stel09".to_string(),
+                address: "bob@celeste-aaaa.fsmp".to_string(),
                 seed_hex: "55".repeat(32),
                 relay_urls: vec!["https://relay-a.acme.example".to_string()],
                 policy_mode: "model-a".to_string(),
@@ -2887,7 +2876,7 @@ mod tests {
         let ct = hex::decode(&bundle.ciphertext_hex).unwrap();
         let opened = receiver.open_fulfilled(&kem_ct, &nonce, &ct).unwrap();
         assert_eq!(opened.accounts.len(), 1);
-        assert_eq!(opened.accounts[0].address, "p:bob.stel09");
+        assert_eq!(opened.accounts[0].address, "bob@celeste-aaaa.fsmp");
         assert_eq!(opened.accounts[0].seed_hex, "55".repeat(32));
 
         // Relay MITM key substitution must fail tag verification BEFORE encapsulation

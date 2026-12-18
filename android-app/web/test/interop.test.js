@@ -3,8 +3,9 @@ import test from 'node:test';
 import {
   buildRelayAuthHeaders,
   bytesToHex,
+  deriveDomainTag4,
   deriveIdentityFromSeed,
-  deriveMnemonicTag,
+  deriveSovereignDomain,
   hexToBytes,
   labelSkeleton,
   mineAndSignClaim,
@@ -13,7 +14,10 @@ import {
   prefixBucketHex,
   randomBytes,
   recoverSecret,
+  reservedSkeletonsBlake3Hex,
+  reservedSkeletonsCount,
   sealEnvelopeFrame,
+  signCdsGenesisBind,
   signDeliveryReceipt,
   signPrekeyRecord,
   splitSecret,
@@ -35,10 +39,11 @@ import {
   redeemCollaboratorInvite,
 } from '../src/cert-crypto.js';
 
-const RELAY_URL = process.env.FSMP_RELAY_URL || 'http://fsmp.lan';
+const RELAY_URL = process.env.FSMP_RELAY_URL || 'http://127.0.0.1:7700';
 const ALICE_HTTP = process.env.ALICE_HTTP_URL || 'http://127.0.0.1:7780';
 const ALICE_ADMIN_TOKEN =
   process.env.FSMP_ADMIN_TOKEN || 'lab-admin-token-alice-0123456789abcdef';
+const LAB_ALICE_ADDR = process.env.LAB_ALICE_ADDR || 'alice@celeste-aaaa.fsmp';
 
 function aliceHeaders(extra = {}) {
   return {
@@ -47,17 +52,24 @@ function aliceHeaders(extra = {}) {
   };
 }
 
-test('Android Core Unit: IETF X-Wing PQ, FSMP02 frames, 2-DH Deniable anti-spoofing & Argon2id', () => {
+test('Android Core Unit: v0.9 .fsmp domains, IETF X-Wing PQ, FSMP02 frames, 2-DH Deniable & Argon2id', () => {
   const seed = randomBytes(32);
-  const alice = deriveIdentityFromSeed('p:unit.alice', seed);
-  const bob = deriveIdentityFromSeed('o:unit@acme', randomBytes(32));
-  const eve = deriveIdentityFromSeed('p:unit.alice', randomBytes(32));
+  const alice = deriveIdentityFromSeed('alice@celeste-aaaa.fsmp', seed);
+  const bob = deriveIdentityFromSeed('unit@acme-bbbb.fsmp', randomBytes(32));
+  const eve = deriveIdentityFromSeed('alice@celeste-aaaa.fsmp', randomBytes(32));
   const aliceClaim = mineAndSignClaim(alice, 10);
   const bobClaim = mineAndSignClaim(bob, 10);
 
-  // Mnemonic tag format: 4 ASCII letters + 2 digits (after "stela" -> "stel" fix)
-  const tag = deriveMnemonicTag(alice.masterPk);
-  assert.match(tag, /^[a-z]{4}\d{2}$/);
+  // Domain tag4 + reserved brand skeleton blocklist parity
+  assert.ok(reservedSkeletonsCount() >= 1000);
+  assert.equal(reservedSkeletonsBlake3Hex().length, 64);
+  const domTag = deriveDomainTag4(new Uint8Array(32).fill(0x44));
+  assert.match(domTag, /^[a-z2-7]{4}$/);
+  assert.throws(() => deriveSovereignDomain('gmail', new Uint8Array(32).fill(0x44)));
+  assert.throws(() => deriveSovereignDomain('un1cred1t', new Uint8Array(32).fill(0x44)));
+  assert.throws(() => normalizeAddress('p:alice'));
+  assert.throws(() => normalizeAddress('bad@gmail-aaaa.fsmp'));
+  assert.equal(normalizeAddress('Info@UniCredit.IT.fsmp'), 'info@unicredit.it.fsmp');
 
   const receipt = signDeliveryReceipt({
     msgId: 'msg-rcpt-unit',
@@ -112,20 +124,20 @@ test('Android Core Unit: IETF X-Wing PQ, FSMP02 frames, 2-DH Deniable anti-spoof
   // Cross-language Argon2id test vector + v2 cert encryption roundtrip
   const vec = deriveCertKeyArgon2id('test-passphrase-16chars', new Uint8Array(16).fill(7));
   assert.ok(bytesToHex(vec).startsWith('eaa4cd980195a006'));
-  const certEnv = encryptSovereignCert('personal', 'p:unit.alice', 'test-passphrase-16chars', {
-    address: 'p:unit.alice',
+  const certEnv = encryptSovereignCert('personal', 'alice@celeste-aaaa.fsmp', 'test-passphrase-16chars', {
+    address: 'alice@celeste-aaaa.fsmp',
     seedHex: bytesToHex(seed),
   });
   assert.equal(certEnv.format, 'fsmp-encrypted-cert-v2');
   const certDec = decryptSovereignCert(certEnv, 'test-passphrase-16chars');
-  assert.equal(certDec.address, 'p:unit.alice');
+  assert.equal(certDec.address, 'alice@celeste-aaaa.fsmp');
 
   const shares = splitSecret(seed, 3, 5);
   const rec = recoverSecret([shares[0], shares[2], shares[4]]);
   assert.equal(Buffer.compare(seed, rec), 0);
 
   // Milestone 4: PQXDH prekey hint + forward secrecy, org Model B escrow, and cert2/invite2
-  const otkId = deriveIdentityFromSeed('o:unit@acme', randomBytes(32));
+  const otkId = deriveIdentityFromSeed('unit@acme-bbbb.fsmp', randomBytes(32));
   const otkRec = {
     ...signPrekeyRecord({
       identity: bob,
@@ -156,13 +168,15 @@ test('Android Core Unit: IETF X-Wing PQ, FSMP02 frames, 2-DH Deniable anti-spoof
   const orgRootSeedHex = '33'.repeat(32);
   const escPol = deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, 3, 5);
   assert.ok(escPol.policyTag.startsWith('model-b:3-of-5:'));
-  const vault = { org: 'unitcorp', relayUrl: 'https://fsmp.invalid', orgRootSeedHex, defaultPolicyTag: escPol.policyTag };
+  const vault = { domain: 'unitcorp-aaaa', org: 'unitcorp-aaaa', relayUrl: 'https://fsmp.invalid', orgRootSeedHex, defaultPolicyTag: escPol.policyTag };
   const inv2 = issueCollaboratorInvite(vault, 'carol', { maxEpoch: 2 });
   assert.equal(inv2.format, 'fsmp-org-invite-v2');
+  assert.equal(inv2.address, 'carol@unitcorp-aaaa.fsmp');
   const red2 = redeemCollaboratorInvite(inv2);
   assert.ok(red2.fsmpOrgCert.includes(':invite2:'));
   const pre2 = issuePreconfiguredMailbox(vault, 'dave', { claimEpoch: 2, policyMode: 'model-b' });
   assert.ok(pre2.fsmpOrgCert.includes(':cert2:2:'));
+  assert.equal(pre2.bridgeEmail, 'dave@unitcorp-aaaa.fsmp');
 
   // Audit v0.8.1 Phase 3: M-01 Model B AAD tamper, M-05 Shamir validation, H-04 homoglyphs, C-01 tag mismatch
   const escrowFrame = sealEnvelopeFrame({
@@ -186,7 +200,7 @@ test('Android Core Unit: IETF X-Wing PQ, FSMP02 frames, 2-DH Deniable anti-spoof
 
   assert.equal(labelSkeleton('al1ce0'), labelSkeleton('allceo'));
   assert.equal(labelSkeleton('arnanda'), labelSkeleton('amanda'));
-  assert.throws(() => normalizeAddress('o:bad@a..b'));
+  assert.throws(() => normalizeAddress('bad@a..b.fsmp'));
   assert.throws(() => verifyClaimAndProof({ ...aliceClaim, mailboxTagHex: 'aa'.repeat(32) }, '00'.repeat(32), { siblings: [], rootHex: '00'.repeat(32) }, 0));
 });
 
@@ -194,28 +208,29 @@ test(
   'LIVE Interop: Android JS Core <-> Relay <-> Rust alice-pc',
   { skip: process.env.FSMP_LIVE_INTEROP !== '1' },
   async () => {
-  const mobileAddr = `p:android.test.${Math.floor(Math.random() * 100000)}`;
+  const labDom = LAB_ALICE_ADDR.split('@')[1].replace(/\.fsmp$/, '');
+  const mobileAddr = `android.test.${Math.floor(Math.random() * 100000)}@${labDom}.fsmp`;
   const mobile = deriveIdentityFromSeed(mobileAddr, randomBytes(32));
   const claim = mineAndSignClaim(mobile, 14);
 
-  const claimRes = await fetch(`${RELAY_URL}/api/v1/ledger/claim`, {
+  const claimRes = await fetch(`${RELAY_URL}/api/v1/cds/claim`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(claim),
   });
   assert.equal(claimRes.status, 200);
   const claimBody = await claimRes.json();
-  verifyClaimAndProof(claim, claimBody.claimHashHex, claimBody.proof, 14);
+  verifyClaimAndProof(claimBody.claim || claim, claimBody.claimHashHex, claimBody.proof, 14);
   if (claimBody.sth) verifyKtSth(claimBody.sth);
   if (claimBody.sth && claimBody.ktProof) verifyKtInclusionProof(claimBody.ktProof, claimBody.sth);
 
-  // 1. Resolve Rust alice-pc (p:alice) via 16-bit k-anonymous bucket on http://fsmp.lan
-  const prefix = prefixBucketHex('p:alice');
-  const bucketRes = await fetch(`${RELAY_URL}/api/v1/ledger/bucket/${prefix}`);
+  // 1. Resolve Rust alice-pc via 16-bit k-anonymous domain bucket
+  const prefix = prefixBucketHex(LAB_ALICE_ADDR);
+  const bucketRes = await fetch(`${RELAY_URL}/api/v1/cds/domain/${encodeURIComponent(labDom)}/bucket/${prefix}`);
   assert.equal(bucketRes.status, 200);
   const bucket = await bucketRes.json();
-  const aliceEntry = bucket.entries.find((e) => e.claim.address === 'p:alice');
-  assert.ok(aliceEntry, 'p:alice must be registered on http://fsmp.lan');
+  const aliceEntry = bucket.entries.find((e) => e.claim.address === LAB_ALICE_ADDR);
+  assert.ok(aliceEntry, `${LAB_ALICE_ADDR} must be registered on ${RELAY_URL}`);
   verifyClaimAndProof(aliceEntry.claim, aliceEntry.claimHashHex, aliceEntry.proof, 14);
 
   // 2. Seal & send 4096B Post-Quantum FSMP02 X-Wing message from Android JS -> Rust alice-pc
@@ -291,7 +306,7 @@ test(
   }
   assert.ok(openedReply, 'Android JS core should receive Rust reply frame');
   assert.equal(openedReply.content.bodyMarkdown, replyMarker);
-  assert.equal(openedReply.content.senderAddress, 'p:alice');
+  assert.equal(openedReply.content.senderAddress, LAB_ALICE_ADDR);
   assert.equal(openedReply.authMode, 'DeniableConfidential');
 
   // 6. Send signed Delete-on-ACK and confirm relay deleted parked frame

@@ -10,7 +10,7 @@ KEYSTORE_DIR="${APP_DIR}/keystore"
 SDK_CACHE="${FSMP_ANDROID_SDK_CACHE:-${HOME}/.cache/fsmp-android-sdk}"
 NDK_CACHE="${FSMP_ANDROID_NDK_CACHE:-${HOME}/.cache/fsmp-android-ndk}"
 CARGO_CACHE="${FSMP_ANDROID_CARGO_CACHE:-${HOME}/.cache/fsmp-cargo-android}"
-APK_OUT="${DIST_DIR}/FSMP-Mail-v0.8.1.apk"
+APK_OUT="${DIST_DIR}/FSMP-Mail-v0.9.0.apk"
 APK_LATEST_OUT="${DIST_DIR}/FSMP-Mail-latest.apk"
 
 mkdir -p "${BUILD_DIR}/jni/lib/arm64-v8a" "${DIST_DIR}" "${KEYSTORE_DIR}" "${SDK_CACHE}" "${NDK_CACHE}" "${CARGO_CACHE}"
@@ -125,10 +125,10 @@ docker run --rm \
       --ks-pass pass:fsmpalpha2026 \
       --key-pass pass:fsmpalpha2026 \
       --ks-key-alias fsmpalpha \
-      --out /work/dist/FSMP-Mail-v0.8.1.apk \
+      --out /work/dist/FSMP-Mail-v0.9.0.apk \
       "${BLD}/aligned.apk"
 
-    "${BT}/apksigner" verify --verbose /work/dist/FSMP-Mail-v0.8.1.apk
+    "${BT}/apksigner" verify --verbose /work/dist/FSMP-Mail-v0.9.0.apk
     chown -R "$(stat -c %u:%g /work)" "${BLD}" /work/dist
   '
 
