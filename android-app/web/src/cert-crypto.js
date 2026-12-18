@@ -207,19 +207,28 @@ export function mineOrgRootClaim(
   const rootSk = deriveOrgRootSkFromSeedHex(orgRootSeedHex);
   const domainPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
   const clean = String(baseOrFqdn || '').trim().toLowerCase().replace(/\.fsmp$/, '');
+  const cleanMode = String(mode || 'org').trim().toLowerCase();
+  if (cleanMode === 'org' && !clean.includes('.')) {
+    throw new Error(
+      'Organizational domains (mode=org) MUST use an official DNS domain FQDN (e.g. casadelcuscinetto.it or acme.example)',
+    );
+  }
+  if (cleanMode === 'open' && clean.includes('.')) {
+    throw new Error('DNS-anchored <fqdn>.fsmp domains are strictly reserved for organizational mode (mode=org)');
+  }
   const domain = clean.includes('.')
     ? normalizeDomainName(clean)
     : clean.includes('-') && /^[a-z2-7]{4}$/.test(clean.split('-').pop()) && clean.split('-').pop() === deriveDomainTag4(hexToBytes(domainPkHex))
       ? normalizeDomainName(clean)
       : deriveSovereignDomain(clean, hexToBytes(domainPkHex));
   const resolvedPolicyTag =
-    mode === 'open'
+    cleanMode === 'open'
       ? 'model-a'
       : defaultPolicyTag === 'model-b'
         ? deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, 3, 5).policyTag
         : defaultPolicyTag;
   const originPk = String(originRelayPkHex || '').trim().toLowerCase() || domainPkHex;
-  const prefix = `FSMP-DOMAIN-ROOT-v2|${domain}|${domainPkHex}|${mode}|${resolvedPolicyTag}|${originPk}|1|${createdAtMs}|`;
+  const prefix = `FSMP-DOMAIN-ROOT-v2|${domain}|${domainPkHex}|${cleanMode}|${resolvedPolicyTag}|${originPk}|1|${createdAtMs}|`;
   for (let nonce = 0; ; nonce++) {
     const hash = blake3(utf8(`${prefix}${nonce}`));
     if (hasLeadingZeroBits(hash, powBits)) {
@@ -231,7 +240,7 @@ export function mineOrgRootClaim(
         domainClaim: {
           domain,
           domainPkHex,
-          mode,
+          mode: cleanMode,
           defaultPolicyTag: resolvedPolicyTag,
           originRelayPkHex: originPk,
           epoch: 1,
@@ -252,8 +261,29 @@ export function signDomainDnsProof(fqdn, orgRootSeedHex, mode = 'org') {
   return bytesToHex(ed25519.sign(digest, rootSk));
 }
 
+export function formatDomainDnsTxtRecord(fqdn, orgRootSeedHex, mode = 'org') {
+  const clean = normalizeDomainName(fqdn);
+  if (!clean.includes('.')) {
+    throw new Error('DNS TXT record requires an official FQDN (e.g. company.it or acme.example)');
+  }
+  const rootSk = deriveOrgRootSkFromSeedHex(orgRootSeedHex);
+  const domainPkHex = bytesToHex(ed25519.getPublicKey(rootSk));
+  const sigHex = signDomainDnsProof(clean, orgRootSeedHex, mode);
+  return {
+    domain: clean,
+    host: `_fsmp.${clean}`,
+    value: `v=fsmp1; domain=${clean}; mode=${mode}; pk=${domainPkHex}; sig=${sigHex}`,
+    domainPkHex,
+    sigHex,
+  };
+}
+
 export function buildOrgRootVaultPayload(domainName, relayUrl, orgRootSeedHex, domainClaim, defaultPolicyTag = 'model-a') {
   const domain = normalizeDomainName(domainName);
+  const claimMode = String(domainClaim?.mode || 'org').trim().toLowerCase();
+  if (claimMode === 'org' && !domain.includes('.')) {
+    throw new Error('Organizational vaults (mode=org) require a DNS-anchored <fqdn>.fsmp domain');
+  }
   const pol = domainClaim?.defaultPolicyTag || defaultPolicyTag;
   const escrowInfo = pol.startsWith('model-b:') ? deriveOrgEscrowPolicyFromSeedHex(orgRootSeedHex, 3, 5) : null;
   const domainPkHex = (domainClaim.domainPkHex || domainClaim.orgRootPkHex).toLowerCase();

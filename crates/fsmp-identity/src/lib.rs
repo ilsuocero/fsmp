@@ -82,10 +82,10 @@ fn is_valid_local_label(s: &str) -> bool {
 }
 
 fn is_valid_sovereign_base(s: &str) -> bool {
-    (3..=32).contains(&s.len())
+    (4..=24).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         && s.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
         && !s.contains("--")
         && !label_skeleton(s).is_empty()
@@ -254,6 +254,14 @@ impl FsmpAddress {
 
     pub fn domain_str(&self) -> String {
         self.domain.as_str()
+    }
+
+    pub fn sender_class_label(&self) -> &'static str {
+        if self.domain.is_dns_anchored() {
+            "org-dns-verified"
+        } else {
+            "personal-open"
+        }
     }
 
     pub fn address_hash(&self) -> [u8; 32] {
@@ -467,6 +475,19 @@ impl DomainRootClaim {
         }
         EnterprisePolicy::from_policy_tag(default_policy_tag)?;
         let dom = FsmpDomain::parse(domain)?;
+        match (&dom, mode) {
+            (FsmpDomain::Sovereign { .. }, DomainMode::Org) => {
+                return Err(IdentityError::InvalidPolicy(
+                    "sovereign <base>-<tag4>.fsmp domains are strictly open community domains (organizations must use a DNS-verified <fqdn>.fsmp domain)".to_string(),
+                ));
+            }
+            (FsmpDomain::DnsAnchored { .. }, DomainMode::Open) => {
+                return Err(IdentityError::InvalidPolicy(
+                    "DNS-anchored <fqdn>.fsmp domains are strictly reserved for verified organizational mode (mode=org)".to_string(),
+                ));
+            }
+            _ => {}
+        }
         let pk_bytes = signing_key.verifying_key().to_bytes();
         if let FsmpDomain::Sovereign { ref tag4, .. } = dom {
             if *tag4 != derive_domain_tag4(&pk_bytes) {
@@ -533,6 +554,19 @@ impl DomainRootClaim {
         }
         EnterprisePolicy::from_policy_tag(&self.default_policy_tag)?;
         let dom = FsmpDomain::parse(&self.domain)?;
+        match (&dom, self.mode) {
+            (FsmpDomain::Sovereign { .. }, DomainMode::Org) => {
+                return Err(IdentityError::InvalidPolicy(
+                    "sovereign <base>-<tag4>.fsmp domains are strictly open community domains (organizations must use a DNS-verified <fqdn>.fsmp domain)".to_string(),
+                ));
+            }
+            (FsmpDomain::DnsAnchored { .. }, DomainMode::Open) => {
+                return Err(IdentityError::InvalidPolicy(
+                    "DNS-anchored <fqdn>.fsmp domains are strictly reserved for verified organizational mode (mode=org)".to_string(),
+                ));
+            }
+            _ => {}
+        }
         let origin_bytes = hex::decode(self.origin_relay_pk_hex.trim())
             .map_err(|e| IdentityError::InvalidHex(e.to_string()))?;
         if origin_bytes.len() != 32 || origin_bytes.iter().all(|&b| b == 0) {
@@ -1917,9 +1951,9 @@ mod tests {
         let emp_sk = SigningKey::from_bytes(&[32u8; 32]);
         let inv_sk = SigningKey::from_bytes(&[33u8; 32]);
         let relay_pk_hex = hex::encode([0x66u8; 32]);
-        let dom = derive_sovereign_domain("acme-corp", &org_sk.verifying_key().to_bytes()).unwrap();
+        let dom = "acme.example";
         let dom_claim = DomainRootClaim::mine_and_sign(
-            &dom,
+            dom,
             &org_sk,
             DomainMode::Org,
             "model-a",
@@ -1931,7 +1965,71 @@ mod tests {
         .unwrap();
         assert!(dom_claim.verify(8).is_ok());
 
+        // Strict 1:1 separation: sovereign cannot use Org, DNS cannot use Open
+        let sov_dom =
+            derive_sovereign_domain("celeste", &org_sk.verifying_key().to_bytes()).unwrap();
+        assert!(matches!(
+            DomainRootClaim::mine_and_sign(
+                &sov_dom,
+                &org_sk,
+                DomainMode::Org,
+                "model-a",
+                &relay_pk_hex,
+                1,
+                1_750_000_000_000,
+                4,
+            ),
+            Err(IdentityError::InvalidPolicy(_))
+        ));
+        assert!(matches!(
+            DomainRootClaim::mine_and_sign(
+                "acme.example",
+                &org_sk,
+                DomainMode::Open,
+                "model-a",
+                &relay_pk_hex,
+                1,
+                1_750_000_000_000,
+                4,
+            ),
+            Err(IdentityError::InvalidPolicy(_))
+        ));
+
+        // Common-sense sovereign base rules and multilingual blocklist
+        assert!(matches!(
+            derive_sovereign_domain("abc", &org_sk.verifying_key().to_bytes()),
+            Err(IdentityError::InvalidAddress(_))
+        ));
+        assert!(matches!(
+            derive_sovereign_domain("1celeste", &org_sk.verifying_key().to_bytes()),
+            Err(IdentityError::InvalidAddress(_))
+        ));
+        for blocked in [
+            "ministero",
+            "comune",
+            "questura",
+            "finanzamt",
+            "gendarmerie",
+            "ayuntamiento",
+            "shurta",
+            "zhengfu",
+            "keisatsu",
+            "poste",
+        ] {
+            assert!(
+                matches!(
+                    derive_sovereign_domain(blocked, &org_sk.verifying_key().to_bytes()),
+                    Err(IdentityError::ReservedDomain(_))
+                ),
+                "expected '{blocked}' to be blocked"
+            );
+        }
+        assert!(derive_sovereign_domain("postalibera", &org_sk.verifying_key().to_bytes()).is_ok());
+
         let addr = FsmpAddress::parse(&format!("bob.rossi@{dom}.fsmp")).unwrap();
+        assert_eq!(addr.sender_class_label(), "org-dns-verified");
+        let open_addr = FsmpAddress::parse(&format!("alice@{sov_dom}.fsmp")).unwrap();
+        assert_eq!(open_addr.sender_class_label(), "personal-open");
         let emp_pk = hex::encode(emp_sk.verifying_key().to_bytes());
         let emp_mbox_tag = derive_mailbox_tag(&emp_sk.verifying_key().to_bytes());
         let inv_pk = hex::encode(inv_sk.verifying_key().to_bytes());

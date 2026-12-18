@@ -239,7 +239,7 @@ const acmeRootSeedHex = '33'.repeat(32);
 const acmeRootSk = deriveOrgRootSkFromSeedHex(acmeRootSeedHex);
 const acmePkHex = bytesToHex(ed25519.getPublicKey(acmeRootSk));
 const acmeTag4 = deriveDomainTag4(hexToBytes(acmePkHex));
-const acmeDomain = deriveSovereignDomain('acme', hexToBytes(acmePkHex));
+const acmeDomain = 'acme.example';
 
 const linceSeedHex = '55'.repeat(32);
 const linceSk = blake3(concatBytesLocal([utf8('FSMP-DOMAIN-ROOT-SK-v2'), hexToBytes(linceSeedHex)]));
@@ -349,8 +349,9 @@ for (let nonce = 0; ; nonce++) {
     break;
   }
 }
-const dnsOrgFqdn = 'corp.example.com';
+const dnsOrgFqdn = 'acme.example';
 const dnsProofSigHex = signDomainDnsProof(dnsOrgFqdn, acmeRootSeedHex, 'org');
+const dnsTxtRecord = `v=fsmp1; domain=${dnsOrgFqdn}; mode=org; pk=${acmePkHex}; sig=${dnsProofSigHex}`;
 
 const domainRootClaim = {
   openCanonical: computeDomainRootCanonical(openDomainClaim),
@@ -366,6 +367,7 @@ const domainRootClaim = {
     domainPkHex: acmePkHex,
     mode: 'org',
     sigHex: dnsProofSigHex,
+    txtRecord: dnsTxtRecord,
   },
 };
 

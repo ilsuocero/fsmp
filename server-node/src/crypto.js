@@ -135,9 +135,9 @@ export function isValidLabel(s) {
 function isValidSovereignBase(s) {
   return (
     typeof s === 'string' &&
-    s.length >= 3 &&
-    s.length <= 32 &&
-    /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(s) &&
+    s.length >= 4 &&
+    s.length <= 24 &&
+    /^[a-z][a-z0-9-]*[a-z0-9]$/.test(s) &&
     !s.includes('--') &&
     labelSkeleton(s).length > 0
   );
@@ -317,10 +317,23 @@ export function mineAndSignDomainRootClaim({
   const sk = typeof domainSk === 'string' ? hexToBytes(domainSk) : domainSk;
   const domainPkHex = bytesToHex(ed25519.getPublicKey(sk));
   const domInfo = parseDomainName(domain);
+  const cleanMode = String(mode || '').trim().toLowerCase();
+  if (domInfo.kind === 'sovereign' && cleanMode !== 'open') {
+    throw Object.assign(
+      new Error('Sovereign <base>-<tag4>.fsmp domains must use mode="open" (organizations require a DNS <fqdn>.fsmp domain)'),
+      { statusCode: 400 },
+    );
+  }
+  if (domInfo.kind === 'dns' && cleanMode !== 'org') {
+    throw Object.assign(
+      new Error('DNS-anchored <fqdn>.fsmp domains must use mode="org"'),
+      { statusCode: 400 },
+    );
+  }
   if (domInfo.kind === 'sovereign' && domInfo.tag4 !== deriveDomainTag4(hexToBytes(domainPkHex))) {
     throw new Error('Domain tag4 does not match domain public key');
   }
-  if (mode === 'open' && defaultPolicyTag !== 'model-a') {
+  if (cleanMode === 'open' && defaultPolicyTag !== 'model-a') {
     throw new Error('Open domains must enforce model-a');
   }
   validatePolicyTag(defaultPolicyTag);
@@ -331,7 +344,7 @@ export function mineAndSignDomainRootClaim({
   const base = {
     domain: domInfo.domain,
     domainPkHex,
-    mode,
+    mode: cleanMode,
     defaultPolicyTag,
     originRelayPkHex: cleanOrigin,
     epoch,
@@ -358,6 +371,18 @@ export function verifyDomainRootClaim(rawClaim, requiredPowBits) {
   const mode = String(rawClaim.mode || '').trim().toLowerCase();
   if (mode !== 'open' && mode !== 'org') {
     throw new Error('Domain mode must be open or org');
+  }
+  if (domInfo.kind === 'sovereign' && mode !== 'open') {
+    throw Object.assign(
+      new Error('Sovereign <base>-<tag4>.fsmp domains must use mode="open" (organizations require a DNS <fqdn>.fsmp domain)'),
+      { statusCode: 400 },
+    );
+  }
+  if (domInfo.kind === 'dns' && mode !== 'org') {
+    throw Object.assign(
+      new Error('DNS-anchored <fqdn>.fsmp domains must use mode="org"'),
+      { statusCode: 400 },
+    );
   }
   const domainPk = hexToBytes(rawClaim.domainPkHex);
   const originRelayPk = hexToBytes(rawClaim.originRelayPkHex);
@@ -431,6 +456,12 @@ export function computeDomainDnsDigest(fqdn, domainPkHex, mode) {
   const cleanMode = String(mode || '').trim().toLowerCase();
   if (cleanMode !== 'open' && cleanMode !== 'org') throw new Error('Invalid mode');
   return blake3(utf8(`FSMP-DOM-DNS-v2|${info.fqdn}|${cleanPk}|${cleanMode}`));
+}
+
+export function signDomainDnsProof(domainSk, fqdn, mode = 'org') {
+  const sk = typeof domainSk === 'string' ? hexToBytes(domainSk) : domainSk;
+  const pkHex = bytesToHex(ed25519.getPublicKey(sk));
+  return bytesToHex(ed25519.sign(computeDomainDnsDigest(fqdn, pkHex, mode), sk));
 }
 
 export function verifyDomainDnsProof(fqdn, domainPkHex, mode, sigHex) {

@@ -144,9 +144,9 @@ export function isValidLabel(s) {
 function isValidSovereignBase(s) {
   return (
     typeof s === 'string' &&
-    s.length >= 3 &&
-    s.length <= 32 &&
-    /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(s) &&
+    s.length >= 4 &&
+    s.length <= 24 &&
+    /^[a-z][a-z0-9-]*[a-z0-9]$/.test(s) &&
     !s.includes('--') &&
     labelSkeleton(s).length > 0
   );

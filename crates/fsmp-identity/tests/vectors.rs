@@ -59,10 +59,11 @@ fn verifies_v09_canonical_identity_kt_and_hrw_vectors() {
         derive_domain_tag4(&acme_pk),
         dt["acme"]["tag4"].as_str().unwrap()
     );
-    assert_eq!(
-        derive_sovereign_domain("acme", &acme_pk).unwrap(),
-        dt["acme"]["domain"].as_str().unwrap()
-    );
+    assert_eq!(dt["acme"]["domain"].as_str().unwrap(), "acme.example");
+    assert!(!is_reserved_domain_skeleton(&label_skeleton("postalibera")));
+    for term in ["ministero", "finanzamt", "shurta", "keisatsu"] {
+        assert!(is_reserved_domain_skeleton(&label_skeleton(term)));
+    }
 
     let alice_ed = decode32(dt["alice"]["ed25519PkHex"].as_str().unwrap());
     assert_eq!(
