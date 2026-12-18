@@ -28,7 +28,10 @@ Legacy email (`SMTP / IMAP / DNS-MX`) was built 50 years ago. Today, it exposes 
 Download the latest binaries directly from [**GitHub Releases (`latest`)**](https://github.com/ilsuocero/fsmp/releases/latest) — every link below permanently resolves to the newest stable release without Docker, accounts, or manual setup.
 
 ### Android ([`FSMP-Mail-latest.apk`](https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk))
-1. Download and install **[`FSMP-Mail-latest.apk`](https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk)** (upgrade existing installs safely with `adb install -r FSMP-Mail-latest.apk` without losing keys).
+1. Download **[`FSMP-Mail-latest.apk`](https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk)** directly on your Android phone and tap the downloaded file from your browser or **Files** app:
+   - **No Developer Options or USB cable required.** On Android 8+, if prompted that your browser or Files app is not allowed to install unknown apps, tap **Settings &rarr; Allow from this source**, then go back and tap **Install**.
+   - If Google Play Protect warns about an app downloaded outside the Play Store, tap **More details &rarr; Install anyway**.
+   - **Upgrading an existing install:** simply tap the new APK and choose **Update** (or run `adb install -r FSMP-Mail-latest.apk` via USB) to upgrade safely without losing your keys.
 2. Open **FSMP Mail** and choose an address (e.g. `p:alice`), scan a **QR Code** from an existing device, or restore a `.fsmp-vault` / `.fsmpid` / `.fsmp-invite`.
 3. Compose, attach files (up to `25 MiB`), and read verified mail right inside the app—or back up all your mailboxes in 1 tap under **Backup**.
 
