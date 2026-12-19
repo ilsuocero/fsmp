@@ -49,7 +49,7 @@ Think of an FSMP **Blind Transport Relay** like a wall of locked anonymous post-
 
 Full step-by-step details live in **[docs/INSTALL.md](docs/INSTALL.md)**. Pick the profile that fits you:
 
-### 📱 1. Android App (Consumer)
+### 📱 1. Android App
 Download and install **`FSMP-Mail-v0.9.0.apk`** from [GitHub Releases](https://github.com/ilsuocero/fsmp/releases/tag/v0.9.0) (or download & check from a computer first):
 
 ```bash
@@ -61,7 +61,7 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 
 Open the app, point it to a public community relay URL (or your home LAN relay), and create your `.fsmp` mailbox (or tap **Pick Random Domain**). *(**iOS / iPadOS App & Local Bridge:** on our [To-Do / Roadmap](ROADMAP.md) — contributors welcome!)*
 
-### 💻 2. Desktop App & Your Favorite Mail Apps (Nerd-Consumer)
+### 💻 2. Desktop App & Your Favorite Mail Apps
 Install the Desktop app on Ubuntu/Debian (Windows/macOS bundles are built by CI on release tags):
 
 ```bash
@@ -81,7 +81,7 @@ Use the built-in FSMP Mail interface **or** connect installed mail apps on loopb
 | **Incoming (`IMAP4rev1`)** | `127.0.0.1`, port `1143`, Security `None` (loopback only), `PLAIN` / `LOGIN` |
 | **Outgoing (`ESMTP`)** | `127.0.0.1`, port `1025`, Security `None` (loopback only), `PLAIN` / `LOGIN` |
 
-### 🌐 3A. Run a Public Community Relay (`mode = "open"`) or LAN Server (Self-Hoster / Nerd)
+### 🌐 3A. Run a Public Community Relay (`mode = "open"`) or LAN Server
 
 > [!TIP]
 > **Help grow the open `.fsmp` network!** If you have a VPS or public web server, we strongly encourage you to install an FSMP CDS-Relay node. Every new public server automatically creates **one new free `<name>-<tag4>.fsmp` domain** for citizens worldwide and strengthens decentralized `K = 5` encrypted mirroring — while holding **zero plaintext email and zero user private keys**.
@@ -166,7 +166,7 @@ Never install unverified binaries or bypass Android security warnings. Verify re
 
 | Document | Scope |
 | :--- | :--- |
-| [docs/INSTALL.md](docs/INSTALL.md) | Complete 4-tier installation guide (Android, Desktop & Mail Apps, Community VPS/LAN, Enterprise) |
+| [docs/INSTALL.md](docs/INSTALL.md) | Complete installation guide (Android, Desktop & Mail Apps, Community VPS/LAN, Enterprise) |
 | [DESIGN_DOC.md](DESIGN_DOC.md) | Engineering architecture across CDS, Wire, CRDT, Escrow, and Bridge |
 | [docs/SECURITY_AND_THREAT_MODEL.md](docs/SECURITY_AND_THREAT_MODEL.md) | Threat model, honest anti-spam & KT bounds, and eIDAS/PEC legal comparison |
 | [docs/SECURITY_INVARIANTS.md](docs/SECURITY_INVARIANTS.md) | Numbered security invariants mapped directly to Rust, Node, Web & Lab tests |

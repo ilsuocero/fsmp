@@ -1,10 +1,10 @@
-# FSMP `v0.9.0` Installation Guide (Consumer, Desktop, Self-Hoster & Enterprise)
+# FSMP `v0.9.0` Installation Guide
 
-Choose the section that matches your role:
+Choose the section that matches what you want to set up:
 
-1. [Android App (Consumer)](#1-android-app-consumer)
-2. [Desktop App & Mail Clients (Nerd-Consumer)](#2-desktop-app--mail-clients-nerd-consumer)
-3. [Public Community Relay or Home-Lab LAN Server (Self-Hoster / Nerd)](#3-public-community-relay-or-home-lab-lan-server-self-hoster--nerd)
+1. [Android App](#1-android-app)
+2. [Desktop App & Mail Clients](#2-desktop-app--mail-clients)
+3. [Public Community Relay or Home-Lab LAN Server](#3-public-community-relay-or-home-lab-lan-server)
 4. [Organizational / Company Server (`mode = "org"`)](#4-organizational--company-server-mode--org)
 
 > **⚠️ Experimental Alpha Notice:** FSMP `v0.9.0` has not yet undergone an independent cryptographic security audit. Do not use it for high-risk, legal, medical, or life-safety communications.
@@ -15,7 +15,7 @@ Choose the section that matches your role:
 
 ---
 
-## 1. Android App (Consumer)
+## 1. Android App
 
 ### Download & Verify (`FSMP-Mail-v0.9.0.apk`)
 
@@ -49,7 +49,7 @@ The built-in FSMP dashboard works immediately, and you can also connect installe
 
 ---
 
-## 2. Desktop App & Mail Clients (Nerd-Consumer)
+## 2. Desktop App & Mail Clients
 
 ### Ubuntu / Debian (`.deb` Package)
 
@@ -84,7 +84,7 @@ You can use the built-in FSMP Mail UI **or** connect your favorite installed mai
 
 ---
 
-## 3. Public Community Relay or Home-Lab LAN Server (Self-Hoster / Nerd)
+## 3. Public Community Relay or Home-Lab LAN Server
 
 > **Help Grow the Open `.fsmp` Network:** If you have a VPS, cloud VM, or public server, we warmly encourage you to run a public FSMP CDS-Relay node! Under the `1-Relay-1-CDS` rule, **every new public server adds a brand-new free `<name>-<tag4>.fsmp` domain** for citizens worldwide and strengthens automatic `K = 5` encrypted mirroring across the network — while holding **zero plaintext emails and zero user private keys**.
 
