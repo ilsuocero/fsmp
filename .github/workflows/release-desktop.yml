@@ -5,9 +5,17 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing release tag (e.g. v0.9.2) to attach Windows/macOS installers to'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   build-tauri:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -45,20 +53,62 @@ jobs:
           test -n "$DEB_FILE"
           cp -f "$DEB_FILE" desktop-tauri/src-tauri/target/release/bundle/deb/fsmp-mail-latest_amd64.deb
 
+      - name: Stage normalized Windows/macOS release installers
+        if: matrix.target == 'windows' || matrix.target == 'macos'
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET_OS: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          TAG_LABEL="dev"
+          if [[ -n "${INPUT_TAG}" ]]; then
+            TAG_LABEL="${INPUT_TAG}"
+          elif [[ "${REF_NAME}" == v* ]]; then
+            TAG_LABEL="${REF_NAME}"
+          fi
+          OUT_DIR="release-stage"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+
+          if [[ "${TARGET_OS}" == "windows" ]]; then
+            NSIS_FILE="$(find desktop-tauri/src-tauri/target/release/bundle/nsis -maxdepth 1 -type f -name '*-setup.exe' 2>/dev/null | head -n1 || true)"
+            if [[ -n "${NSIS_FILE}" ]]; then
+              cp -f "${NSIS_FILE}" "${OUT_DIR}/FSMP-Mail-${TAG_LABEL}-windows-x64-setup.exe"
+              cp -f "${NSIS_FILE}" "${OUT_DIR}/FSMP-Mail-latest-windows-x64-setup.exe"
+            fi
+            MSI_FILE="$(find desktop-tauri/src-tauri/target/release/bundle/msi -maxdepth 1 -type f -name '*.msi' 2>/dev/null | head -n1 || true)"
+            if [[ -n "${MSI_FILE}" ]]; then
+              cp -f "${MSI_FILE}" "${OUT_DIR}/FSMP-Mail-${TAG_LABEL}-windows-x64.msi"
+              cp -f "${MSI_FILE}" "${OUT_DIR}/FSMP-Mail-latest-windows-x64.msi"
+            fi
+          elif [[ "${TARGET_OS}" == "macos" ]]; then
+            DMG_FILE="$(find desktop-tauri/src-tauri/target/release/bundle/dmg -maxdepth 1 -type f -name '*.dmg' 2>/dev/null | head -n1 || true)"
+            if [[ -n "${DMG_FILE}" ]]; then
+              cp -f "${DMG_FILE}" "${OUT_DIR}/FSMP-Mail-${TAG_LABEL}-macos.dmg"
+              cp -f "${DMG_FILE}" "${OUT_DIR}/FSMP-Mail-latest-macos.dmg"
+            fi
+          fi
+
+          ls -lh "${OUT_DIR}"
+          test -n "$(ls -A "${OUT_DIR}" 2>/dev/null || true)"
+
       - name: Generate SHA256SUMS.txt for Release Bundles
         shell: bash
         run: |
-          python3 - <<'PY'
-          import hashlib, pathlib
-          root = pathlib.Path("desktop-tauri/src-tauri/target/release/bundle")
-          lines = []
-          for p in sorted(root.rglob("*")):
-              if p.is_file() and p.name != "SHA256SUMS.txt":
-                  h = hashlib.sha256(p.read_bytes()).hexdigest()
-                  lines.append(f"{h}  {p.relative_to(root).as_posix()}")
-          (root / "SHA256SUMS.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-          print((root / "SHA256SUMS.txt").read_text(encoding="utf-8"))
-          PY
+          set -euo pipefail
+          BUNDLE_DIR="desktop-tauri/src-tauri/target/release/bundle"
+          if command -v sha256sum >/dev/null 2>&1; then
+            HASH_CMD="sha256sum"
+          else
+            HASH_CMD="shasum -a 256"
+          fi
+          (
+            cd "${BUNDLE_DIR}"
+            find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | sort | xargs -r ${HASH_CMD} > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
 
       - name: Upload Desktop Bundle Artifacts
         uses: actions/upload-artifact@v4
@@ -67,3 +117,67 @@ jobs:
           path: |
             desktop-tauri/src-tauri/target/release/bundle/**
             desktop-tauri/src-tauri/target/release/fsmp-mail-desktop*
+
+      - name: Upload Normalized Release Stage
+        if: matrix.target == 'windows' || matrix.target == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-stage-${{ matrix.target }}
+          path: release-stage/*
+
+  publish-desktop-release-assets:
+    needs: [build-tauri]
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download staged Windows installers
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-stage-windows
+          path: release-assets
+
+      - name: Download staged macOS installers
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-stage-macos
+          path: release-assets
+
+      - name: Attach Windows & macOS installers to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${REF_NAME}}"
+          test -n "${TAG}"
+          mkdir -p release-assets
+          mapfile -t FILES < <(find release-assets -maxdepth 1 -type f ! -name 'SHA256SUMS-windows-macos.txt' | sort)
+          if [[ "${#FILES[@]}" -eq 0 ]]; then
+            echo "ERROR: No Windows or macOS installer artifacts were produced." >&2
+            exit 1
+          fi
+
+          (
+            cd release-assets
+            sha256sum $(basename -a "${FILES[@]}") > SHA256SUMS-windows-macos.txt
+            cat SHA256SUMS-windows-macos.txt
+          )
+
+          if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --draft \
+              --title "FSMP Mail ${TAG}" \
+              --generate-notes
+          fi
+
+          gh release upload "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber \
+            "${FILES[@]}" \
+            release-assets/SHA256SUMS-windows-macos.txt
