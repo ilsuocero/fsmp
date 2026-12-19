@@ -64,7 +64,9 @@ npm test
 2. Edit `~/fsmp-relay/deploy/ecosystem.config.cjs` and set **every** server-specific value accurately:
    - `interpreter`: full path to Node 22 if installed in user-space (e.g. `'/home/<user>/.local/node-v22/bin/node'`).
    - `FSMP_SELF_URL`: **exact canonical HTTPS URL of THIS server** (e.g. `'https://relay1.example.org'` — double-check you never copy another server's hostname!).
-   - `FSMP_PEERS`: comma-separated HTTPS URLs of peer relays (e.g. `'https://relay2.example.org'`).
+   - `FSMP_PEERS`: comma-separated HTTPS URLs of peer relays (optional — public HTTPS nodes with `FSMP_ENABLE_BOOTSTRAP=1` automatically join the 8-slot bootstrap pool and discover peers via gossip).
+   - `FSMP_REGION`: macro-region/continent (`eu`, `na`, `sa`, `ap`, `af`, or `oc`) used by the **Small-World ("3 nearest by RTT + 1 per continent")** selector.
+   - `FSMP_ENABLE_BOOTSTRAP`: `'1'` on public VPS nodes, **`'0'`** on isolated LAN-only nodes.
    - `FSMP_IP_HMAC_SECRET`: the 64-hex string generated above.
    - `FSMP_ALLOW_PRIVATE_PEERS`: **`'0'`** (mandatory SSRF guard in production).
    - `FSMP_TRUST_PROXY`: **`'1'`** (when behind Nginx/Apache overwriting `X-Real-IP` / `X-Forwarded-For`).
@@ -104,6 +106,7 @@ services:
       FSMP_TRUST_PROXY: "1"
       FSMP_SELF_URL: "http://fsmp.lan"
       FSMP_PEERS: ""
+      FSMP_ENABLE_BOOTSTRAP: "0"
       FSMP_ALLOW_PRIVATE_PEERS: "1"
       FSMP_REQUIRE_SETUP: "1"
       FSMP_DATA_DIR: "/data"

@@ -38,7 +38,7 @@ Expected official certificate values (`CN=FSMP Mail Release, O=FSMP Open Standar
 - **Signer #1 public key SHA-256 digest:** `e7859c0f9cc1a67f773c7593790a0d0124c8b41eb765408ade1badf6bf636f6f`
 
 ### First-Run Setup on Android
-1. Open **FSMP Mail** and enter the HTTPS URL of a public community relay (e.g. `https://relay1.example.org`) or your home LAN relay (`http://fsmp.lan`).
+1. Open **FSMP Mail** and **leave the preconfigured public relay list at its default** — only change the server list if you are connecting to a private LAN server (e.g. `http://fsmp.lan`) or a custom relay and know what you are doing. *(In the background, the bridge probes the bootstrap pool, selects your **3 lowest-latency nearby relays + 1 bridge per continent**, and discovers new community relays automatically via gossip.)*
 2. Pick a personal address from the live list of active open `.fsmp` domains (or tap **Pick Random Domain** — e.g. `alice@faro-k4m2.fsmp`).
 3. Download and keep your encrypted **`.fsmp-vault`** backup (passphrase >= 16 chars) and optional **`3-of-5` `.fsmp-share`** recovery kit somewhere safe outside the phone.
 

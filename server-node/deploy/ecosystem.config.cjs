@@ -17,8 +17,12 @@ module.exports = {
         FSMP_TRUST_PROXY: process.env.FSMP_TRUST_PROXY || '1',
         // Set to this node's exact canonical public HTTPS URL (e.g. 'https://relay1.example.org').
         FSMP_SELF_URL: process.env.FSMP_SELF_URL || '',
-        // Comma-separated peer relay HTTPS URLs (leave empty on standalone or LAN-only nodes).
+        // Comma-separated peer relay HTTPS URLs (leave empty on LAN-only nodes; public HTTPS nodes auto-bootstrap).
         FSMP_PEERS: process.env.FSMP_PEERS || '',
+        // Macro-region/continent for Small-World peer topology: eu | na | sa | ap | af | oc
+        FSMP_REGION: process.env.FSMP_REGION || 'eu',
+        // Set '0' on private LAN-only relays so they do not dial public internet bootstrap seeds.
+        FSMP_ENABLE_BOOTSTRAP: process.env.FSMP_ENABLE_BOOTSTRAP || '1',
         // MUST stay '0' on public internet relays (SSRF protection).
         FSMP_ALLOW_PRIVATE_PEERS: process.env.FSMP_ALLOW_PRIVATE_PEERS || '0',
         // Forces the one-time /setup wizard (or npm run setup) until completed.

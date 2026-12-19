@@ -521,7 +521,9 @@ impl AccountRegistry {
         let raw_relays = std::env::var("FSMP_RELAYS")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| env_or("FSMP_RELAY_URL", "http://127.0.0.1:8787"));
+            .unwrap_or_else(|| {
+                env_or("FSMP_RELAY_URL", crate::state::DEFAULT_BOOTSTRAP_RELAYS_CSV)
+            });
         let default_relay_urls = parse_csv_list(&raw_relays);
         let default_relay_resolve = std::env::var("FSMP_RELAY_RESOLVE")
             .ok()

@@ -59,7 +59,7 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 ```
 *(Or with `wget`: `wget https://github.com/ilsuocero/fsmp/releases/download/v0.9.0/FSMP-Mail-v0.9.0.apk https://github.com/ilsuocero/fsmp/releases/download/v0.9.0/SHA256SUMS.txt`.)*
 
-Open the app, point it to a public community relay URL (or your home LAN relay), and create your `.fsmp` mailbox (or tap **Pick Random Domain**). *(**iOS / iPadOS App & Local Bridge:** on our [To-Do / Roadmap](ROADMAP.md) — contributors welcome!)*
+Open the app and create your `.fsmp` mailbox (or tap **Pick Random Domain**). **Leave the preconfigured public relay list at its default** — only change the server list if you are connecting to a private LAN server or custom relay and know what you are doing. *(In the background, the bridge probes the bootstrap pool, selects your **3 lowest-latency nearby relays + 1 bridge per continent**, and discovers new community relays automatically via gossip.)* *(**iOS / iPadOS App & Local Bridge:** on our [To-Do / Roadmap](ROADMAP.md) — contributors welcome!)*
 
 ### 💻 2. Desktop App & Your Favorite Mail Apps
 Install the Desktop app on Ubuntu/Debian (Windows/macOS bundles are built by CI on release tags):

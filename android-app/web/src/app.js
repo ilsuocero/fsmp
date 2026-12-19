@@ -23,7 +23,7 @@ const STORAGE_KEY = 'fsmp_mobile_state_v1';
 const defaultConfig = () => ({
   address: 'alice.phone@celeste-aaaa.fsmp',
   seedHex: bytesToHex(randomBytes(32)),
-  relayUrl: 'http://127.0.0.1:7700',
+  relayUrl: 'https://fsmp.costadelgrillo.com',
   lanIpOverride: '',
   claimPowBits: 14,
   stampPowBits: 12,

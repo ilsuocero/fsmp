@@ -60,7 +60,7 @@ fn main() {
             .trim()
             .is_empty()
     {
-        std::env::set_var("FSMP_RELAYS", "http://127.0.0.1:8787");
+        std::env::set_var("FSMP_RELAYS", fsmpd::state::DEFAULT_BOOTSTRAP_RELAYS_CSV);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()

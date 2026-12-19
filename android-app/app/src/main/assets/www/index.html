@@ -172,11 +172,13 @@
         <details style="margin-top:10px">
           <summary>Advanced Relay &amp; Key Options</summary>
           <label>Relay / CDS Server(s)</label>
-          <input id="obRelay" value="http://127.0.0.1:8787" />
+          <input id="obRelay" value="https://fsmp.costadelgrillo.com,https://fsmp.narrasite.com" />
+          <div class="sub" style="margin:4px 0 8px;color:var(--ok)">Leave the default public servers as-is — only modify this list if you are connecting to a private LAN server or custom relay and know what you are doing.</div>
           <label>LAN IP Override (optional, Android .lan)</label>
           <input id="obLanIp" value="" />
           <div class="row">
-            <button class="btn-sm" type="button" onclick="presetRelay('ob', 'http://127.0.0.1:8787', '')">Local Dev Relay (127.0.0.1:8787)</button>
+            <button class="btn-sm primary" type="button" onclick="presetRelay('ob', DEFAULT_BOOTSTRAP_RELAYS, '')">Default Public Pool</button>
+            <button class="btn-sm" type="button" onclick="presetRelay('ob', 'http://127.0.0.1:7700', '')">Local Dev Relay (127.0.0.1:7700)</button>
             <button class="btn-sm" type="button" onclick="refreshOpenDomains('ob')">Reload Domains from Relay</button>
           </div>
           <label>256-Bit Master Seed (auto-generated)</label>
@@ -372,10 +374,12 @@
           <summary>Relay Network &amp; Cover Traffic Settings</summary>
           <label>Relay URL(s) (comma-separated for mesh failover)</label>
           <input id="cfgRelay" />
+          <div class="sub" style="margin:4px 0 8px;color:var(--ok)">Leave the default public servers as-is — only modify this list if you are connecting to a private LAN server or custom relay and know what you are doing.</div>
           <label id="cfgLanIpWrap">LAN IP Override (Android .lan only)</label>
           <input id="cfgLanIp" />
           <div class="row">
-            <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'http://127.0.0.1:8787', '')">Local Dev Relay (127.0.0.1:8787)</button>
+            <button class="btn-sm primary" type="button" onclick="presetRelay('cfg', DEFAULT_BOOTSTRAP_RELAYS, '')">Default Public Pool</button>
+            <button class="btn-sm" type="button" onclick="presetRelay('cfg', 'http://127.0.0.1:7700', '')">Local Dev Relay (127.0.0.1:7700)</button>
           </div>
           <label>Cover Traffic Interval</label>
           <select id="cfgCoverSecs">
@@ -866,12 +870,15 @@ async function createFirstMailbox() {
   await refreshAll(true);
 }
 
+const DEFAULT_BOOTSTRAP_RELAYS = 'https://fsmp.costadelgrillo.com,https://fsmp.narrasite.com';
+const DEFAULT_BOOTSTRAP_RELAYS_ARR = DEFAULT_BOOTSTRAP_RELAYS.split(',');
+
 async function startQrPairing(containerId) {
   stopQrPolling();
   pairingContainerId = containerId;
   const el = document.getElementById(containerId);
   el.innerHTML = '<div class="sub">Creating Post-Quantum X-Wing rendezvous on relay...</div>';
-  const relayUrls = latestDaemon?.relays || ['http://127.0.0.1:8787'];
+  const relayUrls = latestDaemon?.relays?.length ? latestDaemon.relays : DEFAULT_BOOTSTRAP_RELAYS_ARR;
   const r = await apiCall('POST', '/api/pairing/start', { relayUrl: relayUrls[0] });
   if (!r.ok) {
     el.innerHTML = `<div class="sub" style="color:var(--danger)">${escHtml(r.data.error || 'QR pairing init failed')}</div>`;
@@ -1152,7 +1159,7 @@ async function confirmUsbUnlock() {
         answer: document.getElementById(`recUsbA_${idx}`)?.value || '',
       }));
     const rec = FsmpCert.recoverPersonalUsbRecovery(pendingUsbVault, answers);
-    const relays = rec.relayUrls?.length ? rec.relayUrls : ['http://127.0.0.1:8787'];
+    const relays = rec.relayUrls?.length ? rec.relayUrls : DEFAULT_BOOTSTRAP_RELAYS_ARR;
     const r = await apiCall('POST', '/api/accounts', {
       address: rec.address,
       seedHex: rec.seedHex,

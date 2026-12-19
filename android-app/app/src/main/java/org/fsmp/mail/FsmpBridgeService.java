@@ -42,6 +42,8 @@ public class FsmpBridgeService extends Service {
     public static final String ACTION_ENSURE_RUNNING = "org.fsmp.mail.ENSURE_RUNNING";
     public static final String ACTION_STOP = "org.fsmp.mail.STOP";
     public static final String PREFS_NAME = "fsmp_bridge";
+    public static final String DEFAULT_BOOTSTRAP_RELAYS =
+            "https://fsmp.costadelgrillo.com,https://fsmp.narrasite.com";
 
     private static final String LOG_TAG = "FSMPBridge";
     private static final String KEYSTORE_ALIAS = "FSMP_PREFS_AES_KEY_V1";
@@ -123,7 +125,10 @@ public class FsmpBridgeService extends Service {
         boolean configured = prefs.getBoolean("configured", false);
         String address = prefs.getString("address", "");
         String seedHex = getSecretPref(prefs, "seedHex", "");
-        String relayUrl = prefs.getString("relayUrl", "http://127.0.0.1:8787");
+        String relayUrl = prefs.getString("relayUrl", DEFAULT_BOOTSTRAP_RELAYS);
+        if (!configured && "http://127.0.0.1:8787".equals(relayUrl)) {
+            relayUrl = DEFAULT_BOOTSTRAP_RELAYS;
+        }
         String lanIp = prefs.getString("lanIp", "");
         String orgCert = prefs.getString("orgCert", "");
         boolean hasLegacySeedOnly = prefs.contains("seedHex") && !prefs.contains("localPass");
@@ -353,8 +358,8 @@ public class FsmpBridgeService extends Service {
             boolean hasPersistedAccounts = accountsFile.exists() && accountsFile.length() > 10L;
 
             String[] relayParts = relayUrl.split(",");
-            String primaryRelay = relayParts.length > 0 ? relayParts[0].trim() : "http://127.0.0.1:8787";
-            if (primaryRelay.isEmpty()) primaryRelay = "http://127.0.0.1:8787";
+            String primaryRelay = relayParts.length > 0 ? relayParts[0].trim() : "https://fsmp.costadelgrillo.com";
+            if (primaryRelay.isEmpty()) primaryRelay = "https://fsmp.costadelgrillo.com";
 
             ProcessBuilder pb = new ProcessBuilder(binFile.getAbsolutePath());
             pb.redirectErrorStream(true);

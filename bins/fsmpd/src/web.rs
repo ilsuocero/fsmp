@@ -46,6 +46,7 @@ struct StatusResponse {
     imap_addr: String,
     smtp_addr: String,
     relays: Vec<String>,
+    relay_mesh: Vec<crate::state::RelayMeshMetric>,
     cached_contacts_count: usize,
     kt_pinned_relays_count: usize,
     local_one_time_prekeys_count: usize,
@@ -508,6 +509,7 @@ async fn get_status(
                 imap_addr: registry.imap_addr.clone(),
                 smtp_addr: registry.smtp_addr.clone(),
                 relays: registry.default_relay_urls.clone(),
+                relay_mesh: Vec::new(),
                 cached_contacts_count: 0,
                 kt_pinned_relays_count: 0,
                 local_one_time_prekeys_count: 0,
@@ -524,6 +526,7 @@ async fn get_status(
     let crdt = state.crdt.read().await;
     let merkle_root = state.merkle_root.read().await.clone();
     let relays = state.active_relays().await;
+    let relay_mesh = state.relay_metrics.read().await.clone();
     let cached_contacts_count = state.verified_claims.read().await.len();
     let kt_pinned_relays_count = state.pinned_relay_sths.read().await.len();
     let local_one_time_prekeys_count = state.active_one_time_prekeys_count().await;
@@ -551,6 +554,7 @@ async fn get_status(
         imap_addr: state.config.imap_addr.clone(),
         smtp_addr: state.config.smtp_addr.clone(),
         relays,
+        relay_mesh,
         cached_contacts_count,
         kt_pinned_relays_count,
         local_one_time_prekeys_count,

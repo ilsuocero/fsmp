@@ -344,7 +344,7 @@ public class MainActivity extends Activity {
                 JSONObject out = new JSONObject();
                 out.put("configured", prefs.getBoolean("configured", false));
                 out.put("address", prefs.getString("address", ""));
-                out.put("relayUrl", prefs.getString("relayUrl", "http://127.0.0.1:8787"));
+                out.put("relayUrl", prefs.getString("relayUrl", FsmpBridgeService.DEFAULT_BOOTSTRAP_RELAYS));
                 out.put("lanIp", prefs.getString("lanIp", ""));
                 out.put("orgCert", prefs.getString("orgCert", ""));
                 boolean wasConfigured = prefs.getBoolean("configured", false);
@@ -405,7 +405,7 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "http://127.0.0.1:8787";
+                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : FsmpBridgeService.DEFAULT_BOOTSTRAP_RELAYS;
 
                 SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
                 boolean wasConfigured = prefs.getBoolean("configured", false);
@@ -490,7 +490,7 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : "http://127.0.0.1:8787";
+                String cleanRelay = relayCsv.length() > 0 ? relayCsv.toString() : FsmpBridgeService.DEFAULT_BOOTSTRAP_RELAYS;
                 int clampedCover = Math.max(0, Math.min(3600, coverSecs));
                 SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
                 prefs.edit()

@@ -39,7 +39,12 @@ import {
   verifyKtSth,
   verifyMerkleProof,
 } from '../src/crypto.js';
-import { createFsmpRelayServer } from '../src/server.js';
+import {
+  BOOTSTRAP_SEED_SLOT_CAPACITY,
+  DEFAULT_BOOTSTRAP_RELAYS,
+  createFsmpRelayServer,
+  selectSmallWorldPeers,
+} from '../src/server.js';
 
 function relayAuthHeaders(priv, ed25519PkHex, action, mailboxTagHex, scope = '', tsMs = Date.now()) {
   const digest = computeRelayAuthDigest(action, mailboxTagHex, tsMs, scope);
@@ -561,9 +566,9 @@ test('FSMP v0.9 Lifecycle & HRW Sync: Probation -> Active -> Frozen (rotations a
     stampPowBits: 8,
     maxFramesPerMailbox: 2,
     allowPrivatePeers: true,
-    domainProbationMs: 80,
-    freezeOfflineMs: 250,
-    emptyPruneMs: 320,
+    domainProbationMs: 250,
+    freezeOfflineMs: 450,
+    emptyPruneMs: 550,
     trustProxy: true,
   });
   await new Promise((resolve) => relayA.server.listen(0, '127.0.0.1', resolve));
@@ -595,7 +600,7 @@ test('FSMP v0.9 Lifecycle & HRW Sync: Probation -> Active -> Frozen (rotations a
     assert.equal(regAlpha.status, 200);
     assert.equal((await regAlpha.json()).status, 'probation');
 
-    // Genesis mailbox rejected while domain in probation
+    // Genesis mailbox rejected while domain in probation (pre-mined before domain claim so timing stays deterministic)
     const user1 = mineClaim(`u1@${alphaDom.domain}.fsmp`, 8, { cdsBindSigner: alphaDom });
     assert.equal(
       (
@@ -609,7 +614,7 @@ test('FSMP v0.9 Lifecycle & HRW Sync: Probation -> Active -> Frozen (rotations a
     );
 
     // Wait past domainProbationMs -> transitions to 'active', genesis succeeds
-    await new Promise((r) => setTimeout(r, 110));
+    await new Promise((r) => setTimeout(r, 300));
     assert.equal(
       (
         await fetch(`${urlA}/api/v1/cds/claim`, {
@@ -671,8 +676,8 @@ test('FSMP v0.9 Lifecycle & HRW Sync: Probation -> Active -> Frozen (rotations a
       200,
     );
 
-    // Wait past freezeOfflineMs (250ms) and emptyPruneMs (320ms) without any origin relay heartbeat
-    await new Promise((r) => setTimeout(r, 360));
+    // Wait past freezeOfflineMs (450ms) and emptyPruneMs (550ms) without any origin relay heartbeat
+    await new Promise((r) => setTimeout(r, 620));
     const domAlphaAfter = await (
       await fetch(`${urlA}/api/v1/cds/domain/${encodeURIComponent(alphaDom.domain)}`)
     ).json();
@@ -1349,5 +1354,78 @@ test('ADR-0002: Strict open vs DNS org separation, multilingual blocklist, /setu
     fs.rmSync(dirCliOpen, { recursive: true, force: true });
     fs.rmSync(dirCliOrg, { recursive: true, force: true });
     fs.rmSync(dirCliKit, { recursive: true, force: true });
+  }
+});
+
+test('Bootstrap 8-slot pool and Small-World peer selector (3 nearest + 1 per continent)', async () => {
+  assert.equal(BOOTSTRAP_SEED_SLOT_CAPACITY, 8);
+  assert.ok(DEFAULT_BOOTSTRAP_RELAYS.length >= 2);
+  assert.ok(DEFAULT_BOOTSTRAP_RELAYS.length <= BOOTSTRAP_SEED_SLOT_CAPACITY);
+
+  const peers = [
+    { url: 'https://eu1.example', rttMs: 12, region: 'eu', subnetKey: 'ipv4:198.51.100.0/24', healthy: true },
+    { url: 'https://eu1-sybil.example', rttMs: 13, region: 'eu', subnetKey: 'ipv4:198.51.100.0/24', healthy: true },
+    { url: 'https://eu2.example', rttMs: 22, region: 'eu', subnetKey: 'ipv4:203.0.113.0/24', healthy: true },
+    { url: 'https://eu3.example', rttMs: 30, region: 'eu', subnetKey: 'ipv4:192.0.2.0/24', healthy: true },
+    { url: 'https://eu4.example', rttMs: 40, region: 'eu', subnetKey: 'host:eu4.example', healthy: true },
+    { url: 'https://na1.example', rttMs: 95, region: 'na', subnetKey: 'host:na1.example', healthy: true },
+    { url: 'https://na2.example', rttMs: 120, region: 'na', subnetKey: 'host:na2.example', healthy: true },
+    { url: 'https://ap1.example', rttMs: 185, region: 'ap', subnetKey: 'host:ap1.example', healthy: true },
+    { url: 'https://sa-down.example', rttMs: 70, region: 'sa', subnetKey: 'host:sa-down.example', healthy: false },
+    { url: 'https://oc1.example', rttMs: 240, region: 'oc', subnetKey: 'host:oc1.example', healthy: true },
+  ];
+  const { selected, orderedAll } = selectSmallWorldPeers(peers, { nearestCount: 3 });
+  assert.deepEqual(
+    selected.filter((p) => p.role === 'nearest').map((p) => p.url),
+    ['https://eu1.example', 'https://eu2.example', 'https://eu3.example'],
+  );
+  assert.deepEqual(
+    selected.filter((p) => p.role === 'continent-bridge').map((p) => p.url),
+    ['https://na1.example', 'https://ap1.example', 'https://oc1.example'],
+  );
+  assert.equal(orderedAll.length, peers.length);
+
+  // Auto-bootstrap test with mock local seed
+  const dirSeed = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-boot-seed-'));
+  const dirNode = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-boot-node-'));
+  const seed = createFsmpRelayServer({
+    dataDir: dirSeed,
+    claimPowBits: 8,
+    domainPowBits: 10,
+    stampPowBits: 8,
+    region: 'na',
+    cdsBaseName: 'alba',
+    allowPrivatePeers: true,
+    rateLimitPer10s: 0,
+  });
+  await new Promise((resolve) => seed.server.listen(0, '127.0.0.1', resolve));
+  const seedUrl = `http://127.0.0.1:${seed.server.address().port}`;
+  const node = createFsmpRelayServer({
+    dataDir: dirNode,
+    claimPowBits: 8,
+    domainPowBits: 10,
+    stampPowBits: 8,
+    region: 'eu',
+    allowPrivatePeers: true,
+    enableBootstrapSeeds: true,
+    bootstrapRelays: [seedUrl],
+    rateLimitPer10s: 0,
+  });
+  await new Promise((resolve) => node.server.listen(0, '127.0.0.1', resolve));
+  const nodeUrl = `http://127.0.0.1:${node.server.address().port}`;
+  try {
+    await node.syncWithPeersOnce();
+    const pJson = await (await fetch(`${nodeUrl}/api/v1/peers`)).json();
+    assert.equal(pJson.region, 'eu');
+    assert.ok(pJson.peers.includes(seedUrl));
+    const meshSeed = pJson.activeMeshPeers.find((p) => p.url === seedUrl);
+    assert.ok(meshSeed);
+    assert.equal(meshSeed.region, 'na');
+    assert.ok(Number.isFinite(meshSeed.rttMs) && meshSeed.rttMs >= 1);
+  } finally {
+    await new Promise((resolve) => node.server.close(resolve));
+    await new Promise((resolve) => seed.server.close(resolve));
+    fs.rmSync(dirSeed, { recursive: true, force: true });
+    fs.rmSync(dirNode, { recursive: true, force: true });
   }
 });

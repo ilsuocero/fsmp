@@ -54,6 +54,89 @@ const OTK_FETCH_WINDOW_MS = 60_000;
 const DEFAULT_MAX_OTK_POPS_PER_WINDOW = 8;
 const DEFAULT_MIRROR_K = 5;
 
+export const BOOTSTRAP_SEED_SLOT_CAPACITY = 8;
+export const DEFAULT_BOOTSTRAP_RELAYS = Object.freeze([
+  'https://fsmp.costadelgrillo.com',
+  'https://fsmp.narrasite.com',
+  // Slots 3..8 reserved for community seed expansion across continents (eu, na, sa, ap, af, oc)
+]);
+export const VALID_MACRO_REGIONS = new Set(['eu', 'na', 'sa', 'ap', 'af', 'oc']);
+
+export function normalizeMacroRegion(raw) {
+  const r = String(raw || '').trim().toLowerCase();
+  return VALID_MACRO_REGIONS.has(r) ? r : 'unknown';
+}
+
+/**
+ * Small-World peer selector: picks the `nearestCount` lowest-RTT healthy relays
+ * across distinct /24 (or host) subnets, plus 1 fastest healthy relay for every
+ * other known macro-region/continent (`eu|na|sa|ap|af|oc`).
+ */
+export function selectSmallWorldPeers(peerRecords, { nearestCount = 3 } = {}) {
+  const list = (Array.isArray(peerRecords) ? peerRecords : []).map((p) => ({
+    url: p.url,
+    rttMs: Number.isFinite(p.rttMs) ? Number(p.rttMs) : null,
+    region: normalizeMacroRegion(p.region),
+    subnetKey: p.subnetKey || null,
+    healthy: p.healthy !== false,
+    relayPkHex: p.relayPkHex || null,
+  }));
+
+  const measured = list
+    .filter((p) => p.healthy && p.rttMs !== null)
+    .sort((a, b) => a.rttMs - b.rttMs || a.url.localeCompare(b.url));
+  const unprobed = list
+    .filter((p) => p.healthy && p.rttMs === null)
+    .sort((a, b) => a.url.localeCompare(b.url));
+
+  const selected = [];
+  const selectedUrls = new Set();
+  const usedSubnets = new Set();
+  const coveredRegions = new Set();
+
+  // Pass 1a: Nearest distinct-subnet peers
+  for (const p of measured) {
+    if (selected.length >= nearestCount) break;
+    if (p.subnetKey && usedSubnets.has(p.subnetKey)) continue;
+    selected.push({ ...p, role: 'nearest' });
+    selectedUrls.add(p.url);
+    if (p.subnetKey) usedSubnets.add(p.subnetKey);
+    if (p.region !== 'unknown') coveredRegions.add(p.region);
+  }
+  // Pass 1b: Fill remaining nearest slots if fewer than nearestCount distinct subnets exist
+  for (const p of measured) {
+    if (selected.length >= nearestCount) break;
+    if (selectedUrls.has(p.url)) continue;
+    selected.push({ ...p, role: 'nearest' });
+    selectedUrls.add(p.url);
+    if (p.region !== 'unknown') coveredRegions.add(p.region);
+  }
+
+  // Pass 2: 1 fastest healthy peer per uncovered known macro-region / continent
+  for (const p of measured) {
+    if (selectedUrls.has(p.url) || p.region === 'unknown' || coveredRegions.has(p.region)) {
+      continue;
+    }
+    selected.push({ ...p, role: 'continent-bridge' });
+    selectedUrls.add(p.url);
+    coveredRegions.add(p.region);
+  }
+
+  // Pass 3: Unprobed fallback so fresh bootstrap/discovered peers get measured immediately
+  for (const p of unprobed) {
+    if (selected.length >= nearestCount) break;
+    if (selectedUrls.has(p.url)) continue;
+    selected.push({ ...p, role: 'nearest' });
+    selectedUrls.add(p.url);
+  }
+
+  const remaining = list.filter((p) => !selectedUrls.has(p.url));
+  return {
+    selected,
+    orderedAll: [...selected.map((p) => p.url), ...remaining.map((p) => p.url)],
+  };
+}
+
 const BASE_SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -208,14 +291,50 @@ export function createFsmpRelayServer(options = {}) {
     refreshDomainMerkle(d.domainClaim.domain);
   }
 
-  // Peer metadata: peerUrl -> { url, relayPkHex, subnetKey, lastSeenMs }
+  // Peer metadata: peerUrl -> { url, relayPkHex, subnetKey, region, rttMs, healthy, lastSeenMs }
+  const relayRegion = normalizeMacroRegion(options.region ?? process.env.FSMP_REGION ?? 'unknown');
   const knownPeers = new Set();
   const peerMeta = new Map();
+  const peerAnnouncedSet = new Set();
+  let secondaryProbeCursor = 0;
+
+  function ensurePeerEntry(norm) {
+    knownPeers.add(norm);
+    if (!peerMeta.has(norm)) {
+      peerMeta.set(norm, {
+        url: norm,
+        relayPkHex: null,
+        subnetKey: null,
+        region: 'unknown',
+        rttMs: null,
+        healthy: true,
+        lastSeenMs: 0,
+      });
+    }
+  }
+
   for (const p of rawPeers) {
     const norm = normalizePeerUrl(p);
     if (norm && norm !== selfUrl && knownPeers.size < MAX_KNOWN_PEERS) {
-      knownPeers.add(norm);
-      peerMeta.set(norm, { url: norm, relayPkHex: null, subnetKey: null, lastSeenMs: 0 });
+      ensurePeerEntry(norm);
+    }
+  }
+
+  const enableBootstrapSeeds = Boolean(
+    options.enableBootstrapSeeds ??
+      (process.env.FSMP_ENABLE_BOOTSTRAP
+        ? process.env.FSMP_ENABLE_BOOTSTRAP !== '0'
+        : Boolean(selfUrl && selfUrl.startsWith('https://') && !allowPrivatePeers)),
+  );
+  const bootstrapSeeds = Array.isArray(options.bootstrapRelays)
+    ? options.bootstrapRelays
+    : DEFAULT_BOOTSTRAP_RELAYS;
+  if (enableBootstrapSeeds) {
+    for (const seed of bootstrapSeeds.slice(0, BOOTSTRAP_SEED_SLOT_CAPACITY)) {
+      const norm = normalizePeerUrl(seed);
+      if (norm && norm !== selfUrl && knownPeers.size < MAX_KNOWN_PEERS) {
+        ensurePeerEntry(norm);
+      }
     }
   }
 
@@ -805,9 +924,17 @@ export function createFsmpRelayServer(options = {}) {
     return { changed: true, record, claimHashHex };
   }
 
+  function activeMeshTargets() {
+    const records = [...knownPeers].map(
+      (u) => peerMeta.get(u) || { url: u, rttMs: null, region: 'unknown', subnetKey: null, healthy: true },
+    );
+    return selectSmallWorldPeers(records, { nearestCount: 3 });
+  }
+
   function gossipDomainClaimToPeers(domainClaim) {
-    for (const peer of knownPeers) {
-      safeFetch(`${peer}/api/v1/cds/domain-claim`, {
+    const { selected } = activeMeshTargets();
+    for (const target of selected) {
+      safeFetch(`${target.url}/api/v1/cds/domain-claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(domainClaim),
@@ -1239,8 +1366,9 @@ export function createFsmpRelayServer(options = {}) {
   }
 
   function gossipClaimToPeers(claim) {
-    for (const peer of knownPeers) {
-      safeFetch(`${peer}/api/v1/cds/claim`, {
+    const { selected } = activeMeshTargets();
+    for (const target of selected) {
+      safeFetch(`${target.url}/api/v1/cds/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(claim),
@@ -1252,10 +1380,16 @@ export function createFsmpRelayServer(options = {}) {
   async function syncWithPeer(peerUrl) {
     try {
       const safePeerUrl = await assertSafeEndpointUrl(peerUrl);
+      const t0 = Date.now();
       const hRes = await safeFetch(`${safePeerUrl}/health`, { timeoutMs: 4000, maxBytes: 128 * 1024 });
-      if (!hRes.ok) return;
+      if (!hRes.ok) {
+        const prev = peerMeta.get(safePeerUrl) || { url: safePeerUrl, relayPkHex: null, subnetKey: null, region: 'unknown', rttMs: null, lastSeenMs: 0 };
+        peerMeta.set(safePeerUrl, { ...prev, healthy: false });
+        return;
+      }
       const hJson = await hRes.json();
       if (hJson.protocol !== 'FSMP') return;
+      const rttMs = Math.max(1, Date.now() - t0);
 
       const parsedPeerUrl = new URL(safePeerUrl);
       const sub = ipSubnetKey(parsedPeerUrl.hostname);
@@ -1263,8 +1397,21 @@ export function createFsmpRelayServer(options = {}) {
         url: safePeerUrl,
         relayPkHex: typeof hJson.relayKtPkHex === 'string' ? hJson.relayKtPkHex.toLowerCase() : null,
         subnetKey: sub,
+        region: normalizeMacroRegion(hJson.region),
+        rttMs,
+        healthy: true,
         lastSeenMs: Date.now(),
       });
+
+      if (selfUrl && selfUrl.startsWith('https://') && !peerAnnouncedSet.has(safePeerUrl)) {
+        peerAnnouncedSet.add(safePeerUrl);
+        safeFetch(`${safePeerUrl}/api/v1/peers/announce`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: selfUrl }),
+          timeoutMs: 4000,
+        }).catch(() => {});
+      }
 
       // Refresh lastOriginSeenMs on domains sponsored by this online peer
       if (typeof hJson.relayKtPkHex === 'string') {
@@ -1378,22 +1525,32 @@ export function createFsmpRelayServer(options = {}) {
             if (norm && norm !== selfUrl && knownPeers.size < MAX_KNOWN_PEERS) {
               try {
                 await assertSafeEndpointUrl(norm);
-                knownPeers.add(norm);
-                if (!peerMeta.has(norm)) {
-                  peerMeta.set(norm, { url: norm, relayPkHex: null, subnetKey: null, lastSeenMs: 0 });
-                }
+                ensurePeerEntry(norm);
               } catch {}
             }
           }
         }
       }
-    } catch {}
+    } catch {
+      const prev = peerMeta.get(peerUrl);
+      if (prev) peerMeta.set(peerUrl, { ...prev, healthy: false });
+    }
   }
 
   async function syncWithPeersOnce() {
     sweepDomainLifecycles();
-    const snapshot = [...knownPeers];
-    for (const peer of snapshot) {
+    const { selected } = activeMeshTargets();
+    const chosenSet = new Set(selected.map((p) => p.url));
+    const secondary = [...knownPeers].filter((u) => !chosenSet.has(u));
+    const toSync = [...chosenSet];
+    if (secondary.length > 0) {
+      const probeCount = Math.min(2, secondary.length);
+      for (let i = 0; i < probeCount; i++) {
+        toSync.push(secondary[(secondaryProbeCursor + i) % secondary.length]);
+      }
+      secondaryProbeCursor = (secondaryProbeCursor + probeCount) % secondary.length;
+    }
+    for (const peer of toSync) {
       await syncWithPeer(peer);
     }
   }
@@ -1607,6 +1764,8 @@ export function createFsmpRelayServer(options = {}) {
             claimPowBits,
             selfUrl: selfUrl || null,
             peers: [...knownPeers],
+            region: relayRegion,
+            bootstrapPoolCapacity: BOOTSTRAP_SEED_SLOT_CAPACITY,
             trustProxy,
             allowPrivatePeers,
           });
@@ -1737,6 +1896,8 @@ export function createFsmpRelayServer(options = {}) {
           domainPowBits,
           stampPowBits,
           peerCount: knownPeers.size,
+          region: relayRegion,
+          bootstrapPoolCapacity: BOOTSTRAP_SEED_SLOT_CAPACITY,
           liveCutThroughCount,
           onlinePresenceCount: presenceMap.size,
           ...storage.stats(),
@@ -1744,10 +1905,13 @@ export function createFsmpRelayServer(options = {}) {
       }
 
       if (req.method === 'GET' && pathname === '/api/v1/peers') {
+        const { selected } = activeMeshTargets();
         return sendJson(res, 200, {
           selfUrl: selfUrl || null,
           relayKtPkHex: storage.ktPkHex,
+          region: relayRegion,
           peers: [...knownPeers],
+          activeMeshPeers: selected,
           peerDetails: [...peerMeta.values()],
         });
       }
@@ -1762,6 +1926,7 @@ export function createFsmpRelayServer(options = {}) {
         if (knownPeers.size >= MAX_KNOWN_PEERS && !knownPeers.has(safePeer)) {
           return sendJson(res, 429, { error: 'Peer capacity reached' });
         }
+        const t0 = Date.now();
         const probe = await safeFetch(`${safePeer}/health`, {
           timeoutMs: 4000,
           maxBytes: 128 * 1024,
@@ -1773,11 +1938,15 @@ export function createFsmpRelayServer(options = {}) {
         if (h.protocol !== 'FSMP') {
           return sendJson(res, 400, { error: 'Target is not an FSMP relay' });
         }
+        const rttMs = Math.max(1, Date.now() - t0);
         knownPeers.add(safePeer);
         peerMeta.set(safePeer, {
           url: safePeer,
           relayPkHex: typeof h.relayKtPkHex === 'string' ? h.relayKtPkHex.toLowerCase() : null,
           subnetKey: ipSubnetKey(new URL(safePeer).hostname),
+          region: normalizeMacroRegion(h.region),
+          rttMs,
+          healthy: true,
           lastSeenMs: Date.now(),
         });
         syncWithPeer(safePeer).catch(() => {});

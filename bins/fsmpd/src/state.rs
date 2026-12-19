@@ -39,6 +39,14 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XStaticSecret};
 
+pub const BOOTSTRAP_SEED_SLOT_CAPACITY: usize = 8;
+pub const DEFAULT_BOOTSTRAP_RELAYS_CSV: &str =
+    "https://fsmp.costadelgrillo.com,https://fsmp.narrasite.com";
+pub const DEFAULT_BOOTSTRAP_RELAYS: &[&str] = &[
+    "https://fsmp.costadelgrillo.com",
+    "https://fsmp.narrasite.com",
+];
+
 const SENTINEL_BODY_MIME: &str = "application/x.fsmp-body-markdown";
 const SENTINEL_MANIFEST_MIME: &str = "application/x.fsmp-manifest+json";
 const MAX_FANOUT_RELAYS: usize = 3;
@@ -424,6 +432,138 @@ struct RelayPrekeyFetchResponse {
 const MAX_CLIENT_CLAIM_POW_BITS: u32 = 20;
 const MAX_CLIENT_STAMP_POW_BITS: u32 = 18;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayMeshMetric {
+    pub url: String,
+    pub rtt_ms: Option<u64>,
+    pub region: String,
+    pub subnet_key: String,
+    pub healthy: bool,
+    pub role: String,
+}
+
+fn normalize_macro_region(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some(r @ ("eu" | "na" | "sa" | "ap" | "af" | "oc")) => r.to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+fn relay_subnet_key(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            let h = u.host_str()?;
+            if let Ok(std::net::IpAddr::V4(v4)) = h.parse::<std::net::IpAddr>() {
+                let [a, b, c, _] = v4.octets();
+                Some(format!("ipv4:{a}.{b}.{c}.0/24"))
+            } else {
+                Some(format!("host:{}", h.to_ascii_lowercase()))
+            }
+        })
+        .unwrap_or_else(|| format!("host:{}", url.to_ascii_lowercase()))
+}
+
+/// Small-World topology selector: picks `nearest_count` (typically 3) lowest-RTT
+/// healthy relays across distinct /24 (or host) subnets, plus 1 fastest healthy
+/// bridge for every other known macro-region/continent (`eu|na|sa|ap|af|oc`).
+pub fn select_small_world_relays(
+    metrics: &[RelayMeshMetric],
+    nearest_count: usize,
+) -> (Vec<RelayMeshMetric>, Vec<String>) {
+    let mut measured: Vec<RelayMeshMetric> = metrics
+        .iter()
+        .filter(|m| m.healthy && m.rtt_ms.is_some())
+        .cloned()
+        .collect();
+    measured.sort_by(|a, b| a.rtt_ms.cmp(&b.rtt_ms).then_with(|| a.url.cmp(&b.url)));
+
+    let mut unprobed: Vec<RelayMeshMetric> = metrics
+        .iter()
+        .filter(|m| m.healthy && m.rtt_ms.is_none())
+        .cloned()
+        .collect();
+    unprobed.sort_by(|a, b| a.url.cmp(&b.url));
+
+    let mut selected: Vec<RelayMeshMetric> = Vec::new();
+    let mut selected_urls: HashSet<String> = HashSet::new();
+    let mut used_subnets: HashSet<String> = HashSet::new();
+    let mut covered_regions: HashSet<String> = HashSet::new();
+
+    for m in &measured {
+        if selected.len() >= nearest_count {
+            break;
+        }
+        if used_subnets.contains(&m.subnet_key) {
+            continue;
+        }
+        let mut entry = m.clone();
+        entry.role = "nearest".to_string();
+        used_subnets.insert(entry.subnet_key.clone());
+        if entry.region != "unknown" {
+            covered_regions.insert(entry.region.clone());
+        }
+        selected_urls.insert(entry.url.clone());
+        selected.push(entry);
+    }
+
+    for m in &measured {
+        if selected.len() >= nearest_count {
+            break;
+        }
+        if selected_urls.contains(&m.url) {
+            continue;
+        }
+        let mut entry = m.clone();
+        entry.role = "nearest".to_string();
+        if entry.region != "unknown" {
+            covered_regions.insert(entry.region.clone());
+        }
+        selected_urls.insert(entry.url.clone());
+        selected.push(entry);
+    }
+
+    for m in &measured {
+        if selected_urls.contains(&m.url)
+            || m.region == "unknown"
+            || covered_regions.contains(&m.region)
+        {
+            continue;
+        }
+        let mut entry = m.clone();
+        entry.role = "continent-bridge".to_string();
+        covered_regions.insert(entry.region.clone());
+        selected_urls.insert(entry.url.clone());
+        selected.push(entry);
+    }
+
+    for m in &unprobed {
+        if selected.len() >= nearest_count {
+            break;
+        }
+        if selected_urls.contains(&m.url) {
+            continue;
+        }
+        let mut entry = m.clone();
+        entry.role = "nearest".to_string();
+        selected_urls.insert(entry.url.clone());
+        selected.push(entry);
+    }
+
+    let mut ordered_urls: Vec<String> = selected.iter().map(|m| m.url.clone()).collect();
+    let mut full_metrics: Vec<RelayMeshMetric> = selected;
+    for m in metrics {
+        if !selected_urls.contains(&m.url) {
+            ordered_urls.push(m.url.clone());
+            let mut backup = m.clone();
+            backup.role = "backup".to_string();
+            full_metrics.push(backup);
+        }
+    }
+    (full_metrics, ordered_urls)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayHealthResponse {
@@ -432,6 +572,8 @@ struct RelayHealthResponse {
     domain_pow_bits: Option<u32>,
     stamp_pow_bits: Option<u32>,
     relay_kt_pk_hex: Option<String>,
+    #[serde(default)]
+    region: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -597,6 +739,7 @@ pub struct AppState {
     pub pinned_org_roots: RwLock<HashMap<String, PinnedOrgRoot>>,
     pub cds_conflicts: RwLock<Vec<CdsConflictAlert>>,
     pub relay_pk_map: RwLock<HashMap<String, String>>,
+    pub relay_metrics: RwLock<Vec<RelayMeshMetric>>,
     pub prekeys: RwLock<LocalPrekeyVault>,
     pub mail_cursors: RwLock<HashMap<String, u64>>,
     pub crdt_cursors: RwLock<HashMap<String, u64>>,
@@ -806,7 +949,10 @@ impl AppState {
         let http = client_builder.build()?;
 
         let initial_relays = if config.relay_urls.is_empty() {
-            vec!["http://127.0.0.1:8787".to_string()]
+            DEFAULT_BOOTSTRAP_RELAYS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
         } else {
             config.relay_urls.clone()
         };
@@ -835,6 +981,7 @@ impl AppState {
             pinned_org_roots: RwLock::new(persisted_state.pinned_org_roots),
             cds_conflicts: RwLock::new(persisted_state.cds_conflicts),
             relay_pk_map: RwLock::new(HashMap::new()),
+            relay_metrics: RwLock::new(Vec::new()),
             prekeys: RwLock::new(prekey_vault),
             mail_cursors: RwLock::new(persisted_state.mail_cursors_by_relay),
             crdt_cursors: RwLock::new(persisted_state.crdt_cursors_by_relay),
@@ -1273,6 +1420,63 @@ impl AppState {
                     w.push(p);
                 }
             }
+        }
+        let all_candidates = self.active_relays().await;
+        let mut probed: Vec<RelayMeshMetric> = Vec::with_capacity(all_candidates.len());
+        let mut pk_updates: Vec<(String, String)> = Vec::new();
+        for relay in &all_candidates {
+            let h_url = format!("{relay}/health");
+            let t0 = std::time::Instant::now();
+            match self
+                .http
+                .get(&h_url)
+                .timeout(std::time::Duration::from_secs(4))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let rtt_ms = t0.elapsed().as_millis().max(1) as u64;
+                    let health = resp.json::<RelayHealthResponse>().await.ok();
+                    let region =
+                        normalize_macro_region(health.as_ref().and_then(|h| h.region.as_deref()));
+                    if let Some(pk) = health
+                        .as_ref()
+                        .and_then(|h| h.relay_kt_pk_hex.as_ref())
+                        .map(|s| s.to_ascii_lowercase())
+                    {
+                        pk_updates.push((relay.clone(), pk));
+                    }
+                    probed.push(RelayMeshMetric {
+                        url: relay.clone(),
+                        rtt_ms: Some(rtt_ms),
+                        region,
+                        subnet_key: relay_subnet_key(relay),
+                        healthy: true,
+                        role: "backup".to_string(),
+                    });
+                }
+                _ => {
+                    probed.push(RelayMeshMetric {
+                        url: relay.clone(),
+                        rtt_ms: None,
+                        region: "unknown".to_string(),
+                        subnet_key: relay_subnet_key(relay),
+                        healthy: false,
+                        role: "backup".to_string(),
+                    });
+                }
+            }
+        }
+        if !pk_updates.is_empty() {
+            let mut pk_map = self.relay_pk_map.write().await;
+            for (u, pk) in pk_updates {
+                pk_map.insert(u, pk);
+            }
+        }
+        if !probed.is_empty() {
+            let (full_metrics, ordered_urls) = select_small_world_relays(&probed, 3);
+            *self.relay_metrics.write().await = full_metrics;
+            *self.known_relays.write().await = ordered_urls;
         }
         self.sync_relay_pow_difficulty().await;
     }
@@ -4102,5 +4306,120 @@ mod tests {
             .iter()
             .any(|c| c.conflict_type == "kt_cross_mirror_split_view"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn small_world_selector_picks_three_nearest_plus_one_per_continent() {
+        let m = |url: &str, rtt_ms: Option<u64>, region: &str, subnet: &str, healthy: bool| {
+            RelayMeshMetric {
+                url: url.to_string(),
+                rtt_ms,
+                region: region.to_string(),
+                subnet_key: subnet.to_string(),
+                healthy,
+                role: "backup".to_string(),
+            }
+        };
+        let input = vec![
+            m(
+                "https://eu1.example",
+                Some(12),
+                "eu",
+                "ipv4:198.51.100.0/24",
+                true,
+            ),
+            // Same /24 Sybil duplicate of eu1: must NOT consume a top-3 slot
+            m(
+                "https://eu1-sybil.example",
+                Some(13),
+                "eu",
+                "ipv4:198.51.100.0/24",
+                true,
+            ),
+            m(
+                "https://eu2.example",
+                Some(20),
+                "eu",
+                "ipv4:203.0.113.0/24",
+                true,
+            ),
+            m(
+                "https://eu3.example",
+                Some(35),
+                "eu",
+                "ipv4:192.0.2.0/24",
+                true,
+            ),
+            m(
+                "https://eu4.example",
+                Some(45),
+                "eu",
+                "host:eu4.example",
+                true,
+            ),
+            m(
+                "https://na1.example",
+                Some(95),
+                "na",
+                "host:na1.example",
+                true,
+            ),
+            m(
+                "https://na2.example",
+                Some(120),
+                "na",
+                "host:na2.example",
+                true,
+            ),
+            m(
+                "https://ap1.example",
+                Some(180),
+                "ap",
+                "host:ap1.example",
+                true,
+            ),
+            m(
+                "https://sa-dead.example",
+                Some(90),
+                "sa",
+                "host:sa-dead.example",
+                false,
+            ),
+            m(
+                "https://oc1.example",
+                Some(250),
+                "oc",
+                "host:oc1.example",
+                true,
+            ),
+        ];
+        let (full, ordered) = select_small_world_relays(&input, 3);
+        let nearest: Vec<&str> = full
+            .iter()
+            .filter(|x| x.role == "nearest")
+            .map(|x| x.url.as_str())
+            .collect();
+        let bridges: Vec<&str> = full
+            .iter()
+            .filter(|x| x.role == "continent-bridge")
+            .map(|x| x.url.as_str())
+            .collect();
+        assert_eq!(
+            nearest,
+            vec![
+                "https://eu1.example",
+                "https://eu2.example",
+                "https://eu3.example"
+            ]
+        );
+        assert_eq!(
+            bridges,
+            vec![
+                "https://na1.example",
+                "https://ap1.example",
+                "https://oc1.example"
+            ]
+        );
+        assert_eq!(ordered.len(), input.len());
     }
 }
