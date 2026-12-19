@@ -19,7 +19,7 @@ argon2 = "0.5"
 blake3 = "1.5"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
-fips203 = "0.4"
+fips203 = "0.5"
 sha3 = "0.10"
 chacha20poly1305 = "0.10"
 ciborium = "0.2"
