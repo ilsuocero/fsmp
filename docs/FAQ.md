@@ -1,4 +1,4 @@
-# Frequently Asked Questions (`FSMP v0.9.0`)
+# Frequently Asked Questions (`FSMP v0.9.x`)
 
 ---
 
@@ -28,3 +28,18 @@ Yes — **a dedicated CPU/GPU botnet can compute `BLAKE3` PoW far cheaper per fr
 
 ### 7. Does `SignedNonRepudiable` + `SignedDeliveryReceipt` give FSMP legal PEC / eIDAS qualified mail validity?
 **No.** Legal presumptions under regimes such as Italian PEC or EU eIDAS depend on statutory accreditation as a **Qualified Trust Service Provider (QTSP)**, regulated registries, and qualified electronic timestamps. FSMP provides the *cryptographic* foundation (end-to-end signatures covering body + decrypted `plaintext_blake3` attachments, plus a recipient-signed receipt generated after real decryption) and leaves an explicit `IdentityAttestation` field inside `FSMP-ENVELOPE-DIGEST-v2` if accredited institutions ever wish to layer statutory attestations on top.
+
+### 8. Why is FSMP a closed, native-only network (no external legacy SMTP/MX gateway)?
+FSMP is deliberately **closed to legacy `SMTP / DNS-MX` traffic by design** — external mail-relay gateways are an explicit non-goal rather than a missing feature:
+- **Uncompromising E2EE post-quantum guarantee:** Any `SMTP ↔ FSMP` gateway must decrypt/read plaintext, re-encrypt across hops, and expose legacy envelope metadata (`From`, `To`, `Subject`, exact attachment sizes). Keeping `.fsmp` native-only establishes a simple invariant: *if a message lands in your `.fsmp` mailbox, it is guaranteed end-to-end post-quantum encrypted (`X-Wing` + `FSMP02`)* — the same clarity that led Signal to drop SMS fallback and keeps certified mail networks isolated from unverified traffic.
+- **Zero legacy spam & IP reputation baggage:** No open SMTP intake, no global DNSBL/SPF/DKIM/DMARC deliverability battles, and a drastically smaller attack surface for independent security audits.
+- **Painless side-by-side coexistence:** Users run their legacy email account (`@gmail.com`, `@company.com`) **alongside** `<local>@<domain>.fsmp` (via the local `127.0.0.1` bridge) inside the same mail client (Thunderbird, K-9 Mail, Apple Mail). Organizations and services that want to communicate securely with `.fsmp` recipients deploy a native **`Verified Org`** `<fqdn>.fsmp` node verified by a single `_fsmp.<fqdn>` DNS `TXT` record.
+
+### 9. Why use `.fsmp` as a top-level suffix, and what if ICANN ever delegates `.fsmp` as a DNS gTLD?
+We are fully aware that **`.fsmp` is currently an unreserved pseudo-TLD** in IANA. Here is how that affects security and our long-term plan:
+- **Inside the FSMP network — unaffected:** `fsmpd` and CDS-Relays **never** query public DNS to resolve `*.fsmp` (they strip `.fsmp`, query CDS mirrors + Key Transparency proofs signed by `K_domain`, and route via `HRW`). Moreover, FSMP has **no password-reset or recovery emails** — mailbox custody relies exclusively on cryptographic keys, `Argon2id`-encrypted `.fsmp-vault` / `.fsmpid` backups, and optional `3-of-5` Shamir `.fsmp-share` kits. Even if an attacker or registry delegated `.fsmp` via ICANN tomorrow, they could **never** read, inject into, hijack, or rotate any native FSMP mailbox.
+- **At the legacy boundary — fail-closed today, collision risk if delegated:** Because `.fsmp` does not exist in global DNS today, someone who mistakenly emails `roby@alba-k4m2.fsmp` from legacy webmail gets an immediate `NXDOMAIN` bounce without leaking message content. If ICANN ever delegated `.fsmp`, two boundary risks would arise: (1) mistaken non-FSMP senders using legacy SMTP could deliver messages to a DNS registrant instead of bouncing, and (2) unconfigured mail clients could probe remote `autoconfig.*.fsmp` / `SRV` records before manual `127.0.0.1` setup.
+- **Current mitigations & IETF RFC 6761 goal:**
+  - `fsmpd` never resolves `*.fsmp` via DNS, rejects non-`.fsmp` recipients on loopback SMTP (`550`), and relies on explicit loopback profiles (`.k9s` export, manual `127.0.0.1`, and planned loopback Autoconfig).
+  - Project maintainers monitor **ICANN *New gTLD*** Reveal Days for *Community / Name Collision Objections*.
+  - As community adoption and independent implementations grow, our long-term standards goal is to request an **IETF `RFC 6761` (*Special-Use Domain Name*)** reservation for `.fsmp` — modeled on **`.onion` (`RFC 7686`)** and backed by the self-authenticating cryptographic binding of `<base>-<tag4>.fsmp` (`tag4` derived from `BLAKE3("FSMP-DOM-TAG-v1" || K_domain)`) — so global DNS resolvers permanently return local `NXDOMAIN`.

@@ -149,7 +149,16 @@ The CDS plane and the mail transport plane MUST remain cryptographically and ope
 
 ---
 
-## 6. Future Work
+## 6. IANA / RFC 6761 Special-Use TLD & DNS Name-Collision Considerations
+
+- **No Public DNS Resolution for `*.fsmp`:** Conformant FSMP clients, loopback bridges, and CDS-Relays **MUST NOT** query the public DNS for `*.fsmp` `A`/`AAAA`, `MX`, `SRV`, or remote `autoconfig.*.fsmp` endpoints. Public DNS queries are permitted solely on the parent `<fqdn>` via `_fsmp.<fqdn>` `TXT` during `mode = "org"` ownership verification.
+- **Closed Native-Only Boundary & Fail-Closed Legacy Behavior:** FSMP operates as a closed native-only network (`FSMP02` ↔ `FSMP02`); loopback SMTP bridges reject non-`.fsmp` addresses (`550`), and no external legacy SMTP gateway is part of the core protocol. Because `.fsmp` is not currently delegated in the DNS root zone, mistaken sends from legacy webmail clients fail closed with `NXDOMAIN` without exposing plaintext to third parties.
+- **Unreserved Status & No Mailbox Hijack Risk:** `.fsmp` is currently an unreserved pseudo-TLD in IANA. Even if ICANN were to delegate `.fsmp` in a future *New gTLD* round, native FSMP mailboxes remain cryptographically immune: discovery and routing ignore DNS, and FSMP has no email-based password-reset or account-recovery flow (custody depends strictly on user keys, `Argon2id` vaults, and Shamir shares). The residual exposure is confined to the legacy boundary (accidental non-FSMP SMTP sends resolving to an ICANN registrant instead of bouncing, and unconfigured MUA Autodiscover probes prior to setting `127.0.0.1`).
+- **Standardization Track (`RFC 6761`):** Maintainers monitor ICANN *New gTLD* Reveal Days for *Community / Name Collision Objections*. Once multi-implementation community adoption matures, the project intends to seek **IETF `RFC 6761` (*Special-Use Domain Name*)** reservation for `.fsmp` — following the **`.onion` (`RFC 7686`)** precedent for self-authenticating cryptographic namespaces (`dom-tag4` bound to `K_domain`) — instructing standard DNS resolvers to return local `NXDOMAIN` permanently.
+
+---
+
+## 7. Future Work
 
 - **Multi-Witness / Sigsum-Style Notarization:** External independent witness co-signing of Level-1 domain roots and Level-2 `DomainKtLog` `SignedTreeHead` checkpoints.
 - **Post-Quantum Signatures:** Hybrid `Ed25519 + ML-DSA-65` signatures for `DomainRootClaim`, `MailboxClaim`, `DomainKtLog` STHs, and `FSMP-CDS-BIND-v1`.

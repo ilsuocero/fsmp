@@ -1,6 +1,6 @@
 # RFC-0005: `Argon2id` Backups, Shamir Recovery & Loopback Bridge Boundary
 
-- **Status:** Partially Implemented in `v0.9.0` *(Argon2id backups, Shamir recovery, and localhost IMAP/SMTP bridge are Implemented; External Legacy SMTP/DKIM Gateway is Future Work)*
+- **Status:** Implemented in `v0.9.x` *(Argon2id backups, Shamir recovery, and strict localhost IMAP/SMTP bridge are Implemented; external legacy SMTP/DNS-MX federation is an Explicit Non-Goal)*
 - **Date:** 2026-12-18
 - **License:** CC0 1.0 Universal (Public Domain)
 - **Test Vectors:** [`tests/vectors/fsmp-v0.9-vectors.json`](../../tests/vectors/fsmp-v0.9-vectors.json) (`wireAndCrypto.argon2id`, `encryptedCertV2`) and [`crates/fsmp-recovery`](../../crates/fsmp-recovery/src/lib.rs)
@@ -39,8 +39,9 @@ In `v0.9.0`, `fsmpd` exposes multi-account `IMAP4rev1` (`127.0.0.1:1143`) and `E
 
 ---
 
-## 5. Future Work: Opt-In Legacy SMTP / DKIM Gateway
+## 5. Explicit Non-Goal: External Legacy SMTP / DNS-MX Gateways
 
-External federation with legacy `SMTP / IMAP / DNS-MX` domains is **not implemented** in `v0.9.0`. When built as an optional gateway node, it will:
-- **Outbound (`FSMP -> SMTP`):** Strip CRDT metadata and sign RFC 5322 messages with **DKIM**, **SPF/DMARC**, and **DANE / MTA-STS**.
-- **Inbound (`SMTP -> FSMP`):** Verify `SPF + DKIM + DMARC`, sanitize HTML, seal into `FSMP02`, and display an explicit trust-downgrade indicator for legacy-origin mail.
+FSMP operates strictly as a **closed, native-only cryptographic network** (`FSMP02` ↔ `FSMP02`). Bridging `.fsmp` addresses to external legacy `SMTP / IMAP / DNS-MX` servers is an **explicit non-goal**, not deferred future work:
+- Translating between plaintext / hop-by-hop-TLS SMTP and `FSMP02` would require a gateway to decrypt and re-encrypt message bodies, destroy unconditional end-to-end `X-Wing` post-quantum guarantees, leak envelope metadata, and expose a high-value legacy MTA attack surface.
+- Legacy email accounts instead coexist side-by-side as separate accounts inside the user's local MUA (Thunderbird, K-9 Mail, Apple Mail), while organizations wishing to communicate with `.fsmp` mailboxes deploy a native `mode = "org"` `<fqdn>.fsmp` node verified via `_fsmp.<fqdn>` DNS `TXT`.
+- See [RFC-0001 §6](0001-addressing-and-pow-ledger.md) and [docs/FAQ.md](../FAQ.md) for the accompanying `RFC 6761` / ICANN name-collision strategy.

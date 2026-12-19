@@ -130,11 +130,12 @@ Every feature listed in our architecture and [Threat Model](docs/SECURITY_AND_TH
 | `org` bounded delegations (`cert2:` / `invite2:`), `FSMP-ORG-REVOKE-v1`, opt-in Model B escrow | **Implemented** | [bins/fsmpd/src/bin/fsmp-org.rs](bins/fsmpd/src/bin/fsmp-org.rs), [server-node/src/org-portal.js](server-node/src/org-portal.js) |
 | `Argon2id` `.fsmpid`/`.fsmp-vault`/`.fsmp-org` + unified `3-of-5` `.fsmp-share` recovery + Android Keystore wrapping | **Implemented** | [crates/fsmp-recovery](crates/fsmp-recovery/src/lib.rs), [MainActivity.java](android-app/app/src/main/java/org/fsmp/mail/MainActivity.java) |
 | Cross-language Rust ↔ JS canonical test vectors & 4 `cargo-fuzz` harness targets | **Implemented** | [tests/vectors/fsmp-v0.9-vectors.json](tests/vectors/fsmp-v0.9-vectors.json), [fuzz/](fuzz/Cargo.toml) |
-| Android APK signing with offline release key & F-Droid reproducible metadata | **Implemented / Partial** | Signed `FSMP-Mail-v0.9.0.apk` (RSA-4096, v2+v3) & published cert SHA-256 (`82dbe880...5bdab968`) below; upstream F-Droid inclusion pending release tag submission ([android-app/fdroid/](android-app/fdroid/org.fsmp.mail.yml)) |
+| Android APK signing with offline release key & F-Droid reproducible metadata | **Implemented / Partial** | Signed `FSMP-Mail-v0.9.1.apk` (RSA-4096, v2+v3) & published cert SHA-256 (`82dbe880...5bdab968`) below; upstream F-Droid inclusion pending release tag submission ([android-app/fdroid/](android-app/fdroid/org.fsmp.mail.yml)) |
 | iOS / iPadOS App & Local Bridge + Native Upstream MUA Plugins (Thunderbird / K-9 / etc.) | **To-Do / Roadmap** | Planned in [ROADMAP.md](ROADMAP.md) & [docs/CONTRIBUTOR_ISSUES_BACKLOG.md](docs/CONTRIBUTOR_ISSUES_BACKLOG.md) |
 | External independent KT witness cosigning (Sigsum-style) | **Future Roadmap** | Relays & clients cross-check HRW mirrors today; independent witness cosigning planned in M2 |
 | Hybrid `Ed25519 + ML-DSA-65` signatures & `FROST` threshold `K_domain` signing | **Future Roadmap** | Signatures currently use classical strict `Ed25519`; see [ROADMAP.md](ROADMAP.md) |
-| Multi-hop `Sphinx / Nym` mixnet routing, `OpenMLS` groups, `libp2p` DHT, `Loro/Peritext`, external SMTP/DKIM bridge | **Future Roadmap** | Explicit non-goals for `v0.9.0`; documented in [ROADMAP.md](ROADMAP.md) & RFCs |
+| Multi-hop `Sphinx / Nym` mixnet routing, `OpenMLS` groups, `libp2p` DHT, `Loro/Peritext` | **Future Roadmap** | Explicit non-goals for `v0.9.x`; documented in [ROADMAP.md](ROADMAP.md) & RFCs |
+| External legacy `SMTP / DNS-MX` gateway | **Explicit Non-Goal** | Closed native-only `.fsmp` network by design (no E2EE/PQ trust downgrades; run legacy mail side-by-side in your MUA) + long-term IETF `RFC 6761` track — see [docs/FAQ.md](docs/FAQ.md) & [RFC-0001](docs/rfcs/0001-addressing-and-pow-ledger.md) |
 
 ---
 
@@ -150,7 +151,7 @@ Never install unverified binaries or bypass Android security warnings. Verify re
   ```
 - **Verify Android APK Signature (`apksigner`):**
   ```bash
-  apksigner verify --verbose --print-certs FSMP-Mail-v0.9.0.apk
+  apksigner verify --verbose --print-certs FSMP-Mail-v0.9.1.apk
   ```
   Compare the printed values against the official release signing certificate (`CN=FSMP Mail Release, O=FSMP Open Standard, C=IT`, RSA-4096, APK Signature Scheme v2 + v3):
   - **Signer #1 certificate SHA-256 digest:** `82dbe88016d5c95a258ab038944b60027a0daa8d4a00009fdfb4f0c35bdab968`
