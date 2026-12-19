@@ -86,18 +86,35 @@ Use the built-in FSMP Mail interface **or** connect installed mail apps on loopb
 > [!TIP]
 > **Help grow the open `.fsmp` network!** If you have a VPS or public web server, we strongly encourage you to install an FSMP CDS-Relay node. Every new public server automatically creates **one new free `<name>-<tag4>.fsmp` domain** for citizens worldwide and strengthens decentralized `K = 5` encrypted mirroring — while holding **zero plaintext email and zero user private keys**.
 
+> [!IMPORTANT]
+> **Quick-Install Prerequisites (Step 3A assumes all of the following):**
+> - **Ubuntu / Debian** public VPS with `git`, `openssl`, and DNS `A`/`AAAA` pointing to this server
+> - **Node.js `>= 22.5.0`** (with `node:sqlite`) and **`pm2`** already installed and in your `$PATH`
+> - **No conflicting web server on ports `80`/`443`** if you run the Nginx TLS helper script
+>
+> **Different setup?** If your server runs **Apache 2.4**, already has a reverse proxy / Let's Encrypt TLS certificate, uses user-space Node 22 (`~/.local/node-v22/bin`), or runs privately on a LAN/Raspberry Pi via Docker, follow the full guide in **[docs/INSTALL.md](docs/INSTALL.md)** and **[server-node/deploy/DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md)**.
+
+**Step 1 — Clone, install dependencies & run tests:**
 ```bash
-# Requires Node.js >= 22.5.0 (see docs/INSTALL.md for one-block Node 22 + PM2 install)
 git clone https://github.com/ilsuocero/fsmp.git ~/fsmp-src
 cp -a ~/fsmp-src/server-node ~/fsmp-relay && cd ~/fsmp-relay
 npm ci --omit=dev && npm test
-# Edit deploy/ecosystem.config.cjs with YOUR FSMP_SELF_URL, FSMP_PEERS & `openssl rand -hex 32`
-pm2 start deploy/ecosystem.config.cjs --update-env && pm2 save && pm2 startup
-sudo bash deploy/setup-nginx-ssl.sh relay1.example.org
-pm2 logs fsmp-relay --lines 40   # copy the single-use setup_token
 ```
 
-Open **`https://relay1.example.org/setup`**, answer **NO (Public Community CDS-Relay)**, pick a short creative name (e.g. `faro`, `alba`, `etere`, `postalibera`), download your offline backup, and `/setup` permanently locks to HTTP `404`. *(Running privately at home on a Raspberry Pi / LAN? Use the Docker Compose template in [DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md).)*
+**Step 2 — Edit `deploy/ecosystem.config.cjs` & start with PM2:**
+Set `FSMP_SELF_URL` (your exact `https://...` URL), `FSMP_REGION` (`eu|na|sa|ap|af|oc`), and `FSMP_IP_HMAC_SECRET` (`openssl rand -hex 32`), then run:
+```bash
+pm2 start deploy/ecosystem.config.cjs --update-env && pm2 save && pm2 startup
+```
+
+**Step 3 — Enable HTTPS reverse proxy (Nginx hosts only; replace `<your-fqdn>`):**
+```bash
+sudo bash deploy/setup-nginx-ssl.sh <your-fqdn>
+pm2 logs fsmp-relay --lines 40   # copy the single-use setup_token
+```
+*(Skip `setup-nginx-ssl.sh` if Apache 2.4 or another proxy is already configured — see `deploy/fsmp-relay.apache2.conf` and [DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md).)*
+
+Open **`https://<your-fqdn>/setup`**, answer **NO (Public Community CDS-Relay)**, pick a short creative name (e.g. `faro`, `alba`, `etere`, `postalibera`), download your offline backup, and `/setup` permanently locks to HTTP `404`. *(Running privately at home on a Raspberry Pi / LAN? Use the Docker Compose template in [DEPLOY_VPS.md](server-node/deploy/DEPLOY_VPS.md).)*
 
 ### 🏢 3B. Run a Verified Company / Organization Server (`mode = "org"`)
 Deploy `server-node` in your **public DMZ** (`tcp/443` inbound → `127.0.0.1:7700`) using the exact steps above while keeping employee `fsmpd` bridges inside your **Intranet with zero inbound ports** ([DMZ/Intranet diagram](docs/ENTERPRISE_GUIDE.md)). Open `/setup`, answer **YES (Organizational CDS-Relay)**, enter your official DNS domain (e.g. `company.it`), generate `K_domain` inside your browser RAM, publish the printed `_fsmp.<fqdn>` DNS `TXT` record, click **Verify DNS TXT Ownership**, and issue mailboxes via `/org` (recipients immediately see the green **`Verified Org`** badge).

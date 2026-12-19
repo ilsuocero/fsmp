@@ -90,8 +90,11 @@ You can use the built-in FSMP Mail UI **or** connect your favorite installed mai
 
 ### Option A — Public Internet VPS (`Node.js >= 22.5.0` + PM2 + HTTPS)
 
+> **Prerequisites:** Ubuntu/Debian VPS, `git`, `openssl`, a real public FQDN with DNS `A`/`AAAA` pointing to the server, and `sudo` access if setting up a new reverse proxy.
+> - **Already running Apache 2.4 or a custom reverse proxy (Caddy/Traefik/existing Nginx)?** **Do NOT run `setup-nginx-ssl.sh`** (it refuses to run when Apache or another process occupies ports `80`/`443`). Use `deploy/fsmp-relay.apache2.conf` and follow Section 5 of [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md).
+
+**1. Install Node.js 22 LTS + PM2** *(skip if `node -v` is already `>= v22.5.0` and `pm2 -v` works)*:
 ```bash
-# 1. Install Node.js 22 LTS (skip if `node -v` is already >= v22.5.0)
 ARCH="x64"   # use "arm64" on ARM64 VPS / Raspberry Pi
 NODE_VER="v22.24.0"
 mkdir -p ~/.local
@@ -100,28 +103,40 @@ curl -fsSL "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt" -o /tmp/SHASUMS2
 grep "node-${NODE_VER}-linux-${ARCH}.tar.xz" /tmp/SHASUMS256.txt | sed "s|node-${NODE_VER}-linux-${ARCH}.tar.xz|/tmp/node.tar.xz|" | sha256sum -c -
 tar -xJf /tmp/node.tar.xz -C ~/.local && mv ~/.local/node-${NODE_VER}-linux-${ARCH} ~/.local/node-v22
 rm -f /tmp/node.tar.xz /tmp/SHASUMS256.txt
+grep -q 'node-v22/bin' ~/.bashrc || echo 'export PATH="$HOME/.local/node-v22/bin:$PATH"' >> ~/.bashrc
 export PATH="$HOME/.local/node-v22/bin:$PATH"
 npm install -g pm2
+```
 
-# 2. Clone v0.9.0 and install server-node
+**2. Clone and install `server-node`:**
+```bash
 git clone https://github.com/ilsuocero/fsmp.git ~/fsmp-src
 cp -a ~/fsmp-src/server-node ~/fsmp-relay
 cd ~/fsmp-relay
 npm ci --omit=dev && npm test
-
-# 3. Configure deploy/ecosystem.config.cjs with YOUR exact FSMP_SELF_URL, FSMP_PEERS & openssl rand -hex 32
-pm2 start deploy/ecosystem.config.cjs --update-env
-pm2 save
-pm2 startup    # run the printed sudo command once
-
-# 4. Enable Nginx + Let's Encrypt TLS (Apache 2.4 template also in deploy/fsmp-relay.apache2.conf)
-sudo bash deploy/setup-nginx-ssl.sh relay1.example.org
-
-# 5. Read the single-use setup_token
-pm2 logs fsmp-relay --lines 40
 ```
 
-Open **`https://relay1.example.org/setup`**, check the **Server Environment Pre-Flight** panel, paste `setup_token`, click **NO — Public Community CDS-Relay**, choose a creative fantasy domain name (`4–24` chars, `[a-z]` start, e.g. `faro`, `alba`, `etere`, `postalibera`), download your offline `.cds-backup.json` backup, and confirm `GET /setup` now returns `HTTP 404`.
+**3. Configure `deploy/ecosystem.config.cjs` & start with PM2:**
+Edit `deploy/ecosystem.config.cjs` with **your exact `FSMP_SELF_URL`**, `FSMP_REGION` (`eu|na|sa|ap|af|oc`), and a fresh `openssl rand -hex 32` value for `FSMP_IP_HMAC_SECRET` (`ecosystem.config.cjs` auto-detects the active Node 22 binary via `process.execPath`), then run:
+```bash
+pm2 start deploy/ecosystem.config.cjs --update-env
+pm2 save
+pm2 startup    # run the printed sudo command once per server
+```
+
+**4. Enable HTTPS reverse proxy (choose your web server):**
+- **Clean VPS using Nginx (replace `<your-fqdn>` with your real hostname):**
+  ```bash
+  sudo bash deploy/setup-nginx-ssl.sh <your-fqdn>
+  ```
+- **Apache 2.4 (`>= 2.4.41`) or existing reverse proxy:** do **not** run `setup-nginx-ssl.sh`; copy `deploy/fsmp-relay.apache2.conf` and follow the reverse-proxy checklist in [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md).
+
+**5. Read the single-use `setup_token`:**
+```bash
+pm2 logs fsmp-relay --lines 40   # or: cat ~/fsmp-relay/data/setup_token
+```
+
+Open **`https://<your-fqdn>/setup`**, check the **Server Environment Pre-Flight** panel, paste `setup_token`, click **NO — Public Community CDS-Relay**, choose a creative fantasy domain name (`4–24` chars, `[a-z]` start, e.g. `faro`, `alba`, `etere`, `postalibera`), download your offline `.cds-backup.json` backup, and confirm `GET /setup` now returns `HTTP 404`.
 
 ### Option B — Home-Lab / Intranet LAN Relay (Docker Compose)
 

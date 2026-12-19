@@ -5,7 +5,7 @@ module.exports = {
     {
       name: 'fsmp-relay',
       script: 'src/index.js',
-      interpreter: process.env.FSMP_NODE_BIN || 'node',
+      interpreter: process.env.FSMP_NODE_BIN || process.execPath,
       node_args: '--no-warnings',
       cwd: path.resolve(__dirname, '..'),
       env: {
