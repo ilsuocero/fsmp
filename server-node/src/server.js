@@ -296,6 +296,7 @@ export function createFsmpRelayServer(options = {}) {
   const knownPeers = new Set();
   const peerMeta = new Map();
   const peerAnnouncedSet = new Set();
+  const peerDomainsSthMap = new Map();
   let secondaryProbeCursor = 0;
 
   function ensurePeerEntry(norm) {
@@ -1488,26 +1489,64 @@ export function createFsmpRelayServer(options = {}) {
             } catch {}
           }
         }
-        // Check Level-1 KT STH split-view consistency across same treeSize
+        // Track per-relay Level-1 __domains__ STH consistency (same relayKtPkHex only).
+        // Independent relays append concurrent gossip domains in different arrival orders,
+        // so comparing insertion-order Merkle roots across DIFFERENT relays creates false positives;
+        // true domain ownership conflicts are caught by domain_root_conflict and per-domain KT logs.
         if (exJson.domainsSth) {
           try {
             verifyKtSth(exJson.domainsSth);
-            const localSth = storage.getKtSth('__domains__');
-            if (
-              exJson.domainsSth.treeSize === localSth.treeSize &&
-              exJson.domainsSth.rootHex.toLowerCase() !== localSth.rootHex.toLowerCase()
-            ) {
-              // Note: two independent relays can append in different orders if they received concurrent domains,
-              // whereas same-relay equivocation or diverging roots are still logged for auditability.
-              storage.recordCdsConflict({
-                conflictType: 'kt_root_divergence',
-                domain: '__domains__',
-                subject: '__domains__',
-                localHashHex: localSth.rootHex,
-                remoteHashHex: exJson.domainsSth.rootHex,
-                peerUrl: safePeerUrl,
-                details: { treeSize: localSth.treeSize },
-              });
+            const remoteSth = exJson.domainsSth;
+            const remoteKtPk = String(remoteSth.relayKtPkHex || '').toLowerCase();
+            if (remoteKtPk) {
+              const prev = peerDomainsSthMap.get(remoteKtPk);
+              if (prev) {
+                if (remoteSth.treeSize < prev.treeSize) {
+                  storage.recordCdsConflict({
+                    conflictType: 'kt_rollback',
+                    domain: '__domains__',
+                    subject: '__domains__',
+                    localHashHex: prev.rootHex,
+                    remoteHashHex: remoteSth.rootHex,
+                    peerUrl: safePeerUrl,
+                    details: {
+                      relayKtPkHex: remoteKtPk,
+                      previousTreeSize: prev.treeSize,
+                      treeSize: remoteSth.treeSize,
+                    },
+                  });
+                } else if (
+                  remoteSth.treeSize === prev.treeSize &&
+                  remoteSth.rootHex.toLowerCase() !== prev.rootHex.toLowerCase()
+                ) {
+                  storage.recordCdsConflict({
+                    conflictType: 'kt_root_divergence',
+                    domain: '__domains__',
+                    subject: '__domains__',
+                    localHashHex: prev.rootHex,
+                    remoteHashHex: remoteSth.rootHex,
+                    peerUrl: safePeerUrl,
+                    details: {
+                      relayKtPkHex: remoteKtPk,
+                      treeSize: remoteSth.treeSize,
+                    },
+                  });
+                } else {
+                  peerDomainsSthMap.set(remoteKtPk, {
+                    treeSize: remoteSth.treeSize,
+                    rootHex: remoteSth.rootHex,
+                    peerUrl: safePeerUrl,
+                    timestampMs: remoteSth.timestampMs,
+                  });
+                }
+              } else {
+                peerDomainsSthMap.set(remoteKtPk, {
+                  treeSize: remoteSth.treeSize,
+                  rootHex: remoteSth.rootHex,
+                  peerUrl: safePeerUrl,
+                  timestampMs: remoteSth.timestampMs,
+                });
+              }
             }
           } catch {}
         }
@@ -1709,6 +1748,14 @@ export function createFsmpRelayServer(options = {}) {
       }
 
       if (req.method === 'GET' && (pathname === '/org' || pathname === '/org/')) {
+        const setupState = storage.getSetupState();
+        if (setupState.completed && setupState.mode === 'open') {
+          return sendJson(res, 404, {
+            error: 'Organizational portal (/org) is disabled on public open CDS-Relay nodes',
+            cdsMode: 'open',
+            localCdsDomain: storage.localCdsDomain,
+          });
+        }
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Content-Security-Policy': ORG_PORTAL_CSP,

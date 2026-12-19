@@ -1236,6 +1236,7 @@ test('ADR-0002: Strict open vs DNS org separation, multilingual blocklist, /setu
     assert.equal(fs.existsSync(path.join(dirOpen, 'setup_token')), false);
     assert.equal((await fetch(`${urlOpen}/setup`)).status, 404);
     assert.equal((await fetch(`${urlOpen}/api/v1/setup/status`)).status, 404);
+    assert.equal((await fetch(`${urlOpen}/org`)).status, 404);
   } finally {
     await new Promise((resolve) => srvOpen.server.close(resolve));
     fs.rmSync(dirOpen, { recursive: true, force: true });
@@ -1292,6 +1293,14 @@ test('ADR-0002: Strict open vs DNS org separation, multilingual blocklist, /setu
     assert.equal(verOrgJson.anchorTier, 'dns-verified');
     assert.equal(verOrgJson.method, 'dns-txt');
     assert.equal((await fetch(`${urlOrg}/setup`)).status, 404);
+    const orgHtmlRes = await fetch(`${urlOrg}/org`);
+    assert.equal(orgHtmlRes.status, 200);
+    const orgHtml = await orgHtmlRes.text();
+    assert.ok(orgHtml.includes('currentOrgCard'));
+    assert.ok(orgHtml.includes('<details'));
+    const orgPortalJs = await (await fetch(`${urlOrg}/org/portal.js`)).text();
+    const vm = await import('node:vm');
+    new vm.Script(orgPortalJs);
 
     // Organizational server must refuse sponsoring any other sovereign domain
     const extraOpen = mineSovereignDomain('otheropen', {
@@ -1427,5 +1436,63 @@ test('Bootstrap 8-slot pool and Small-World peer selector (3 nearest + 1 per con
     await new Promise((resolve) => seed.server.close(resolve));
     fs.rmSync(dirSeed, { recursive: true, force: true });
     fs.rmSync(dirNode, { recursive: true, force: true });
+  }
+});
+
+test('Cross-relay __domains__ gossip with different arrival orders produces zero kt_root_divergence false positives', async () => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-kt-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-kt-b-'));
+  const srvA = createFsmpRelayServer({
+    dataDir: dirA,
+    claimPowBits: 8,
+    domainPowBits: 10,
+    stampPowBits: 8,
+    cdsBaseName: 'alba',
+    allowPrivatePeers: true,
+    rateLimitPer10s: 0,
+  });
+  const srvB = createFsmpRelayServer({
+    dataDir: dirB,
+    claimPowBits: 8,
+    domainPowBits: 10,
+    stampPowBits: 8,
+    cdsBaseName: 'faro',
+    allowPrivatePeers: true,
+    rateLimitPer10s: 0,
+  });
+  await new Promise((resolve) => srvA.server.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => srvB.server.listen(0, '127.0.0.1', resolve));
+  const urlA = `http://127.0.0.1:${srvA.server.address().port}`;
+  const urlB = `http://127.0.0.1:${srvB.server.address().port}`;
+  try {
+    // Before sync, each relay has its own __domains__ treeSize=1 with a DIFFERENT Merkle root.
+    const sthA = srvA.storage.getKtSth('__domains__');
+    const sthB = srvB.storage.getKtSth('__domains__');
+    assert.equal(sthA.treeSize, 1);
+    assert.equal(sthB.treeSize, 1);
+    assert.notEqual(sthA.rootHex, sthB.rootHex);
+
+    await fetch(`${urlA}/api/v1/peers/announce`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: urlB }),
+    });
+    await fetch(`${urlB}/api/v1/peers/announce`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: urlA }),
+    });
+    await srvA.syncWithPeersOnce();
+    await srvB.syncWithPeersOnce();
+
+    const confA = await (await fetch(`${urlA}/api/v1/cds/conflicts`)).json();
+    const confB = await (await fetch(`${urlB}/api/v1/cds/conflicts`)).json();
+    assert.equal(confA.conflicts.length, 0);
+    assert.equal(confB.conflicts.length, 0);
+  } finally {
+    await new Promise((resolve) => srvA.server.close(resolve));
+    await new Promise((resolve) => srvB.server.close(resolve));
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
   }
 });

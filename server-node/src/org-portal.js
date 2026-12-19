@@ -64,7 +64,13 @@ export const ORG_PORTAL_HTML = `<!doctype html>
 <div id="banner">Checking relay status...</div>
 
 <main>
-  <section class="card">
+  <section id="currentOrgCard" class="card" style="display:none">
+    <h2>1. Current Organizational Domain (.fsmp)</h2>
+    <div id="currentOrgSummary" class="sub">Loading configured domain...</div>
+    <pre id="currentOrgDetails" style="margin-top:10px">Loading...</pre>
+  </section>
+
+  <section id="foundCard" class="card" style="display:none">
     <h2>1. Found New Organizational Domain (.fsmp)</h2>
     <div class="sub">Organizational domains (<code>mode=org</code>) <strong>must</strong> use an official DNS domain FQDN (<code>&lt;fqdn&gt;.fsmp</code>, e.g. <code>casadelcuscinetto.it.fsmp</code>) verified via a signed <code>_fsmp.&lt;fqdn&gt;</code> DNS <code>TXT</code> record (<code>/.well-known/fsmp-domain.json</code> is optional). Prepares your <code>3-of-5</code> Multi-USB Shamir Recovery Kit and downloads your encrypted <code>.fsmp-org</code> root vault.</div>
     <label>Official DNS Domain FQDN (without .fsmp, e.g. casadelcuscinetto.it or acme.example)</label>
@@ -89,9 +95,9 @@ export const ORG_PORTAL_HTML = `<!doctype html>
     <pre id="foundOut" style="display:none;margin-top:10px"></pre>
   </section>
 
-  <section class="card">
-    <h2>2. Unlock .fsmp-org or Recover via 3-of-5 Multi-USB Kit</h2>
-    <div class="sub">Load your <code>.fsmp-org</code> file and passphrase into browser memory, OR load any <strong>3 of 5</strong> organizational <code>.fsmp-share</code> USB files to set a new Master Passphrase.</div>
+  <section id="unlockCard" class="card">
+    <h2>2. Unlock .fsmp-org Vault</h2>
+    <div class="sub">Load your <code>.fsmp-org</code> file and Master Passphrase into browser memory to export your 5-file Shamir USB recovery kit or manage organizational mailboxes.</div>
     <label>Load .fsmp-org File</label>
     <input id="uFile" type="file" accept=".fsmp-org,.json" />
     <label>Master Passphrase</label>
@@ -100,38 +106,39 @@ export const ORG_PORTAL_HTML = `<!doctype html>
       <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="uPass" aria-label="Show passphrase"></button>
     </div>
     <button id="btnUnlock" type="button">Unlock .fsmp-org Session</button>
-    <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
-    <strong style="color:var(--warn);font-size:13px">Forgot Master Passphrase? (3-of-5 Multi-USB Organization Standard)</strong>
-    <div class="sub" style="margin-top:4px">Load 3 separate <code>.fsmp-share</code> files from 3 USB drives (even one USB stick at a time — each file stays in browser RAM once loaded).</div>
-    <div class="usb-slot">
-      <label style="margin:0 0 4px">USB Drive / Share Slot #1</label>
-      <input id="uShareSlot1" type="file" accept=".fsmp-share,.json" />
-      <div id="uShareStatus1" class="usb-slot-status">No USB share loaded yet.</div>
-    </div>
-    <div class="usb-slot">
-      <label style="margin:0 0 4px">USB Drive / Share Slot #2</label>
-      <input id="uShareSlot2" type="file" accept=".fsmp-share,.json" />
-      <div id="uShareStatus2" class="usb-slot-status">No USB share loaded yet.</div>
-    </div>
-    <div class="usb-slot">
-      <label style="margin:0 0 4px">USB Drive / Share Slot #3</label>
-      <input id="uShareSlot3" type="file" accept=".fsmp-share,.json" />
-      <div id="uShareStatus3" class="usb-slot-status">No USB share loaded yet.</div>
-    </div>
-    <label>Domain Name (auto-filled from .fsmp-share)</label>
-    <input id="rOrg" placeholder="casadelcuscinetto.it or acme.example" />
-    <label>New Master Passphrase (min 16 chars)</label>
-    <div class="pw-wrap">
-      <input id="rPass" type="password" minlength="16" placeholder="New .fsmp-org passphrase (min 16 chars)" />
-      <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="rPass" aria-label="Show passphrase"></button>
-    </div>
-    <label>Confirm New Master Passphrase</label>
-    <div class="pw-wrap">
-      <input id="rPass2" type="password" minlength="16" placeholder="Re-enter new Master Passphrase" />
-      <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="rPass2" aria-label="Show passphrase"></button>
-    </div>
-    <div id="rPassHint" class="pw-hint">Enter and confirm your new 16+ char Master Passphrase.</div>
-    <button id="btnRecover" class="secondary" type="button">Reconstruct Root Authority &amp; Export New .fsmp-org</button>
+    <details style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px">
+      <summary style="cursor:pointer;color:var(--warn);font-size:13px;font-weight:700">Forgot Master Passphrase? Recover via 3-of-5 Multi-USB Kit</summary>
+      <div class="sub" style="margin-top:8px">Load 3 separate <code>.fsmp-share</code> files from 3 USB drives (even one USB stick at a time — each file stays in browser RAM once loaded).</div>
+      <div class="usb-slot">
+        <label style="margin:0 0 4px">USB Drive / Share Slot #1</label>
+        <input id="uShareSlot1" type="file" accept=".fsmp-share,.json" />
+        <div id="uShareStatus1" class="usb-slot-status">No USB share loaded yet.</div>
+      </div>
+      <div class="usb-slot">
+        <label style="margin:0 0 4px">USB Drive / Share Slot #2</label>
+        <input id="uShareSlot2" type="file" accept=".fsmp-share,.json" />
+        <div id="uShareStatus2" class="usb-slot-status">No USB share loaded yet.</div>
+      </div>
+      <div class="usb-slot">
+        <label style="margin:0 0 4px">USB Drive / Share Slot #3</label>
+        <input id="uShareSlot3" type="file" accept=".fsmp-share,.json" />
+        <div id="uShareStatus3" class="usb-slot-status">No USB share loaded yet.</div>
+      </div>
+      <label>Domain Name (auto-filled from .fsmp-share)</label>
+      <input id="rOrg" placeholder="casadelcuscinetto.it or acme.example" />
+      <label>New Master Passphrase (min 16 chars)</label>
+      <div class="pw-wrap">
+        <input id="rPass" type="password" minlength="16" placeholder="New .fsmp-org passphrase (min 16 chars)" />
+        <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="rPass" aria-label="Show passphrase"></button>
+      </div>
+      <label>Confirm New Master Passphrase</label>
+      <div class="pw-wrap">
+        <input id="rPass2" type="password" minlength="16" placeholder="Re-enter new Master Passphrase" />
+        <button class="pw-eye" type="button" title="Show/Hide passphrase" data-pw-target="rPass2" aria-label="Show passphrase"></button>
+      </div>
+      <div id="rPassHint" class="pw-hint">Enter and confirm your new 16+ char Master Passphrase.</div>
+      <button id="btnRecover" class="secondary" type="button">Reconstruct Root Authority &amp; Export New .fsmp-org</button>
+    </details>
   </section>
 
   <section id="usbKitCard" class="card full" style="display:none">
@@ -269,6 +276,54 @@ async function initHealth() {
     relayPowBits = h.claimPowBits ?? 14;
     domainPowBits = h.domainPowBits ?? relayPowBits + 2;
     relayKtPkHex = String(h.relayKtPkHex || '').trim().toLowerCase();
+    const currentCard = document.getElementById('currentOrgCard');
+    const foundCard = document.getElementById('foundCard');
+    const unlockCard = document.getElementById('unlockCard');
+    const summaryEl = document.getElementById('currentOrgSummary');
+    const detailsEl = document.getElementById('currentOrgDetails');
+    if (h.cdsMode === 'org' && h.dedicatedOrgDomain) {
+      if (foundCard) foundCard.style.display = 'none';
+      if (currentCard) currentCard.style.display = 'block';
+      const rOrgEl = document.getElementById('rOrg');
+      if (rOrgEl && !rOrgEl.value) rOrgEl.value = h.dedicatedOrgDomain;
+      if (summaryEl) {
+        summaryEl.textContent = \`This relay is dedicated exclusively to \${h.dedicatedOrgDomain}.fsmp. Unlock your .fsmp-org vault on the right to manage mailboxes or export your 5-file Shamir USB recovery kit.\`;
+      }
+      try {
+        const dRes = await fetch('/api/v1/cds/domain/' + encodeURIComponent(h.dedicatedOrgDomain));
+        if (dRes.ok) {
+          const d = await dRes.json();
+          if (detailsEl) {
+            detailsEl.textContent = [
+              \`Domain:         \${d.domain}.fsmp\`,
+              \`Status:         \${d.status || '-'}\`,
+              \`Anchor Tier:    \${d.anchorTier || '-'}\`,
+              \`Anchor Method:  \${d.anchorMethod || '-'}\`,
+              \`Default Policy: \${d.domainClaim?.defaultPolicyTag || '-'}\`,
+              \`Mailboxes:      \${h.claimCount ?? 0}\`,
+              \`Domain PK:      \${d.domainClaim?.domainPkHex || '-'}\`,
+            ].join('\\n');
+          }
+        } else if (detailsEl) {
+          detailsEl.textContent = \`Domain: \${h.dedicatedOrgDomain}.fsmp\\nMailboxes: \${h.claimCount ?? 0}\`;
+        }
+      } catch {
+        if (detailsEl) detailsEl.textContent = \`Domain: \${h.dedicatedOrgDomain}.fsmp\\nMailboxes: \${h.claimCount ?? 0}\`;
+      }
+    } else if (h.cdsMode === 'open') {
+      if (foundCard) foundCard.style.display = 'none';
+      if (unlockCard) unlockCard.style.display = 'none';
+      if (currentCard) currentCard.style.display = 'block';
+      if (summaryEl) {
+        summaryEl.textContent = \`This server operates as a public open CDS-Relay for \${h.localCdsDomain || '-'}.fsmp. Organizational administration (/org) is disabled here.\`;
+      }
+      if (detailsEl) {
+        detailsEl.textContent = \`Mode:   open\\nDomain: \${h.localCdsDomain || '-'}.fsmp\`;
+      }
+    } else {
+      if (currentCard) currentCard.style.display = 'none';
+      if (foundCard) foundCard.style.display = 'block';
+    }
     setBanner(\`Relay online (\${location.origin}) • Claim PoW=\${relayPowBits} bits • Domain PoW=\${domainPowBits} bits • Capacity=\${h.blobCapacityMiB || 0} MiB\`);
   } catch (e) {
     setBanner('Relay unreachable: ' + e.message, true);
