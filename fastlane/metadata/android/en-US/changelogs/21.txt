@@ -1,0 +1,5 @@
+FSMP Mail v0.9.1:
+- 8-slot public bootstrap seed pool (fsmp.costadelgrillo.com, fsmp.narrasite.com).
+- Small-World relay selector: 3 nearest /24-diverse relays + 1 bridge per continent.
+- In-app default relay guidance and "Default Public Pool" reset button.
+- Clarified demo UI vs. mandatory local IMAP/SMTP bridge and added iOS to roadmap.

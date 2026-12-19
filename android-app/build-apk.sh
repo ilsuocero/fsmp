@@ -10,7 +10,7 @@ KEYSTORE_DIR="${APP_DIR}/keystore"
 SDK_CACHE="${FSMP_ANDROID_SDK_CACHE:-${HOME}/.cache/fsmp-android-sdk}"
 NDK_CACHE="${FSMP_ANDROID_NDK_CACHE:-${HOME}/.cache/fsmp-android-ndk}"
 CARGO_CACHE="${FSMP_ANDROID_CARGO_CACHE:-${HOME}/.cache/fsmp-cargo-android}"
-APK_OUT="${DIST_DIR}/FSMP-Mail-v0.9.0.apk"
+APK_OUT="${DIST_DIR}/FSMP-Mail-v0.9.1.apk"
 APK_LATEST_OUT="${DIST_DIR}/FSMP-Mail-latest.apk"
 
 trap 'rm -rf "${BUILD_DIR}" "${ROOT_DIR}/Cargo.lock" 2>/dev/null || true' EXIT
@@ -107,7 +107,7 @@ docker run --rm \
     ls -lh /work/android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
   '
 
-echo "=== 4. Building & Signing FSMP-Mail-v0.9.0.apk ==="
+echo "=== 4. Building & Signing FSMP-Mail-v0.9.1.apk ==="
 docker run --rm \
   -v "${ROOT_DIR}:/work" \
   -v "${SDK_CACHE}:/sdk" \
@@ -172,10 +172,10 @@ docker run --rm \
       --ks-pass "pass:${SIGN_KS_PASS}" \
       --key-pass "pass:${SIGN_KEY_PASS}" \
       --ks-key-alias "${SIGN_ALIAS}" \
-      --out /work/dist/FSMP-Mail-v0.9.0.apk \
+      --out /work/dist/FSMP-Mail-v0.9.1.apk \
       "${BLD}/aligned.apk"
 
-    "${BT}/apksigner" verify --verbose --print-certs /work/dist/FSMP-Mail-v0.9.0.apk
+    "${BT}/apksigner" verify --verbose --print-certs /work/dist/FSMP-Mail-v0.9.1.apk
   '
 
 cp -f "${APK_OUT}" "${APK_LATEST_OUT}"

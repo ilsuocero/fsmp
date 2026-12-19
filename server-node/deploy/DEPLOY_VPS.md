@@ -1,4 +1,4 @@
-# Deploying an FSMP CDS-Relay Server (VPS & Private LAN `v0.9.0`)
+# Deploying an FSMP CDS-Relay Server (VPS & Private LAN `v0.9.1`)
 
 Turnkey guide to install `server-node` (**Node.js `>= 22.5.0`** with built-in `node:sqlite` WAL storage) either on a **public VPS** (behind Nginx or Apache `2.4.41+` with TLS) or on a **private Intranet / LAN server** (via Docker Compose).
 

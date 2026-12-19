@@ -360,12 +360,12 @@ public class MainActivity extends Activity {
                 out.put("coverSecs", prefs.getInt("coverSecs", 300));
                 try {
                     PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
-                    out.put("appVersionName", pInfo.versionName != null ? pInfo.versionName : "0.9.0");
+                    out.put("appVersionName", pInfo.versionName != null ? pInfo.versionName : "0.9.1");
                     long vCode = Build.VERSION.SDK_INT >= 28 ? pInfo.getLongVersionCode() : pInfo.versionCode;
                     out.put("appVersionCode", vCode);
                 } catch (Exception ignored) {
-                    out.put("appVersionName", "0.9.0");
-                    out.put("appVersionCode", 20);
+                    out.put("appVersionName", "0.9.1");
+                    out.put("appVersionCode", 21);
                 }
                 out.put("logs", new JSONArray(FsmpBridgeService.getLogsSnapshot()));
 

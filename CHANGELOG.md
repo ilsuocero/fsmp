@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to **FSMP Mail** and the **Free Sovereign Mail Protocol (FSMP)** reference implementation are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+> **Experimental Alpha:** FSMP has not yet undergone an independent third-party cryptographic audit. Do not use it for high-risk, legal, medical, or life-safety communications.
+
+## [0.9.1] - 2026-12-19
+
+### Added
+- **8-Slot Public Bootstrap Seed Pool (`BOOTSTRAP_SEED_SLOT_CAPACITY = 8`):** Replaced the leftover local loopback dev placeholder with an expandable 8-slot public seed pool pre-seeded with `https://fsmp.costadelgrillo.com` and `https://fsmp.narrasite.com` (leaving 6 open slots for community growth) across `server-node`, `fsmpd`, Desktop Tauri, Android service/WebView, and web bundle defaults. Private LAN hostnames are excluded from public defaults.
+- **Small-World Relay Mesh Selector:** Added RTT- and region-aware peer selection (`selectSmallWorldPeers` in `server-node` and `select_small_world_relays` in `fsmpd`) choosing the **3 lowest-latency relays across distinct `/24` subnets + 1 fastest bridge per uncovered macro-region (`eu|na|sa|ap|af|oc`)** while preserving deterministic `HRW` (`FSMP-TRANSPORT-v1` / `FSMP-MIRROR-v1`) for global `mailbox_tag` and domain mirror rendezvous.
+- **Mesh Telemetry, Auto-Bootstrap & Deployment Knobs:**
+  - Added `FSMP_REGION` (`eu|na|sa|ap|af|oc`) and `FSMP_ENABLE_BOOTSTRAP` configuration in `server-node/deploy/ecosystem.config.cjs` and `server-node/deploy/DEPLOY_VPS.md`.
+  - Enabled automatic one-time `/api/v1/peers/announce` back-registration for public HTTPS relays.
+  - Exposed `region` and `activeMeshPeers` on `/health`, `/api/v1/setup/status`, and `/api/v1/peers`, plus `relayMesh` in `fsmpd` `/api/status`.
+  - Added a **`Default Public Pool`** reset button and explicit in-app relay guidance (*"Leave the default public servers as-is — only modify this list if you are connecting to a private LAN server or custom relay and know what you are doing."*) in the shared Desktop/Android UI (`bins/fsmpd/ui/index.html`).
+  - Added unit and integration test coverage for Small-World selection and auto-bootstrap in both Rust (`small_world_selector_picks_three_nearest_plus_one_per_continent`) and Node (`server-node/test/server.test.js`).
+
+### Changed
+- **Documentation & Onboarding Clarity:** Updated `README.md` and `docs/INSTALL.md` to instruct users to leave the default public relay list unchanged, removed persona labels from installation headings, and explicitly clarified that the built-in Android/Desktop mail UI is a **reference / demonstration client** while the local `fsmpd` bridge remains required for traditional IMAP/SMTP clients (`127.0.0.1:1143` / `127.0.0.1:1025`).
+- **Roadmap:** Added **iOS / iPadOS App & Local Bridge** to Milestone 2 in `ROADMAP.md` and Issue #15 in `docs/CONTRIBUTOR_ISSUES_BACKLOG.md`.
+
+### Packaging Note
+- The `fsmp-mail_0.9.1_amd64.deb` package is freshly built at `v0.9.1`.
+- The `FSMP-Mail-v0.9.1.apk` binary carries the complete `080b366` runtime code (8-slot bootstrap pool, Small-World selector, and in-app guidance), signed offline with the official RSA-4096 release keystore (`82dbe88016d5c95a258ab038944b60027a0daa8d4a00009fdfb4f0c35bdab968`). Because it was compiled just before the manifest version bump, its internal Android version string still reports `0.9.0` (`versionCode=20`) until the next signed Android rebuild.
+
+## [0.9.0] - 2026-12-19
+
+### Added
+- **Universal `.fsmp` Cryptographic & DNS-Verified Domains (`ADR-0002`):** Enforced strict 1:1 separation between public community domains (`<base>-<tag4>.fsmp`, `mode = "open"`) and DNS-verified organizational domains (`<fqdn>.fsmp`, `mode = "org"` with mandatory `_fsmp.<fqdn>` DNS `TXT` Proof of Ownership).
+- **Split-Plane CDS, RFC 6962 Key Transparency & HRW Mirroring:** `1-Relay-1-CDS`, `K = 5` `/24`-diverse mirror replication, non-silent `/api/v1/cds/conflicts`, and non-custodial user self-rotations.
+- **First-Install CDS-Relay Setup Wizard (`/setup` & `npm run setup`):** Pre-flight `FSMP_SELF_URL` mismatch checks, single-use `setup_token`, client-side browser `K_domain` generation, and permanent HTTP `404` lockout after completion.
+- **Multilingual Anti-Phishing Defenses:** Expanded `FSMP-RESERVED-SKELETONS-v1` to 3,641 homoglyph-folded entries across 35+ languages and added **`Verified Org`** vs. **`Personal / Public Node`** sender badges (`X-FSMP-Sender-Class` in `imap.rs` + shared UI).
+- **Enterprise DMZ Guide & 4-Tier Installation Docs:** Added `docs/INSTALL.md`, `docs/LIVE_DNS_TEST_GUIDE.md`, and zero-inbound-port DMZ/Intranet firewall topology in `docs/ENTERPRISE_GUIDE.md`.
+
+### Security
+- Updated `SECURITY.md` with GitHub Private Vulnerability Reporting as the sole disclosure channel.
+- Validated Android release keystore upfront in `android-app/build-apk.sh`, published the official RSA-4096 APK signing certificate SHA-256 fingerprint, and added cleanup traps for `Cargo.lock` across build scripts.
+
+[0.9.1]: https://github.com/ilsuocero/fsmp/compare/v0.9.0...v0.9.1
+[0.9.0]: https://github.com/ilsuocero/fsmp/releases/tag/v0.9.0

@@ -1888,7 +1888,7 @@ export function createFsmpRelayServer(options = {}) {
         sweepDomainLifecycles();
         return sendJson(res, 200, {
           protocol: 'FSMP',
-          version: '0.9.0',
+          version: '0.9.1',
           role: 'cds-mirror-zk-relay',
           zeroKnowledge: true,
           setupRequired: requireInitialSetup && !storage.isSetupCompleted(),

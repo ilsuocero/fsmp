@@ -74,7 +74,7 @@ fn get_arg(args: &[String], flag: &str) -> Option<String> {
 
 fn print_usage() {
     eprintln!(
-        "FSMP Organizational Domain Authority Tool (v0.9.0)\n\
+        "FSMP Organizational Domain Authority Tool (v0.9.1)\n\
          Usage:\n  \
            fsmp-org init --org <fqdn> --relay <url> --vault <path.json> [--pow-bits 16] [--policy model-a|model-b] [--origin-relay-pk <64hex>]\n  \
            fsmp-org verify-dns --vault <path.json>\n  \

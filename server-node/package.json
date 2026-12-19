@@ -1,6 +1,6 @@
 {
   "name": "fsmp-server-node",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "FSMP Public Seed, Zero-Coin PoW Name Ledger, and Blind Zero-Knowledge Relay",
   "type": "module",
   "main": "src/index.js",

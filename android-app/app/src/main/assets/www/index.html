@@ -127,12 +127,12 @@
 
 <header>
   <div class="hdr-top">
-    <div class="brand">FSMP Mail <span id="shellPill" class="pill accent">v0.9.0</span></div>
+    <div class="brand">FSMP Mail <span id="shellPill" class="pill accent">v0.9.1</span></div>
     <span id="statusPill" class="pill warn">INITIALIZING</span>
   </div>
   <div id="hdrIdentity" class="sub">Post-Quantum Sovereign Multi-Mailbox Mail Client + Loopback Bridge</div>
   <div class="badges">
-    <span id="hdrVerBadge" class="pill ok">v0.9.0 &bull; FSMP02</span>
+    <span id="hdrVerBadge" class="pill ok">v0.9.1 &bull; FSMP02</span>
     <span class="pill ok">X-Wing PQXDH</span>
     <span class="pill ok">.fsmp Domains</span>
   </div>
@@ -474,8 +474,8 @@
       <div class="card">
         <h3>Release &amp; Security Telemetry</h3>
         <div class="kv">
-          App Release: <code id="logAppVer">FSMP Mail v0.9.0</code><br/>
-          Core Protocol: <code id="logProtoVer">FSMP v0.9.0 &bull; Wire FSMP02</code><br/>
+          App Release: <code id="logAppVer">FSMP Mail v0.9.1</code><br/>
+          Core Protocol: <code id="logProtoVer">FSMP v0.9.1 &bull; Wire FSMP02</code><br/>
           Runtime Shell: <code id="logDeviceMfg">-</code><br/>
           Relays: <code id="logRelays">-</code><br/>
           PQXDH One-Time Prekeys: <code id="logOtks">0</code> | KT Pinned Relays: <code id="logKt">0</code>
@@ -1948,11 +1948,11 @@ async function refreshAll(showStatus = false) {
     document.getElementById('hdrIdentity').textContent = `${primary.address} (${latestAccounts.length} active mailbox${latestAccounts.length > 1 ? 'es' : ''}) • Loopback IMAP/SMTP Ready`;
 
     const shellLabel = IS_ANDROID
-      ? `Android v${latestAndroidState?.appVersionName || '0.9.0'}`
-      : (IS_TAURI ? 'Desktop v0.9.0' : 'Web UI v0.9.0');
+      ? `Android v${latestAndroidState?.appVersionName || '0.9.1'}`
+      : (IS_TAURI ? 'Desktop v0.9.1' : 'Web UI v0.9.1');
     document.getElementById('shellPill').textContent = shellLabel;
     document.getElementById('logAppVer').textContent = `FSMP Mail (${shellLabel})`;
-    document.getElementById('logProtoVer').textContent = `${latestDaemon.protocol || 'FSMP v0.9.0'} • Wire FSMP02`;
+    document.getElementById('logProtoVer').textContent = `${latestDaemon.protocol || 'FSMP v0.9.1'} • Wire FSMP02`;
     document.getElementById('logDeviceMfg').textContent = IS_ANDROID
       ? `${latestAndroidState?.manufacturer || 'Android'} (ARM64 arm64-v8a)`
       : (IS_TAURI ? 'Tauri v2 Native Desktop' : 'Browser Client');
