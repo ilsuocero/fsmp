@@ -16,12 +16,20 @@ import {
   verifyDomainDnsProof,
 } from './crypto.js';
 import { RelayStorage } from './storage.js';
+import {
+  generateReadableProposals,
+  isValidTag4,
+  startVanityMiningJob,
+  validateOpenBaseForVanity,
+} from './vanity.js';
 
 function parseArgs(argv) {
   const args = {
     dataDir: process.env.FSMP_DATA_DIR || './data',
     mode: '',
     base: '',
+    tag: '',
+    readable: false,
     fqdn: '',
     policy: 'model-a',
     outDir: './org-kit',
@@ -34,6 +42,8 @@ function parseArgs(argv) {
     if (k === '--data-dir') args.dataDir = argv[++i];
     else if (k === '--mode') args.mode = String(argv[++i] || '').toLowerCase();
     else if (k === '--base') args.base = String(argv[++i] || '').toLowerCase();
+    else if (k === '--tag') args.tag = String(argv[++i] || '').trim().toLowerCase();
+    else if (k === '--readable') args.readable = true;
     else if (k === '--fqdn') args.fqdn = String(argv[++i] || '').toLowerCase().replace(/\.fsmp$/, '');
     else if (k === '--policy') args.policy = String(argv[++i] || 'model-a');
     else if (k === '--out-dir') args.outDir = argv[++i];
@@ -53,7 +63,7 @@ Usage:
     npm --prefix server-node run setup -- --data-dir ./data
 
   Public Community CDS-Relay (mode=open, <base>-<tag4>.fsmp):
-    npm --prefix server-node run setup -- --data-dir ./data --mode open --base postalibera
+    npm --prefix server-node run setup -- --data-dir ./data --mode open --base postalibera [--readable | --tag alfa]
 
   Organizational CDS-Relay (mode=org, <fqdn>.fsmp):
     npm --prefix server-node run setup -- --data-dir ./data --mode org --fqdn example.org --out-dir ./org-kit [--relay-url https://relay.example.org] [--verify-dns]
@@ -69,7 +79,10 @@ async function run() {
 
   let mode = args.mode;
   let base = args.base;
+  let tag = args.tag;
+  let readable = args.readable;
   let fqdn = args.fqdn;
+  const interactive = !mode;
 
   if (!mode) {
     const rl = readline.createInterface({ input, output });
@@ -96,6 +109,18 @@ async function run() {
         )
           .trim()
           .toLowerCase();
+        const tagAns = (
+          await rl.question(
+            'Optional tag choice: [Enter]=random, "r"=readable proposals, or 4-char vanity tag (a-z, 2-7): ',
+          )
+        )
+          .trim()
+          .toLowerCase();
+        if (tagAns === 'r' || tagAns === 'readable') {
+          readable = true;
+        } else if (tagAns) {
+          tag = tagAns;
+        }
       }
     } finally {
       rl.close();
@@ -106,7 +131,74 @@ async function run() {
 
   if (mode === 'open') {
     if (!base) throw new Error('--base is required for --mode open');
-    const created = storage.completeOpenSetup(base, null, args.powBits);
+    const cleanBase = validateOpenBaseForVanity(base);
+    let selectedSeedHex = null;
+    if (tag && readable) {
+      throw new Error('Choose either --readable or --tag <tag4>, not both');
+    }
+    if (readable) {
+      const { proposals, attempts } = generateReadableProposals(cleanBase, {
+        count: 8,
+        isDomainTaken: (d) => Boolean(storage.getDomain(d)),
+      });
+      if (!proposals.length) {
+        throw new Error('No readable tag proposals found; try again or omit --readable');
+      }
+      if (interactive) {
+        console.log(`\nReadable tag proposals (scanned ${attempts} keys):`);
+        proposals.forEach((p, idx) => console.log(`  ${idx + 1}. ${p.fqdnFsmp || `${p.domain}.fsmp`}`));
+        const rlPick = readline.createInterface({ input, output });
+        try {
+          const pickRaw = (await rlPick.question(`Pick 1-${proposals.length} [default 1]: `)).trim();
+          const pickIdx = pickRaw ? Math.max(1, Math.min(proposals.length, Number(pickRaw) || 1)) - 1 : 0;
+          selectedSeedHex = proposals[pickIdx].seedHex;
+          console.log(`Selected ${proposals[pickIdx].domain}.fsmp`);
+        } finally {
+          rlPick.close();
+        }
+      } else {
+        selectedSeedHex = proposals[0].seedHex;
+        console.log(`Selected readable proposal ${proposals[0].domain}.fsmp`);
+      }
+    } else if (tag) {
+      if (!isValidTag4(tag)) {
+        throw new Error(
+          `Invalid --tag "${tag}": must be exactly 4 RFC 4648 base32 characters (a-z and 2-7; 0, 1, 8, 9 are not allowed)`,
+        );
+      }
+      const targetDomain = `${cleanBase}-${tag}`;
+      if (storage.getDomain(targetDomain)) {
+        throw new Error(`Domain ${targetDomain}.fsmp is already registered`);
+      }
+      const job = startVanityMiningJob(cleanBase, tag);
+      const onSigInt = () => {
+        job.cancel();
+      };
+      process.once('SIGINT', onSigInt);
+      console.log(`Mining custom vanity tag ${targetDomain}.fsmp using ${job.workers} worker(s)... (Ctrl+C to cancel)`);
+      const progressTimer = setInterval(() => {
+        const s = job.getStats();
+        const eta = s.estimatedAvgSeconds ? `~${s.estimatedAvgSeconds}s avg` : '...';
+        process.stdout.write(
+          `\r  attempts=${s.attempts.toLocaleString()} | ${s.keysPerSec.toLocaleString()} keys/s | ${(s.elapsedMs / 1000).toFixed(1)}s | ETA ${eta}   `,
+        );
+      }, 1000);
+      progressTimer.unref();
+      try {
+        const outcome = await job.promise;
+        clearInterval(progressTimer);
+        process.stdout.write('\n');
+        if (outcome.status !== 'found' || !outcome.result) {
+          throw new Error(`Vanity mining stopped (${outcome.status}): ${outcome.error || 'cancelled'}`);
+        }
+        selectedSeedHex = outcome.result.seedHex;
+        console.log(`Found ${outcome.result.domain}.fsmp after ${outcome.attempts.toLocaleString()} attempts!`);
+      } finally {
+        clearInterval(progressTimer);
+        process.removeListener('SIGINT', onSigInt);
+      }
+    }
+    const created = storage.completeOpenSetup(cleanBase, selectedSeedHex, args.powBits);
     console.log('\n=== FSMP Public Community CDS-Relay Configured ===');
     console.log(`Domain:       ${created.domain}.fsmp`);
     console.log(`Mode:         open (model-a non-custodial)`);

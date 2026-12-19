@@ -132,7 +132,7 @@ export function isValidLabel(s) {
   );
 }
 
-function isValidSovereignBase(s) {
+export function isValidSovereignBase(s) {
   return (
     typeof s === 'string' &&
     s.length >= 4 &&

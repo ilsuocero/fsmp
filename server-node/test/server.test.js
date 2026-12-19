@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import test from 'node:test';
+import vm from 'node:vm';
 import { ed25519 } from '@noble/curves/ed25519';
 import WebSocket from 'ws';
 import {
@@ -1494,5 +1495,173 @@ test('Cross-relay __domains__ gossip with different arrival orders produces zero
     await new Promise((resolve) => srvB.server.close(resolve));
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('Setup vanity tags: readable CVCV proposals, base32 validation, async worker cancel, candidateId activation, and inline JS syntax', async () => {
+  const { SETUP_PORTAL_HTML } = await import('../src/setup-portal.js');
+  const {
+    deriveOpenCandidateFromSeed,
+    generateReadableProposals,
+    isReadableTag4,
+    isValidTag4,
+  } = await import('../src/vanity.js');
+  const { parseDomainName } = await import('../src/crypto.js');
+
+  // 1. Validate SETUP_PORTAL_HTML inline script compiles cleanly
+  const scriptMatches = [...SETUP_PORTAL_HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.ok(scriptMatches.length >= 1, 'Expected inline script in SETUP_PORTAL_HTML');
+  for (const m of scriptMatches) {
+    new vm.Script(m[1], { filename: 'setup-portal-inline.js' });
+  }
+
+  // 2. Tag4 validators & deriveOpenCandidateFromSeed parity with deriveSovereignDomain
+  assert.equal(isValidTag4('city'), true);
+  assert.equal(isValidTag4('a27y'), true);
+  assert.equal(isValidTag4('c0ty'), false);
+  assert.equal(isValidTag4('1abc'), false);
+  assert.equal(isValidTag4('ab89'), false);
+  assert.equal(isValidTag4('abc'), false);
+  assert.equal(isValidTag4('abcde'), false);
+
+  const sampleSeed = crypto.randomBytes(32).toString('hex');
+  const cand = deriveOpenCandidateFromSeed('milano', sampleSeed);
+  assert.equal(cand.domain, deriveSovereignDomain('milano', cand.domainPkHex));
+  assert.equal(cand.tag4, deriveDomainTag4(cand.domainPkHex));
+
+  // Verify generated readable proposals match deriveOpenCandidateFromSeed (OpenSSL <-> @noble parity)
+  const gen = generateReadableProposals('milano', { count: 4 });
+  assert.equal(gen.proposals.length, 4);
+  for (const p of gen.proposals) {
+    assert.equal(isReadableTag4(p.tag4), true);
+    const verify = deriveOpenCandidateFromSeed('milano', p.seedHex);
+    assert.equal(verify.domain, p.domain);
+    assert.equal(verify.domainPkHex, p.domainPkHex);
+    assert.equal(verify.tag4, p.tag4);
+  }
+
+  // 3. Coexistence: milano-<sameTag> and london-<sameTag> are distinct sovereign domains with distinct keys
+  const sharedTag = gen.proposals[0].tag4;
+  const milanoParsed = parseDomainName(`milano-${sharedTag}.fsmp`);
+  const londonParsed = parseDomainName(`london-${sharedTag}.fsmp`);
+  assert.equal(milanoParsed.kind, 'sovereign');
+  assert.equal(londonParsed.kind, 'sovereign');
+  assert.notEqual(milanoParsed.domain, londonParsed.domain);
+  assert.equal(milanoParsed.tag4, londonParsed.tag4);
+
+  // 4. Full HTTP setup flow with token gating
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fsmp-vanity-setup-'));
+  const srv = createFsmpRelayServer({
+    dataDir: dir,
+    requireInitialSetup: true,
+    quietSetupBanner: true,
+    claimPowBits: 8,
+    domainPowBits: 10,
+    stampPowBits: 8,
+    allowPrivatePeers: true,
+    rateLimitPer10s: 0,
+  });
+  await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+  const tok = fs.readFileSync(srv.storage.setupTokenPath, 'utf8').trim();
+  const headers = { 'Content-Type': 'application/json', 'X-FSMP-Setup-Token': tok };
+
+  try {
+    // Reject missing token
+    const noTok = await fetch(`${baseUrl}/api/v1/setup/propose-open-tags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base: 'alba' }),
+    });
+    assert.equal(noTok.status, 401);
+
+    // Reject reserved brand skeleton
+    const resv = await fetch(`${baseUrl}/api/v1/setup/propose-open-tags`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ base: 'google' }),
+    });
+    assert.equal(resv.status, 403);
+
+    // Propose 8 readable tags; ensure NO seedHex is leaked
+    const propRes = await fetch(`${baseUrl}/api/v1/setup/propose-open-tags`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ base: 'alba' }),
+    });
+    assert.equal(propRes.status, 200);
+    const propData = await propRes.json();
+    assert.equal(propData.ok, true);
+    assert.equal(propData.base, 'alba');
+    assert.equal(propData.proposals.length, 8);
+    for (const p of propData.proposals) {
+      assert.equal(isReadableTag4(p.tag4), true);
+      assert.equal('seedHex' in p, false);
+      assert.equal(p.fqdnFsmp, `alba-${p.tag4}.fsmp`);
+      assert.ok(p.candidateId);
+    }
+
+    // Reject invalid base32 vanity tag (c0ty contains '0')
+    const badTag = await fetch(`${baseUrl}/api/v1/setup/mine-vanity-tag`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ base: 'alba', tag4: 'c0ty' }),
+    });
+    assert.equal(badTag.status, 400);
+
+    // Start async vanity mining job, poll status, then cancel cleanly
+    const mineStart = await fetch(`${baseUrl}/api/v1/setup/mine-vanity-tag`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ base: 'alba', tag4: 'city' }),
+    });
+    assert.equal(mineStart.status, 202);
+    const mineData = await mineStart.json();
+    assert.ok(mineData.jobId);
+    assert.equal(mineData.status, 'running');
+
+    const pollRes = await fetch(`${baseUrl}/api/v1/setup/mine-vanity-tag/${mineData.jobId}`, {
+      headers: { 'X-FSMP-Setup-Token': tok },
+    });
+    assert.equal(pollRes.status, 200);
+    const pollData = await pollRes.json();
+    assert.equal(pollData.jobId, mineData.jobId);
+    assert.ok(pollData.status === 'running' || pollData.status === 'found');
+
+    const cancelRes = await fetch(`${baseUrl}/api/v1/setup/mine-vanity-tag/${mineData.jobId}`, {
+      method: 'DELETE',
+      headers: { 'X-FSMP-Setup-Token': tok },
+    });
+    assert.equal(cancelRes.status, 200);
+    const cancelData = await cancelRes.json();
+    assert.equal(cancelData.status, 'cancelled');
+
+    // Reject mismatched base on init-open
+    const chosen = propData.proposals[2];
+    const mismatch = await fetch(`${baseUrl}/api/v1/setup/init-open`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ base: 'faro', candidateId: chosen.candidateId }),
+    });
+    assert.equal(mismatch.status, 400);
+
+    // Activate exact chosen proposal
+    const initRes = await fetch(`${baseUrl}/api/v1/setup/init-open`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ base: 'alba', candidateId: chosen.candidateId }),
+    });
+    assert.equal(initRes.status, 200);
+    const initData = await initRes.json();
+    assert.equal(initData.domain, chosen.domain);
+    assert.equal(initData.fqdnFsmp, chosen.fqdnFsmp);
+    assert.equal(initData.domainPkHex, chosen.domainPkHex);
+
+    // /setup is now permanently locked (404)
+    const locked = await fetch(`${baseUrl}/setup`);
+    assert.equal(locked.status, 404);
+  } finally {
+    await new Promise((resolve) => srv.server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

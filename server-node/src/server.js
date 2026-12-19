@@ -40,6 +40,12 @@ import {
 import { ORG_PORTAL_BUNDLE_JS, ORG_PORTAL_HTML } from './org-portal.js';
 import { SETUP_PORTAL_CSP, SETUP_PORTAL_HTML } from './setup-portal.js';
 import { RelayStorage } from './storage.js';
+import {
+  generateReadableProposals,
+  isValidTag4,
+  startVanityMiningJob,
+  validateOpenBaseForVanity,
+} from './vanity.js';
 
 const MS_PER_DAY = 86_400_000;
 const MAX_KNOWN_PEERS = 64;
@@ -276,6 +282,31 @@ export function createFsmpRelayServer(options = {}) {
   }
 
   // Per-domain Merkle trees
+  const MAX_PENDING_SETUP_CANDIDATES = 64;
+  const pendingSetupCandidates = new Map();
+  let activeVanityJob = null;
+
+  function storePendingSetupCandidate(cand) {
+    while (pendingSetupCandidates.size >= MAX_PENDING_SETUP_CANDIDATES) {
+      const oldestKey = pendingSetupCandidates.keys().next().value;
+      if (oldestKey === undefined) break;
+      pendingSetupCandidates.delete(oldestKey);
+    }
+    const candidateId = crypto.randomBytes(16).toString('hex');
+    pendingSetupCandidates.set(candidateId, cand);
+    return candidateId;
+  }
+
+  function cancelActiveVanityJob() {
+    if (activeVanityJob) {
+      const current = activeVanityJob;
+      activeVanityJob = null;
+      try {
+        current.job.cancel();
+      } catch {}
+    }
+  }
+
   const merkleStates = new Map();
   function refreshDomainMerkle(domain) {
     const clean = String(domain || '').trim().toLowerCase();
@@ -1821,9 +1852,143 @@ export function createFsmpRelayServer(options = {}) {
         if (!storage.verifySetupToken(providedTok)) {
           return sendJson(res, 401, { error: 'Invalid or missing X-FSMP-Setup-Token' });
         }
+        if (req.method === 'POST' && pathname === '/api/v1/setup/propose-open-tags') {
+          const body = await readJson(req, 4 * 1024);
+          const cleanBase = validateOpenBaseForVanity(body.base);
+          const { proposals, attempts } = generateReadableProposals(cleanBase, {
+            count: 8,
+            isDomainTaken: (d) => Boolean(storage.getDomain(d)),
+          });
+          const publicProposals = proposals.map((cand) => {
+            const candidateId = storePendingSetupCandidate(cand);
+            return {
+              candidateId,
+              base: cand.base,
+              tag4: cand.tag4,
+              domain: cand.domain,
+              fqdnFsmp: `${cand.domain}.fsmp`,
+              domainPkHex: cand.domainPkHex,
+            };
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            base: cleanBase,
+            proposals: publicProposals,
+            attempts,
+          });
+        }
+        if (req.method === 'POST' && pathname === '/api/v1/setup/mine-vanity-tag') {
+          const body = await readJson(req, 4 * 1024);
+          const cleanBase = validateOpenBaseForVanity(body.base);
+          const cleanTag4 = String(body.tag4 || '').trim().toLowerCase();
+          if (!isValidTag4(cleanTag4)) {
+            return sendJson(res, 400, {
+              error:
+                'Invalid vanity tag: must be exactly 4 RFC 4648 base32 characters (a-z and digits 2-7; 0, 1, 8, 9 are not allowed)',
+            });
+          }
+          const targetDomain = `${cleanBase}-${cleanTag4}`;
+          if (storage.getDomain(targetDomain)) {
+            return sendJson(res, 409, {
+              error: `Domain ${targetDomain}.fsmp is already registered`,
+            });
+          }
+          cancelActiveVanityJob();
+          const job = startVanityMiningJob(cleanBase, cleanTag4);
+          const jobId = crypto.randomBytes(16).toString('hex');
+          const entry = { jobId, job, candidateId: null };
+          activeVanityJob = entry;
+          job.promise
+            .then((outcome) => {
+              if (outcome.status === 'found' && outcome.result && activeVanityJob === entry) {
+                entry.candidateId = storePendingSetupCandidate(outcome.result);
+              }
+            })
+            .catch(() => {});
+          const stats = job.getStats();
+          return sendJson(res, 202, {
+            ok: true,
+            jobId,
+            base: stats.base,
+            targetTag4: stats.targetTag4,
+            fqdnFsmp: `${targetDomain}.fsmp`,
+            status: stats.status,
+            attempts: stats.attempts,
+            elapsedMs: stats.elapsedMs,
+            keysPerSec: stats.keysPerSec,
+            workers: stats.workers,
+            expectedAvgAttempts: stats.expectedAvgAttempts,
+            estimatedAvgSeconds: stats.estimatedAvgSeconds,
+          });
+        }
+        if (pathname.startsWith('/api/v1/setup/mine-vanity-tag/')) {
+          const jobId = pathname.slice('/api/v1/setup/mine-vanity-tag/'.length);
+          if (!activeVanityJob || activeVanityJob.jobId !== jobId) {
+            return sendJson(res, 404, { error: 'Vanity mining job not found' });
+          }
+          if (req.method === 'DELETE') {
+            cancelActiveVanityJob();
+            return sendJson(res, 200, { ok: true, jobId, status: 'cancelled' });
+          }
+          if (req.method === 'GET') {
+            const stats = activeVanityJob.job.getStats();
+            if (stats.status === 'found' && stats.candidate && !activeVanityJob.candidateId) {
+              activeVanityJob.candidateId = storePendingSetupCandidate(stats.candidate);
+            }
+            const publicResult =
+              stats.status === 'found' && stats.candidate
+                ? {
+                    candidateId: activeVanityJob.candidateId,
+                    base: stats.candidate.base,
+                    tag4: stats.candidate.tag4,
+                    domain: stats.candidate.domain,
+                    fqdnFsmp: `${stats.candidate.domain}.fsmp`,
+                    domainPkHex: stats.candidate.domainPkHex,
+                  }
+                : null;
+            return sendJson(res, 200, {
+              ok: true,
+              jobId,
+              base: stats.base,
+              targetTag4: stats.targetTag4,
+              status: stats.status,
+              attempts: stats.attempts,
+              elapsedMs: stats.elapsedMs,
+              keysPerSec: stats.keysPerSec,
+              workers: stats.workers,
+              expectedAvgAttempts: stats.expectedAvgAttempts,
+              estimatedAvgSeconds: stats.estimatedAvgSeconds,
+              error: stats.error,
+              result: publicResult,
+            });
+          }
+        }
         if (req.method === 'POST' && pathname === '/api/v1/setup/init-open') {
           const body = await readJson(req, 4 * 1024);
-          const created = storage.completeOpenSetup(body.base, null, domainPowBits);
+          let selectedBase = body.base;
+          let selectedSeedHex = null;
+          if (body.candidateId) {
+            const cand = pendingSetupCandidates.get(String(body.candidateId));
+            if (!cand) {
+              return sendJson(res, 400, { error: 'Unknown or expired tag candidateId; generate a new proposal' });
+            }
+            if (body.base) {
+              const reqBase = String(body.base).trim().toLowerCase();
+              if (reqBase !== cand.base) {
+                return sendJson(res, 400, { error: 'Selected candidate does not match the current domain base name' });
+              }
+            }
+            if (storage.getDomain(cand.domain)) {
+              return sendJson(res, 409, { error: `Domain ${cand.domain}.fsmp is already registered` });
+            }
+            selectedBase = cand.base;
+            selectedSeedHex = cand.seedHex;
+          } else {
+            validateOpenBaseForVanity(selectedBase);
+          }
+          cancelActiveVanityJob();
+          const created = storage.completeOpenSetup(selectedBase, selectedSeedHex, domainPowBits);
+          pendingSetupCandidates.clear();
           refreshDomainMerkle(created.domain);
           gossipDomainClaimToPeers(created.domainClaim);
           return sendJson(res, 200, {
@@ -1902,6 +2067,8 @@ export function createFsmpRelayServer(options = {}) {
             });
             gossipDomainClaimToPeers(updated.domainClaim);
           }
+          cancelActiveVanityJob();
+          pendingSetupCandidates.clear();
           storage.completeOrgSetup(fqdn);
           return sendJson(res, 200, {
             ok: true,
@@ -2918,6 +3085,8 @@ export function createFsmpRelayServer(options = {}) {
   server.on('close', () => {
     clearInterval(pruneInterval);
     clearInterval(syncInterval);
+    cancelActiveVanityJob();
+    pendingSetupCandidates.clear();
     for (const set of liveWaiters.values()) {
       for (const w of set) {
         clearTimeout(w.timer);

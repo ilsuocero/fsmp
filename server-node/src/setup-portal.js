@@ -35,6 +35,18 @@ export const SETUP_PORTAL_HTML = `<!doctype html>
   code { background:#060a14; padding:2px 6px; border-radius:4px; color:#93c5fd; }
   #status { padding:10px 16px; border-radius:8px; margin-bottom:16px; font-size:13px; background:#0b1222; border:1px solid var(--border); color:var(--ok); }
   #status.err { color:var(--danger); border-color:rgba(248,113,113,0.5); }
+  .tag-section { margin-top:14px; padding:12px; border:1px solid var(--border); border-radius:10px; background:#0a1020; }
+  .tag-section-title { font-size:12px; font-weight:700; color:var(--text); margin-bottom:4px; }
+  .tag-row { display:flex; gap:8px; align-items:center; margin-top:8px; flex-wrap:wrap; }
+  .tag-row input { flex:1; min-width:140px; }
+  .tag-row button { margin-top:0; width:auto; white-space:nowrap; }
+  .proposal-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(180px, 1fr)); gap:8px; margin-top:10px; }
+  .tag-chip { margin-top:0; padding:8px 10px; border-radius:8px; background:#121b33; border:1px solid var(--border); color:var(--text); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; font-weight:600; cursor:pointer; width:100%; }
+  .tag-chip:hover { border-color:var(--accent); }
+  .tag-chip.selected { border-color:var(--ok); background:rgba(52,211,153,0.14); color:var(--ok); }
+  .selected-banner { margin-top:12px; padding:10px 12px; border-radius:8px; border:1px solid rgba(52,211,153,0.5); background:rgba(52,211,153,0.1); font-size:12px; color:var(--ok); display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .selected-banner button { margin-top:0; width:auto; padding:6px 10px; font-size:11px; }
+  .vanity-progress { margin-top:10px; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#070c19; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#93c5fd; line-height:1.45; }
 </style>
 </head>
 <body>
@@ -84,6 +96,33 @@ export const SETUP_PORTAL_HTML = `<!doctype html>
     </div>
     <label for="openBase">Domain Base Name</label>
     <input id="openBase" placeholder="e.g. postalibera, stellanova, lince" maxlength="24" />
+
+    <div class="tag-section">
+      <div class="tag-section-title">Option A — Readable Tag Proposals (Instant)</div>
+      <div class="sub" style="margin-bottom:6px">Generate 8 pronounceable 4-letter tags backed by genuine 256-bit random Ed25519 keys. Click one to select it.</div>
+      <button type="button" id="btnProposeTags" class="secondary" style="margin-top:4px">🎲 Shuffle Readable Proposals</button>
+      <div id="proposalGrid" class="proposal-grid" style="display:none"></div>
+    </div>
+
+    <div class="tag-section">
+      <div class="tag-section-title">Option B — Custom 4-Character Vanity Tag</div>
+      <div class="sub" style="margin-bottom:4px">
+        Allowed characters: <code>a-z</code> and digits <code>2-7</code> (RFC 4648 base32; <code>0, 1, 8, 9</code> are not allowed).
+        Tags are <strong>not globally exclusive</strong>: e.g. <code>milano-city.fsmp</code> and <code>london-city.fsmp</code> can coexist with completely independent 256-bit keys.
+      </div>
+      <div class="tag-row">
+        <input id="openVanityTag" placeholder="e.g. alfa, city, lina" maxlength="4" autocapitalize="off" spellcheck="false" />
+        <button type="button" id="btnMineVanity" class="secondary">✨ Mine Custom Tag</button>
+        <button type="button" id="btnCancelVanity" class="secondary" style="display:none;border-color:var(--danger);color:var(--danger)">Cancel</button>
+      </div>
+      <div id="vanityProgress" class="vanity-progress" style="display:none"></div>
+    </div>
+
+    <div id="selectedTagBanner" class="selected-banner" style="display:none">
+      <span id="selectedTagText"></span>
+      <button type="button" id="btnClearSelectedTag" class="secondary">Clear (use random)</button>
+    </div>
+
     <button type="button" id="btnInitOpen">Create Public CDS Domain &amp; Lock Setup</button>
     <pre id="openOut" style="display:none;margin-top:12px"></pre>
     <button type="button" id="btnDownloadBackup" class="secondary" style="display:none">Download Emergency Domain Backup (.json)</button>
@@ -135,6 +174,10 @@ export const SETUP_PORTAL_HTML = `<!doctype html>
   let relayMeta = { domainPowBits: 16, claimPowBits: 14 };
   let openBackupData = null;
   let stagedOrgDomain = '';
+  let selectedCandidateId = '';
+  let selectedCandidateFqdn = '';
+  let activeVanityJobId = '';
+  let vanityPollTimer = null;
 
   const setStatus = (msg, isErr = false) => {
     const el = document.getElementById('status');
@@ -190,16 +233,207 @@ export const SETUP_PORTAL_HTML = `<!doctype html>
     document.getElementById('openPanel').style.display = 'none';
   };
 
+  function updateSelectedBanner() {
+    const banner = document.getElementById('selectedTagBanner');
+    const txt = document.getElementById('selectedTagText');
+    if (selectedCandidateId && selectedCandidateFqdn) {
+      banner.style.display = 'flex';
+      txt.textContent = 'Selected domain: ' + selectedCandidateFqdn;
+    } else {
+      banner.style.display = 'none';
+      txt.textContent = '';
+    }
+    const chips = document.querySelectorAll('#proposalGrid .tag-chip');
+    chips.forEach((chip) => {
+      chip.classList.toggle('selected', chip.dataset.candidateId === selectedCandidateId);
+    });
+  }
+
+  function clearVanityPolling() {
+    if (vanityPollTimer) {
+      clearTimeout(vanityPollTimer);
+      vanityPollTimer = null;
+    }
+  }
+
+  async function cancelVanityJobOnServer() {
+    clearVanityPolling();
+    if (!activeVanityJobId) return;
+    const jid = activeVanityJobId;
+    activeVanityJobId = '';
+    document.getElementById('btnCancelVanity').style.display = 'none';
+    document.getElementById('btnMineVanity').disabled = false;
+    try {
+      await fetch('/api/v1/setup/mine-vanity-tag/' + encodeURIComponent(jid), {
+        method: 'DELETE',
+        headers: { 'X-FSMP-Setup-Token': token() },
+      });
+    } catch {}
+  }
+
+  document.getElementById('openBase').addEventListener('input', () => {
+    selectedCandidateId = '';
+    selectedCandidateFqdn = '';
+    document.getElementById('proposalGrid').innerHTML = '';
+    document.getElementById('proposalGrid').style.display = 'none';
+    document.getElementById('vanityProgress').style.display = 'none';
+    updateSelectedBanner();
+    if (activeVanityJobId) {
+      cancelVanityJobOnServer();
+    }
+  });
+
+  document.getElementById('btnClearSelectedTag').onclick = () => {
+    selectedCandidateId = '';
+    selectedCandidateFqdn = '';
+    updateSelectedBanner();
+  };
+
+  document.getElementById('btnProposeTags').onclick = async () => {
+    try {
+      const base = document.getElementById('openBase').value.trim().toLowerCase();
+      if (!token()) throw new Error('Enter the setup token first');
+      if (!base) throw new Error('Enter a sovereign domain base name first');
+      setStatus('Generating 8 readable tag proposals...');
+      const btn = document.getElementById('btnProposeTags');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/v1/setup/propose-open-tags', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-FSMP-Setup-Token': token() },
+          body: JSON.stringify({ base }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        const grid = document.getElementById('proposalGrid');
+        grid.innerHTML = '';
+        (data.proposals || []).forEach((p) => {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'tag-chip';
+          chip.dataset.candidateId = p.candidateId;
+          chip.textContent = p.fqdnFsmp;
+          chip.onclick = () => {
+            selectedCandidateId = p.candidateId;
+            selectedCandidateFqdn = p.fqdnFsmp;
+            updateSelectedBanner();
+            setStatus('Selected ' + p.fqdnFsmp + '. Click "Create Public CDS Domain & Lock Setup" to activate.');
+          };
+          grid.appendChild(chip);
+        });
+        grid.style.display = data.proposals && data.proposals.length ? 'grid' : 'none';
+        selectedCandidateId = '';
+        selectedCandidateFqdn = '';
+        updateSelectedBanner();
+        setStatus('Generated ' + (data.proposals || []).length + ' readable proposals (scanned ' + data.attempts + ' keys). Click one to select.');
+      } finally {
+        btn.disabled = false;
+      }
+    } catch (e) {
+      setStatus(e.message, true);
+    }
+  };
+
+  async function pollVanityJob(jobId) {
+    if (activeVanityJobId !== jobId) return;
+    try {
+      const res = await fetch('/api/v1/setup/mine-vanity-tag/' + encodeURIComponent(jobId), {
+        headers: { 'X-FSMP-Setup-Token': token() },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      const box = document.getElementById('vanityProgress');
+      box.style.display = 'block';
+      const elapsedSec = (data.elapsedMs / 1000).toFixed(1);
+      const eta = data.estimatedAvgSeconds ? ('~' + data.estimatedAvgSeconds + 's avg') : 'calculating...';
+      if (data.status === 'running') {
+        box.textContent =
+          'Mining ' + data.base + '-' + data.targetTag4 + '.fsmp (' + data.workers + ' workers)\\n' +
+          'Attempts: ' + Number(data.attempts).toLocaleString() +
+          '  |  Speed: ' + Number(data.keysPerSec).toLocaleString() + ' keys/s' +
+          '  |  Elapsed: ' + elapsedSec + 's  |  ETA: ' + eta;
+        vanityPollTimer = setTimeout(() => pollVanityJob(jobId), 800);
+        return;
+      }
+      activeVanityJobId = '';
+      document.getElementById('btnCancelVanity').style.display = 'none';
+      document.getElementById('btnMineVanity').disabled = false;
+      if (data.status === 'found' && data.result) {
+        selectedCandidateId = data.result.candidateId;
+        selectedCandidateFqdn = data.result.fqdnFsmp;
+        updateSelectedBanner();
+        box.textContent =
+          'FOUND ' + data.result.fqdnFsmp + ' in ' + elapsedSec + 's (' +
+          Number(data.attempts).toLocaleString() + ' attempts). Auto-selected!';
+        setStatus('Found custom vanity tag! ' + data.result.fqdnFsmp + ' is selected and ready to activate.');
+      } else if (data.status === 'cancelled') {
+        box.textContent = 'Mining cancelled.';
+      } else {
+        box.textContent = 'Mining stopped (' + data.status + '): ' + (data.error || 'No match found');
+        setStatus(data.error || ('Mining stopped: ' + data.status), true);
+      }
+    } catch (e) {
+      activeVanityJobId = '';
+      document.getElementById('btnCancelVanity').style.display = 'none';
+      document.getElementById('btnMineVanity').disabled = false;
+      setStatus(e.message, true);
+    }
+  }
+
+  document.getElementById('btnMineVanity').onclick = async () => {
+    try {
+      const base = document.getElementById('openBase').value.trim().toLowerCase();
+      const tag4 = document.getElementById('openVanityTag').value.trim().toLowerCase();
+      if (!token()) throw new Error('Enter the setup token first');
+      if (!base) throw new Error('Enter a sovereign domain base name first');
+      if (!/^[a-z2-7]{4}$/.test(tag4)) {
+        throw new Error('Vanity tag must be exactly 4 characters using a-z and 2-7 (0, 1, 8, 9 are not allowed)');
+      }
+      await cancelVanityJobOnServer();
+      const btnMine = document.getElementById('btnMineVanity');
+      btnMine.disabled = true;
+      setStatus('Starting background vanity miner for ' + base + '-' + tag4 + '.fsmp...');
+      const res = await fetch('/api/v1/setup/mine-vanity-tag', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-FSMP-Setup-Token': token() },
+        body: JSON.stringify({ base, tag4 }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        btnMine.disabled = false;
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      activeVanityJobId = data.jobId;
+      document.getElementById('btnCancelVanity').style.display = 'inline-block';
+      const box = document.getElementById('vanityProgress');
+      box.style.display = 'block';
+      box.textContent = 'Mining ' + data.fqdnFsmp + ' (' + data.workers + ' workers)...';
+      vanityPollTimer = setTimeout(() => pollVanityJob(data.jobId), 800);
+    } catch (e) {
+      document.getElementById('btnMineVanity').disabled = false;
+      setStatus(e.message, true);
+    }
+  };
+
+  document.getElementById('btnCancelVanity').onclick = async () => {
+    await cancelVanityJobOnServer();
+    setStatus('Vanity tag mining cancelled.');
+  };
+
   document.getElementById('btnInitOpen').onclick = async () => {
     try {
       const base = document.getElementById('openBase').value.trim().toLowerCase();
       if (!token()) throw new Error('Enter the setup token first');
       if (!base) throw new Error('Enter a sovereign domain base name');
+      clearVanityPolling();
+      activeVanityJobId = '';
       setStatus('Creating public CDS domain and locking setup...');
+      const payload = { base };
+      if (selectedCandidateId) payload.candidateId = selectedCandidateId;
       const res = await fetch('/api/v1/setup/init-open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-FSMP-Setup-Token': token() },
-        body: JSON.stringify({ base }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
