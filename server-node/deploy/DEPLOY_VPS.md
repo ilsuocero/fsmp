@@ -201,3 +201,21 @@ curl -fsS "${RELAY}/api/v1/cds/conflicts"
 ```
 
 For PM2 servers, run `pm2 save` once more after any env update and double-check `pm2 list` shows `fsmp-relay` as `online`.
+
+---
+
+## 8. Checking & Upgrading Your Relay (PM2 & Docker Compose)
+
+Every installation includes `deploy/upgrade-relay.sh`, which auto-detects **PM2** vs. **Docker Compose** and never overwrites `data/`, `deploy/ecosystem.config.cjs`, or `compose.yml`:
+
+```bash
+cd ~/fsmp-relay
+
+# Check if a newer release/commit is available (exit 0 = up to date, 10 = update available)
+bash deploy/upgrade-relay.sh --check
+
+# Apply upgrade, re-run tests (PM2) or rebuild image (Docker), restart, and verify /health
+bash deploy/upgrade-relay.sh
+```
+
+Useful flags: `--mode pm2|docker|manual`, `--force`, `--ref <tag-or-branch>`, `--src <dir>`.

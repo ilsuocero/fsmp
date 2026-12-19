@@ -142,6 +142,13 @@ Open **`https://<your-fqdn>/setup`**, check the **Server Environment Pre-Flight*
 
 For a private Raspberry Pi or LAN server (`fsmp.lan`) with **no public Internet exposure**, follow Section 4 of [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md) (leave `FSMP_PEERS` empty so it operates cleanly as a local CDS + blind frame router/parker for all devices on your LAN).
 
+### Upgrading an Existing Relay (PM2 or Docker Compose)
+```bash
+cd ~/fsmp-relay
+bash deploy/upgrade-relay.sh --check   # exit 0=up to date, 10=update available
+bash deploy/upgrade-relay.sh           # auto-detects PM2 vs Docker Compose; preserves data/ & config
+```
+
 ---
 
 ## 4. Organizational / Company Server (`mode = "org"`)

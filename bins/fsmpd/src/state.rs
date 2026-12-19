@@ -1265,6 +1265,8 @@ impl AppState {
         for attempt in 1..=15 {
             let relays = self.active_relays().await;
             let mut registered_any = false;
+            let mut hard_rejections: usize = 0;
+            let mut last_rejection: Option<String> = None;
             for relay_url in &relays {
                 if let Some(ref dom_claim) = pending_domain_claim {
                     let dom_url = format!("{relay_url}/api/v1/cds/domain-claim");
@@ -1279,23 +1281,23 @@ impl AppState {
                             .await;
                     }
                 }
-                let mut claim_to_send = claim.clone();
-                if claim_to_send.org_cert_sig_hex.is_none()
-                    && claim_to_send.cds_bind_sig_hex.is_none()
-                    && claim_to_send.epoch == 1
+                if claim.org_cert_sig_hex.is_none()
+                    && claim.cds_bind_sig_hex.is_none()
+                    && claim.epoch == 1
                 {
                     let bind_url = format!("{relay_url}/api/v1/cds/bind");
-                    if let Ok(bres) = self.http.post(&bind_url).json(&claim_to_send).send().await {
+                    if let Ok(bres) = self.http.post(&bind_url).json(&claim).send().await {
                         if bres.status().is_success() {
                             if let Ok(b) = bres.json::<RelayBindResponse>().await {
-                                claim_to_send = claim_to_send
+                                claim = claim
+                                    .clone()
                                     .with_cds_bind(b.domain_pk_hex, b.cds_bind_sig_hex);
                             }
                         }
                     }
                 }
                 let url = format!("{relay_url}/api/v1/cds/claim");
-                match self.http.post(&url).json(&claim_to_send).send().await {
+                match self.http.post(&url).json(&claim).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         if let Ok(body) = resp.json::<RelayClaimResponse>().await {
                             if verify_merkle_proof(
@@ -1323,16 +1325,20 @@ impl AppState {
                     }
                     Ok(resp) => {
                         let status = resp.status();
+                        let status_code = status.as_u16();
                         let text = resp.text().await.unwrap_or_default();
                         warn!("CDS claim ({relay_url}) attempt {attempt} status {status}: {text}");
-                        if matches!(status.as_u16(), 403 | 409) {
+                        if matches!(status_code, 403 | 409) {
                             let msg = format!(
                                 "Identity {} rejected by {relay_url} ({status}): {text}",
                                 self.config.address
                             );
-                            warn!("FSMP_ALERT: {msg}");
-                            *self.identity_error.write().await = Some(msg);
-                            return;
+                            if !is_transient_mirror_rejection(status_code, &text) {
+                                hard_rejections += 1;
+                                last_rejection = Some(msg);
+                            } else if last_rejection.is_none() {
+                                last_rejection = Some(msg);
+                            }
                         }
                     }
                     Err(e) => {
@@ -1350,6 +1356,20 @@ impl AppState {
                     relays.len()
                 );
                 return;
+            }
+            if should_abort_with_identity_error(
+                registered_any,
+                hard_rejections,
+                relays.len(),
+                attempt == 15,
+            ) {
+                if let Some(msg) = last_rejection {
+                    warn!("FSMP_ALERT: {msg}");
+                    *self.identity_error.write().await = Some(msg);
+                }
+                if hard_rejections > 0 && hard_rejections == relays.len() {
+                    return;
+                }
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
@@ -4164,6 +4184,30 @@ fn derive_key(domain_sep: &[u8], seed: &[u8; 32]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+fn is_transient_mirror_rejection(status_code: u16, body: &str) -> bool {
+    if status_code != 403 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("burn-in probation")
+        || lower.contains("is not registered")
+        || lower.contains("pending-dns")
+        || lower.contains("verification still pending")
+        || lower.contains("setup required")
+}
+
+fn should_abort_with_identity_error(
+    registered_any: bool,
+    hard_rejections: usize,
+    total_relays: usize,
+    is_last_attempt: bool,
+) -> bool {
+    if registered_any {
+        return false;
+    }
+    (total_relays > 0 && hard_rejections == total_relays) || is_last_attempt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4421,5 +4465,42 @@ mod tests {
             ]
         );
         assert_eq!(ordered.len(), input.len());
+    }
+
+    #[test]
+    fn probation_rejection_from_mirror_does_not_fail_registration_when_origin_accepts() {
+        assert!(is_transient_mirror_rejection(
+            403,
+            r#"{"error":"Domain 'alba-a27y' is in burn-in probation for genesis claims"}"#
+        ));
+        assert!(is_transient_mirror_rejection(
+            403,
+            r#"{"error":"Domain 'alba-a27y' is not registered"}"#
+        ));
+        assert!(is_transient_mirror_rejection(
+            403,
+            r#"{"error":"DNS verification still pending for 'company.it'"}"#
+        ));
+        assert!(!is_transient_mirror_rejection(
+            403,
+            r#"{"error":"Revoked mailbox Ed25519 key rejected"}"#
+        ));
+        assert!(!is_transient_mirror_rejection(
+            409,
+            r#"{"error":"Address already claimed by different key"}"#
+        ));
+
+        // Relay 1 returns transient probation 403, Relay 2 (origin CDS) accepts -> never abort!
+        assert!(!should_abort_with_identity_error(true, 0, 2, false));
+        assert!(!should_abort_with_identity_error(true, 1, 2, true));
+
+        // Only 1 of 2 relays returned a hard rejection -> wait for other relay before aborting.
+        assert!(!should_abort_with_identity_error(false, 1, 2, false));
+
+        // All relays returned hard rejections -> abort immediately with identity error.
+        assert!(should_abort_with_identity_error(false, 2, 2, false));
+
+        // Final attempt with zero successful registrations -> surface identity error.
+        assert!(should_abort_with_identity_error(false, 0, 2, true));
     }
 }
