@@ -6,24 +6,37 @@ This opt-in runbook walks through deploying a real **Organizational CDS-Relay (`
 
 ---
 
-## 1. Deploy `server-node` Behind TLS (`https://fsmp.narrasite.com`)
+## 1. Install & Start `server-node` Behind TLS (`https://fsmp.narrasite.com`)
 
-1. Point DNS `A`/`AAAA` for `fsmp.narrasite.com` to your VPS IP.
-2. Start `server-node` with Node.js `>= 22.5.0` and a clean data directory:
+1. Point DNS `A`/`AAAA` for `fsmp.narrasite.com` to your VPS IP (already configured if reusing an existing Certbot vhost).
+2. Clone `v0.9.0`, install dependencies, and verify tests pass:
    ```bash
-   cd server-node
+   export PATH="$HOME/.local/node-v22/bin:$PATH"
+   rm -rf ~/fsmp-src
+   git clone https://github.com/ilsuocero/fsmp.git ~/fsmp-src
+   cp -a ~/fsmp-src/server-node ~/fsmp-relay
+   cd ~/fsmp-relay
    npm ci --omit=dev
-   HOST=127.0.0.1 PORT=7700 \
-   FSMP_DATA_DIR=/var/lib/fsmp-narrasite \
-   FSMP_SELF_URL=https://fsmp.narrasite.com \
-   FSMP_TRUST_PROXY=1 \
-   FSMP_ALLOW_PRIVATE_PEERS=0 \
-   FSMP_REQUIRE_SETUP=1 \
-   npm start
+   npm test
    ```
-3. Configure Nginx or Apache (`server-node/deploy/DEPLOY_VPS.md`) to terminate TLS on `443` and proxy to `http://127.0.0.1:7700` with `X-Forwarded-For` overwrite, `/ws` WebSocket upgrade, and `access_log off`.
+3. Edit `~/fsmp-relay/deploy/ecosystem.config.cjs`:
+   - `interpreter: '/home/ilsuocero/.local/node-v22/bin/node'`
+   - `FSMP_SELF_URL: 'https://fsmp.narrasite.com'`
+   - `FSMP_PEERS: 'https://fsmp.costadelgrillo.com'`
+   - `FSMP_ALLOW_PRIVATE_PEERS: '0'`
+   - `FSMP_TRUST_PROXY: '1'`
+   - `FSMP_REQUIRE_SETUP: '1'`
+   - `FSMP_IP_HMAC_SECRET: '<output of openssl rand -hex 32>'`
+4. Start under PM2, persist across reboots, and read the single-use `setup_token`:
+   ```bash
+   pm2 start deploy/ecosystem.config.cjs --update-env
+   pm2 save
+   pm2 startup   # run the printed sudo command once if not already configured
+   pm2 logs fsmp-relay --lines 40
+   ```
+5. Confirm Nginx terminates TLS on `443` and proxies to `http://127.0.0.1:7700` with `X-Forwarded-For` / `X-Real-IP` overwrite, `/ws` WebSocket upgrade, `proxy_read_timeout 3600s`, and `access_log off` (see [DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md)).
 
-On first start, `server-node` prints a one-time `setup_token` (also saved `0600` at `/var/lib/fsmp-narrasite/setup_token`).
+On first start, `server-node` prints a one-time `setup_token` (also saved `0600` at `~/fsmp-relay/data/setup_token`).
 
 ---
 

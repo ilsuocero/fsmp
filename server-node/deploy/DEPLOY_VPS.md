@@ -1,82 +1,200 @@
-# Deploying an FSMP Blind Relay or Cryptographic Domain Server (VPS `v0.9.0`)
+# Deploying an FSMP CDS-Relay Server (VPS & Private LAN `v0.9.0`)
 
-This guide deploys `server-node` (**Node.js `>= 22.5.0`** with built-in `node:sqlite` WAL storage) behind **Nginx** or **Apache `2.4.41+`** on Ubuntu/Debian.
+Turnkey guide to install `server-node` (**Node.js `>= 22.5.0`** with built-in `node:sqlite` WAL storage) either on a **public VPS** (behind Nginx or Apache `2.4.41+` with TLS) or on a **private Intranet / LAN server** (via Docker Compose).
 
-A fresh production `server-node` starts locked behind a **First-Install Setup Wizard** (`/setup` or `npm run setup`, guarded by `<dataDir>/setup_token` mode `0600`) asking whether the node is dedicated to an organization (`mode = "org"`, `<fqdn>.fsmp` verified via DNS `TXT`) or serves as an open public community CDS-Relay (`mode = "open"`, `<base>-<tag4>.fsmp`). Once completed, `/setup` permanently returns HTTP `404`.
+A fresh server starts locked behind the **First-Install Setup Wizard** (`/setup` or `npm run setup`, protected by `<dataDir>/setup_token` mode `0600`) asking whether the node is:
+- **NO — Public Community CDS-Relay (`mode = "open"`):** hosts 1 sovereign `<base>-<tag4>.fsmp` domain (e.g. `postalibera-<tag4>.fsmp`) and blind transport/mirroring.
+- **YES — Organizational CDS-Relay (`mode = "org"`):** hosts CDS **exclusively** for its own DNS-verified `<fqdn>.fsmp` domain (e.g. `company.it.fsmp`, signed `_fsmp.<fqdn>` DNS `TXT` record), while still participating as a blind transport relay.
 
-> **Enterprise DMZ & Intranet Positioning:** Place `server-node` in your **public DMZ** (`tcp/443` inbound to TLS reverse proxy -> `127.0.0.1:7700`). Keep corporate `fsmpd` bridges and the `.fsmp-org` admin vault strictly inside the **private Intranet** with **zero inbound ports** opened to the LAN; `fsmpd` connects outbound on `tcp/443` HTTPS/WSS using Zero-Disk Live Cut-Through when NAT blocks Direct P2P (`:7790`). See [docs/ENTERPRISE_GUIDE.md](../../docs/ENTERPRISE_GUIDE.md) for the full Mermaid topology and firewall matrix.
+Once completed, `/setup` permanently returns **HTTP `404`**.
 
----
-
-## 1. Prerequisites & Isolated User-Space Node.js `>= 22.5.0`
-
-- Verify `node:sqlite` support (`node -e "import('node:sqlite').then(() => console.log('OK'))"`).
-- Install Node.js 22 LTS into `~/.local/node-v22` verified against official `SHASUMS256.txt` if `/usr/bin/node` is older.
-- Point DNS `A` / `AAAA` for your relay hostname (e.g. `relay1.example.org`) to the VPS IP and expose only ports `80` and `443` publicly (never expose `:7700`).
+> **Enterprise DMZ & Intranet Positioning:** Place public `server-node` instances in your **DMZ** (`tcp/443` inbound to TLS reverse proxy → `127.0.0.1:7700`). Keep corporate `fsmpd` bridges and `.fsmp-org` vaults strictly inside the **private Intranet** with **zero inbound ports** opened to the LAN. See [docs/ENTERPRISE_GUIDE.md](../../docs/ENTERPRISE_GUIDE.md) for the full Mermaid topology and firewall matrix.
 
 ---
 
-## 2. Configure `server-node` (`127.0.0.1:7700`)
+## 1. Prerequisites & Node.js 22 LTS + PM2 Installation
+
+Verify whether Node.js `>= 22.5.0` with `node:sqlite` is already installed:
+```bash
+node -v && node -e "import('node:sqlite').then(() => console.log('node:sqlite OK'))"
+```
+
+If missing or older, install Node.js 22 LTS in user-space (`~/.local/node-v22`):
+```bash
+# Replace x64 with arm64 on Raspberry Pi / ARM64 servers:
+ARCH="x64"   # or: ARCH="arm64"
+NODE_VER="v22.24.0"
+mkdir -p ~/.local
+curl -fsSL "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-${ARCH}.tar.xz" -o /tmp/node.tar.xz
+curl -fsSL "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt
+grep "node-${NODE_VER}-linux-${ARCH}.tar.xz" /tmp/SHASUMS256.txt | sed "s|node-${NODE_VER}-linux-${ARCH}.tar.xz|/tmp/node.tar.xz|" | sha256sum -c -
+tar -xJf /tmp/node.tar.xz -C ~/.local
+mv ~/.local/node-${NODE_VER}-linux-${ARCH} ~/.local/node-v22
+rm -f /tmp/node.tar.xz /tmp/SHASUMS256.txt
+export PATH="$HOME/.local/node-v22/bin:$PATH"
+echo 'export PATH="$HOME/.local/node-v22/bin:$PATH"' >> ~/.bashrc
+```
+
+For VPS deployments using PM2:
+```bash
+npm install -g pm2
+```
+
+---
+
+## 2. Clone Repository & Install `server-node`
 
 ```bash
-cd ~/fsmp-relay/server-node
+rm -rf ~/fsmp-src
+git clone https://github.com/ilsuocero/fsmp.git ~/fsmp-src
+cp -a ~/fsmp-src/server-node ~/fsmp-relay
+cd ~/fsmp-relay
 npm ci --omit=dev
 npm test
 ```
 
-Key environment variables for PM2 (`deploy/ecosystem.config.cjs`) or systemd:
+---
 
-```bash
-HOST=127.0.0.1
-PORT=7700
-FSMP_TRUST_PROXY=1
-FSMP_SELF_URL=https://relay1.example.org
-FSMP_PEERS=https://relay2.example.org
-FSMP_ALLOW_PRIVATE_PEERS=0
-FSMP_IP_HMAC_SECRET=<64-hex-random-secret>
+## 3. Option A — Public Internet VPS via PM2 (`127.0.0.1:7700`)
 
-# Pre-configure without the interactive /setup wizard:
-# Option A — Public community CDS-Relay (mode=open, 1-Relay-1-CDS):
-# FSMP_CDS_BASE=postalibera
-# FSMP_CDS_SEED_HEX=<64-hex-random-domain-seed>
-#
-# Option B — Dedicated organizational CDS-Relay (mode=org, DNS TXT verified):
-# FSMP_ORG_DOMAIN=company.it
-```
-
-> **Security Note:** Never set `FSMP_ALLOW_PRIVATE_PEERS=1` in production (it disables outbound SSRF checks against RFC1918/loopback targets used only in the local Docker E2E lab). Keep `FSMP_CDS_SEED_HEX` backed up `chmod 0600`.
-
-Start under PM2 or systemd without root and enable reboot resurrection.
+1. Generate a per-server HMAC secret for IP rate-limit privacy:
+   ```bash
+   openssl rand -hex 32
+   ```
+2. Edit `~/fsmp-relay/deploy/ecosystem.config.cjs` and set **every** server-specific value accurately:
+   - `interpreter`: full path to Node 22 if installed in user-space (e.g. `'/home/<user>/.local/node-v22/bin/node'`).
+   - `FSMP_SELF_URL`: **exact canonical HTTPS URL of THIS server** (e.g. `'https://relay1.example.org'` — double-check you never copy another server's hostname!).
+   - `FSMP_PEERS`: comma-separated HTTPS URLs of peer relays (e.g. `'https://relay2.example.org'`).
+   - `FSMP_IP_HMAC_SECRET`: the 64-hex string generated above.
+   - `FSMP_ALLOW_PRIVATE_PEERS`: **`'0'`** (mandatory SSRF guard in production).
+   - `FSMP_TRUST_PROXY`: **`'1'`** (when behind Nginx/Apache overwriting `X-Real-IP` / `X-Forwarded-For`).
+   - `FSMP_REQUIRE_SETUP`: **`'1'`**.
+3. Start, persist across reboots, and read your single-use `setup_token`:
+   ```bash
+   cd ~/fsmp-relay
+   pm2 start deploy/ecosystem.config.cjs --update-env
+   pm2 save
+   pm2 startup    # run the printed sudo command once per server!
+   pm2 logs fsmp-relay --lines 40
+   ```
+   *(Copy the 64-hex `Setup Token` printed in the startup banner, or read `cat ~/fsmp-relay/data/setup_token`.)*
 
 ---
 
-## 3. Mandatory Reverse-Proxy Invariants (`MUST` Checklist)
+## 4. Option B — Private Intranet / LAN Server via Docker Compose (e.g. Raspberry Pi)
 
-1. **Loopback Backend + Strict Public TLS:** Bind `server-node` to `127.0.0.1:7700` and terminate HTTPS/WSS on `443` with a valid certificate matching `FSMP_SELF_URL`. Peers and `fsmpd` reject certificate/hostname mismatches.
-2. **Preserve `:443` Certbot Blocks:** Never replace `/etc/nginx/sites-available/<host>.conf` or `/etc/apache2/sites-available/<host>.conf` without re-running `certbot --nginx` / `--apache`.
-3. **Overwrite Forwarded IP Headers:** When `FSMP_TRUST_PROXY=1` is set, proxies **must** overwrite `X-Real-IP` and `X-Forwarded-For` with `$remote_addr` / `%{REMOTE_ADDR}` so attackers cannot spoof IP rate limits or `/24` HRW subnet keys.
-4. **Upgrade `/ws` & Allow `>= 90s` Long-Polls:** Proxy `/ws` cleanly and set read timeouts `>= 90s` (`proxy_read_timeout 3600s` in Nginx; `ProxyTimeout 90` in Apache) so `/api/v1/relay/live/:tag` zero-disk cut-through works without timeouts.
-5. **Disable HTTP Access Logging (`access_log off;` / `CustomLog /dev/null`):** Prevent client IPs and relay polling timestamps from accumulating on disk.
-6. **Disable Body Rewriters & Cap Uploads (`1–2 MiB`):** Disable `mod_pagespeed`/minifiers and cap request bodies to `1–2 MiB` (`256 KiB` chunks and `4096 B` frames).
+Use this option when a server sits exclusively on your home/office LAN (`fsmp.lan` / `.local`) with **no public Internet exposure**. It acts as a local CDS (`<base>-<tag4>.fsmp`) and blind transport relay/cut-through router for all FSMP devices inside your LAN.
+
+> **Important LAN Rule:** Leave `FSMP_PEERS` **empty** on a LAN-only server behind NAT. Otherwise public relays cannot reach your private domain and will place it into `probation` / `frozen`. Devices connecting to a LAN-only relay must have private/local routing enabled for that LAN endpoint.
+
+Create `~/fsmp-relay/compose.yml` (adjust `user:` to match `id -u` and `id -g` on your host):
+```yaml
+services:
+  fsmp-relay:
+    build:
+      context: .
+    container_name: fsmp-relay
+    user: "1000:1000"   # run `id -u` and `id -g` to match host ownership
+    restart: unless-stopped
+    environment:
+      PORT: "7700"
+      HOST: "0.0.0.0"
+      FSMP_POW_BITS: "14"
+      FSMP_STAMP_BITS: "12"
+      FSMP_TRUST_PROXY: "1"
+      FSMP_SELF_URL: "http://fsmp.lan"
+      FSMP_PEERS: ""
+      FSMP_ALLOW_PRIVATE_PEERS: "1"
+      FSMP_REQUIRE_SETUP: "1"
+      FSMP_DATA_DIR: "/data"
+    ports:
+      - "127.0.0.1:7700:7700"
+    volumes:
+      - ./data:/data
+```
+
+Start and read the single-use `setup_token`:
+```bash
+mkdir -p ~/fsmp-relay/data
+cd ~/fsmp-relay
+docker compose up -d --build
+docker logs fsmp-relay --tail 40
+```
 
 ---
 
-## 4. Multi-Relay Sync & Verification Checklist
+## 5. Reverse Proxy Templates (Nginx, Apache 2.4 & LAN HTTP)
 
-To federate two or more public relays (`https://relay1.example.org` and `https://relay2.example.org`), configure `FSMP_SELF_URL` and `FSMP_PEERS` symmetrically and run:
+### Mandatory Reverse-Proxy Invariants (`MUST` Checklist)
+1. **Loopback Backend + Strict Public TLS:** Bind `server-node` to `127.0.0.1:7700` and terminate HTTPS/WSS on `443` with a certificate matching `FSMP_SELF_URL`.
+2. **Preserve `:443` Certbot Blocks:** Never overwrite an active Certbot config without re-running `certbot`.
+3. **Overwrite Forwarded IP Headers:** Overwrite `X-Real-IP` and `X-Forwarded-For` with `$remote_addr` / `%{REMOTE_ADDR}` whenever `FSMP_TRUST_PROXY=1`.
+4. **Upgrade `/ws` & Allow `>= 90s` Long-Polls:** Set `proxy_read_timeout 3600s` (Nginx) or `ProxyTimeout 90` (Apache) for Zero-Disk Live Cut-Through.
+5. **Zero Access Logging:** Use `access_log off;` (Nginx) or `CustomLog /dev/null combined` (Apache).
+6. **Cap Request Bodies (`1–2 MiB`):** Disable `mod_pagespeed`/HTML rewriters; cap upload bodies cleanly for `256 KiB` chunks.
+
+### Ready-to-Use Templates in `deploy/`
+- **Public Nginx + Certbot:** `sudo bash deploy/setup-nginx-ssl.sh relay1.example.org` (uses `deploy/fsmp-relay.nginx.conf`).
+- **Public Apache `2.4.41+`:** copy `deploy/fsmp-relay.apache2.conf` to `/etc/apache2/sites-available/relay1.example.org.conf`, enable modules (`proxy proxy_http proxy_wstunnel headers rewrite ssl`), `a2ensite`, reload, then run `certbot --apache -d relay1.example.org`.
+- **LAN-only Nginx HTTP (`/etc/nginx/sites-available/fsmp`):**
+  ```nginx
+  map $http_upgrade $fsmp_connection_upgrade {
+      default upgrade;
+      ''      close;
+  }
+
+  server {
+      listen 80;
+      listen [::]:80;
+      server_name fsmp.lan;
+      access_log off;
+      client_max_body_size 1M;
+
+      location / {
+          proxy_pass http://127.0.0.1:7700;
+          proxy_http_version 1.1;
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $remote_addr;
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Connection $fsmp_connection_upgrade;
+          proxy_read_timeout 3600s;
+      }
+  }
+  ```
+
+---
+
+## 6. First-Install Setup Wizard (`/setup` or `npm run setup`)
+
+Open **`https://relay1.example.org/setup`** (or `http://fsmp.lan/setup` on LAN):
+1. Check the **Server Environment Pre-Flight** panel: confirm `Configured FSMP_SELF_URL` matches `Browser Origin` (if not, the wizard displays an amber warning with the exact `pm2 restart ... && pm2 save` command).
+2. Paste the single-use `Setup Token` from your logs.
+3. Answer **Question 1 — Is this server dedicated to an organization?**
+   - **NO (Public Community CDS-Relay):** choose a fantasy base name (`4–24` chars, `[a-z]` start, e.g. `postalibera` or `tester1` on LAN), click **Create Public CDS Domain & Lock Setup**, and **download the emergency `.cds-backup.json` file off the server**.
+   - **YES (Organizational CDS-Relay):** enter your official DNS FQDN (e.g. `company.it`), generate `K_domain` **100% in browser RAM**, download `.fsmp-org` + 5 `.fsmp-share` USB files, publish the printed `_fsmp.<fqdn>` DNS `TXT` record, and click **Verify DNS TXT Ownership & Lock Setup**.
+
+*(CLI alternative: `npm --prefix ~/fsmp-relay run setup -- --data-dir ~/fsmp-relay/data`.)*
+
+---
+
+## 7. Post-Install Verification Checklist
 
 ```bash
-# 1. Health & active local CDS domain
-curl -fsS https://relay1.example.org/health
+RELAY="https://relay1.example.org"   # or http://fsmp.lan on LAN
 
-# 2. Active open domains catalog & org admin UI
-curl -fsS "https://relay1.example.org/api/v1/cds/domains?mode=open&status=active"
-curl -fsS -o /dev/null -w "HTTP %{http_code}\n" https://relay1.example.org/org-admin
+# 1. Health & setup lock state (must show setupCompleted: true, setupRequired: false)
+curl -fsS "${RELAY}/health"
 
-# 3. Root domain catalog Key Transparency STH & conflict log
-curl -fsS https://relay1.example.org/api/v1/cds/domain/__domains__/kt/sth
-curl -fsS https://relay1.example.org/api/v1/cds/conflicts
+# 2. Confirm /setup is permanently disabled (must print 404)
+curl -s -o /dev/null -w "GET /setup -> HTTP %{http_code}\n" "${RELAY}/setup"
 
-# 4. Federation peer list
-curl -fsS https://relay1.example.org/api/v1/peers
+# 3. Active open domains catalog (or check /api/v1/cds/domain/<fqdn> for org nodes)
+curl -fsS "${RELAY}/api/v1/cds/domains?mode=open&status=active"
+
+# 4. Federation peer list & conflict log
+curl -fsS "${RELAY}/api/v1/peers"
+curl -fsS "${RELAY}/api/v1/cds/conflicts"
 ```
+
+For PM2 servers, run `pm2 save` once more after any env update and double-check `pm2 list` shows `fsmp-relay` as `online`.

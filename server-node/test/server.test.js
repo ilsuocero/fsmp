@@ -1198,7 +1198,12 @@ test('ADR-0002: Strict open vs DNS org separation, multilingual blocklist, /setu
   const urlOpen = `http://127.0.0.1:${srvOpen.server.address().port}`;
   try {
     const h = await (await fetch(`${urlOpen}/health`)).json();
+    assert.equal(h.version, '0.9.0');
     assert.equal(h.setupRequired, true);
+    const stJson = await (await fetch(`${urlOpen}/api/v1/setup/status`)).json();
+    assert.equal(stJson.setupCompleted, false);
+    assert.ok('trustProxy' in stJson);
+    assert.ok('selfUrl' in stJson);
     assert.equal((await fetch(`${urlOpen}/setup`)).status, 200);
     assert.equal(
       (await fetch(`${urlOpen}/api/v1/cds/domain-claim`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status,

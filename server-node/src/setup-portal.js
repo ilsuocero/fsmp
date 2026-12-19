@@ -48,6 +48,12 @@ export const SETUP_PORTAL_HTML = `<!doctype html>
 <main>
   <div id="status">Enter the single-use setup token printed in your server startup logs (or stored in <code>data/setup_token</code>).</div>
 
+  <section class="card" id="preflightCard">
+    <h2>Server Environment Pre-Flight</h2>
+    <div id="preflightWarn" style="display:none;padding:10px 12px;border-radius:8px;margin-bottom:10px;font-size:12px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.5);color:var(--warn);line-height:1.45"></div>
+    <pre id="preflightInfo" style="margin:0">Checking server environment...</pre>
+  </section>
+
   <section class="card">
     <h2>Step 1 — Authorization Token</h2>
     <label for="setupToken">Single-Use Setup Token (64 hex chars)</label>
@@ -112,6 +118,14 @@ export const SETUP_PORTAL_HTML = `<!doctype html>
   <section class="card" id="doneCard" style="display:none">
     <h2 style="color:var(--ok)">Setup Complete — /setup Permanently Disabled</h2>
     <pre id="doneSummary"></pre>
+    <div class="sub" style="margin-top:12px">
+      <strong>Post-Setup Operational Checklist:</strong>
+      <ol style="margin:6px 0 0;padding-left:18px;line-height:1.6">
+        <li>Move downloaded backup/vault files (<code>.cds-backup.json</code> or <code>.fsmp-org</code> + 5 <code>.fsmp-share</code>) <strong>off the server</strong> to offline storage.</li>
+        <li>Persist process manager across reboots: run <code>pm2 save</code> (and one-time <code>pm2 startup</code>), or confirm Docker <code>restart: unless-stopped</code>.</li>
+        <li>Verify health and lock: <code>curl -fsS &lt;origin&gt;/health</code> and confirm <code>GET &lt;origin&gt;/setup</code> returns <code>HTTP 404</code>.</li>
+      </ol>
+    </div>
     <a id="orgAdminLink" href="/org" style="display:none"><button type="button">Open Zero-Knowledge Organization Portal (/org)</button></a>
   </section>
 </main>
@@ -142,6 +156,20 @@ export const SETUP_PORTAL_HTML = `<!doctype html>
     .then((r) => r.json())
     .then((s) => {
       relayMeta = s;
+      const peerText = Array.isArray(s.peers) && s.peers.length ? s.peers.join(', ') : '(none — standalone / LAN)';
+      document.getElementById('preflightInfo').textContent =
+        'Browser Origin:           ' + location.origin + '\\n' +
+        'Configured FSMP_SELF_URL: ' + (s.selfUrl || '(not set)') + '\\n' +
+        'Configured FSMP_PEERS:    ' + peerText + '\\n' +
+        'FSMP_TRUST_PROXY:         ' + (s.trustProxy ? 'enabled (1)' : 'disabled (0)');
+      const isLocal = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+      if (!isLocal && s.selfUrl !== location.origin) {
+        const warn = document.getElementById('preflightWarn');
+        warn.style.display = 'block';
+        warn.textContent =
+          'Warning: FSMP_SELF_URL is "' + (s.selfUrl || '(empty)') + '" instead of "' + location.origin +
+          '". Update FSMP_SELF_URL in deploy/ecosystem.config.cjs (or compose.yml) and run: pm2 restart fsmp-relay --update-env && pm2 save';
+      }
       if (s.setupCompleted) {
         setStatus('Setup is already completed. This endpoint is permanently disabled.', true);
       }

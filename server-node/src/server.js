@@ -1605,6 +1605,10 @@ export function createFsmpRelayServer(options = {}) {
             relayKtPkHex: storage.ktPkHex,
             domainPowBits,
             claimPowBits,
+            selfUrl: selfUrl || null,
+            peers: [...knownPeers],
+            trustProxy,
+            allowPrivatePeers,
           });
         }
         const providedTok = String(req.headers['x-fsmp-setup-token'] || '');

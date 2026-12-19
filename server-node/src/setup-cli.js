@@ -113,6 +113,10 @@ async function run() {
     console.log(`domainPkHex:  ${created.domainPkHex}`);
     console.log(`Key File:     ${storage.cdsKeyPath} (0600 — keep offline backup!)`);
     console.log(`Setup Gate:   permanently locked (/setup -> HTTP 404)`);
+    console.log('\nPost-Setup Operational Checklist:');
+    console.log('  1. Verify FSMP_SELF_URL and FSMP_PEERS match your real URLs (leave FSMP_PEERS empty on LAN-only nodes).');
+    console.log('  2. Persist process manager across reboots: pm2 save (and one-time pm2 startup) or Docker restart: unless-stopped.');
+    console.log('  3. Back up cds_domain_key.json offline and verify GET /health + GET /setup -> HTTP 404.');
     return;
   }
 
@@ -236,6 +240,10 @@ async function run() {
       `  curl -X POST ${args.relayUrl || 'http://127.0.0.1:7700'}/api/v1/cds/domain-verify-dns -H 'Content-Type: application/json' -d '{"domain":"${cleanFqdn}"}'`,
     );
     console.log('Setup Gate:   permanently locked (/setup -> HTTP 404)');
+    console.log('\nPost-Setup Operational Checklist:');
+    console.log('  1. Verify FSMP_SELF_URL and FSMP_PEERS match your real URLs and move org-root-material.json off the DMZ server.');
+    console.log('  2. Persist process manager across reboots: pm2 save (and one-time pm2 startup) or Docker restart: unless-stopped.');
+    console.log('  3. After publishing DNS TXT & verifying, confirm GET /health (setupCompleted: true) and GET /setup -> HTTP 404.');
     return;
   }
 
