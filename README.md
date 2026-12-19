@@ -50,14 +50,14 @@ Think of an FSMP **Blind Transport Relay** like a wall of locked anonymous post-
 Full step-by-step details live in **[docs/INSTALL.md](docs/INSTALL.md)**. Pick the profile that fits you:
 
 ### 📱 1. Android App
-Download and install **`FSMP-Mail-v0.9.2.apk`** from [GitHub Releases](https://github.com/ilsuocero/fsmp/releases/tag/v0.9.2) (or download & check from a computer first):
+Download and install **`FSMP-Mail-latest.apk`** from [GitHub Releases (Latest)](https://github.com/ilsuocero/fsmp/releases/latest) (or download & check from a computer first):
 
 ```bash
-curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/FSMP-Mail-v0.9.2.apk
-curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/SHA256SUMS.txt
+curl -fLO https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk
+curl -fLO https://github.com/ilsuocero/fsmp/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
 ```
-*(Or with `wget`: `wget https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/FSMP-Mail-v0.9.2.apk https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/SHA256SUMS.txt`.)*
+*(Or with `wget`: `wget https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk https://github.com/ilsuocero/fsmp/releases/latest/download/SHA256SUMS.txt`.)*
 
 Open the app and create your `.fsmp` mailbox (or tap **Pick Random Domain**). **Leave the preconfigured public relay list at its default** — only change the server list if you are connecting to a private LAN server or custom relay and know what you are doing. *(In the background, the bridge probes the bootstrap pool, selects your **3 lowest-latency nearby relays + 1 bridge per continent**, and discovers new community relays automatically via gossip.)* *(**iOS / iPadOS App & Local Bridge:** on our [To-Do / Roadmap](ROADMAP.md) — contributors welcome!)*
 
@@ -65,10 +65,10 @@ Open the app and create your `.fsmp` mailbox (or tap **Pick Random Domain**). **
 Install the Desktop app on Ubuntu/Debian (Windows/macOS bundles are built by CI on release tags):
 
 ```bash
-curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/fsmp-mail_0.9.2_amd64.deb
-curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/SHA256SUMS.txt
+curl -fLO https://github.com/ilsuocero/fsmp/releases/latest/download/fsmp-mail-latest_amd64.deb
+curl -fLO https://github.com/ilsuocero/fsmp/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
-sudo apt install ./fsmp-mail_0.9.2_amd64.deb
+sudo apt install ./fsmp-mail-latest_amd64.deb
 fsmp-mail
 ```
 
@@ -147,7 +147,7 @@ Every feature listed in our architecture and [Threat Model](docs/SECURITY_AND_TH
 | `org` bounded delegations (`cert2:` / `invite2:`), `FSMP-ORG-REVOKE-v1`, opt-in Model B escrow | **Implemented** | [bins/fsmpd/src/bin/fsmp-org.rs](bins/fsmpd/src/bin/fsmp-org.rs), [server-node/src/org-portal.js](server-node/src/org-portal.js) |
 | `Argon2id` `.fsmpid`/`.fsmp-vault`/`.fsmp-org` + unified `3-of-5` `.fsmp-share` recovery + Android Keystore wrapping | **Implemented** | [crates/fsmp-recovery](crates/fsmp-recovery/src/lib.rs), [MainActivity.java](android-app/app/src/main/java/org/fsmp/mail/MainActivity.java) |
 | Cross-language Rust ↔ JS canonical test vectors & 4 `cargo-fuzz` harness targets | **Implemented** | [tests/vectors/fsmp-v0.9-vectors.json](tests/vectors/fsmp-v0.9-vectors.json), [fuzz/](fuzz/Cargo.toml) |
-| Android APK signing with offline release key & F-Droid reproducible metadata | **Implemented / Partial** | Signed `FSMP-Mail-v0.9.2.apk` (RSA-4096, v2+v3) & published cert SHA-256 (`82dbe880...5bdab968`) below; upstream F-Droid inclusion pending release tag submission ([android-app/fdroid/](android-app/fdroid/org.fsmp.mail.yml)) |
+| Android APK signing with offline release key & F-Droid reproducible metadata | **Implemented / Partial** | Signed `FSMP-Mail-latest.apk` (RSA-4096, v2+v3) & published cert SHA-256 (`82dbe880...5bdab968`) below; upstream F-Droid inclusion pending release tag submission ([android-app/fdroid/](android-app/fdroid/org.fsmp.mail.yml)) |
 | iOS / iPadOS App & Local Bridge + Native Upstream MUA Plugins (Thunderbird / K-9 / etc.) | **To-Do / Roadmap** | Planned in [ROADMAP.md](ROADMAP.md) & [docs/CONTRIBUTOR_ISSUES_BACKLOG.md](docs/CONTRIBUTOR_ISSUES_BACKLOG.md) |
 | External independent KT witness cosigning (Sigsum-style) | **Future Roadmap** | Relays & clients cross-check HRW mirrors today; independent witness cosigning planned in M2 |
 | Hybrid `Ed25519 + ML-DSA-65` signatures & `FROST` threshold `K_domain` signing | **Future Roadmap** | Signatures currently use classical strict `Ed25519`; see [ROADMAP.md](ROADMAP.md) |
@@ -168,7 +168,7 @@ Never install unverified binaries or bypass Android security warnings. Verify re
   ```
 - **Verify Android APK Signature (`apksigner`):**
   ```bash
-  apksigner verify --verbose --print-certs FSMP-Mail-v0.9.2.apk
+  apksigner verify --verbose --print-certs FSMP-Mail-latest.apk
   ```
   Compare the printed values against the official release signing certificate (`CN=FSMP Mail Release, O=FSMP Open Standard, C=IT`, RSA-4096, APK Signature Scheme v2 + v3):
   - **Signer #1 certificate SHA-256 digest:** `82dbe88016d5c95a258ab038944b60027a0daa8d4a00009fdfb4f0c35bdab968`
