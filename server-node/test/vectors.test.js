@@ -40,12 +40,20 @@ import {
 } from '../src/crypto.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const vectors = JSON.parse(
-  fs.readFileSync(path.resolve(here, '../../tests/vectors/fsmp-v0.9-vectors.json'), 'utf8'),
-);
+const vectorsPath = path.resolve(here, '../../tests/vectors/fsmp-v0.9-vectors.json');
+const hasVectorsFile = fs.existsSync(vectorsPath);
 
-test('Server-Node Crypto Parity against canonical v0.9.0 vectors', () => {
-  assert.equal(vectors.version, '0.9.0');
+test(
+  'Server-Node Crypto Parity against canonical v0.9.0 vectors',
+  {
+    skip:
+      !hasVectorsFile && !process.env.CI
+        ? 'Standalone server-node copy: ../../tests/vectors/fsmp-v0.9-vectors.json not present (run inside monorepo for cross-language vector parity)'
+        : false,
+  },
+  () => {
+    const vectors = JSON.parse(fs.readFileSync(vectorsPath, 'utf8'));
+    assert.equal(vectors.version, '0.9.0');
 
   // 1. Brand skeletons
   const sk = vectors.reservedSkeletons;
