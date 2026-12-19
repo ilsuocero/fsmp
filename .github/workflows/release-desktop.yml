@@ -106,7 +106,10 @@ jobs:
           fi
           (
             cd "${BUNDLE_DIR}"
-            find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | sort | xargs -r ${HASH_CMD} > SHA256SUMS.txt
+            : > SHA256SUMS.txt
+            find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do
+              ${HASH_CMD} "$f" >> SHA256SUMS.txt
+            done
             cat SHA256SUMS.txt
           )
 
@@ -164,7 +167,10 @@ jobs:
 
           (
             cd release-assets
-            sha256sum $(basename -a "${FILES[@]}") > SHA256SUMS-windows-macos.txt
+            : > SHA256SUMS-windows-macos.txt
+            for f in "${FILES[@]}"; do
+              sha256sum "$(basename "$f")" >> SHA256SUMS-windows-macos.txt
+            done
             cat SHA256SUMS-windows-macos.txt
           )
 
