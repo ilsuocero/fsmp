@@ -1,0 +1,5 @@
+FSMP Mail v0.9.2:
+- Fixed multi-relay registration error when a mirror is in burn-in probation.
+- Fixed cross-relay __domains__ KT false-positive conflict alerts.
+- Cleaned up /org portal UX and blocked /org on public open relays.
+- Added deploy/upgrade-relay.sh auto-updater and fixed CI cargo audit.

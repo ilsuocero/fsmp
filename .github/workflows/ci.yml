@@ -19,9 +19,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo check --manifest-path fuzz/Cargo.toml --bins
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
 
   node-relay-tests:
     name: Node.js CDS/Transport Relay & Vector Tests

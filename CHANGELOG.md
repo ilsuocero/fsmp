@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 > **Experimental Alpha:** FSMP has not yet undergone an independent third-party cryptographic audit. Do not use it for high-risk, legal, medical, or life-safety communications.
 
+## [0.9.2] - 2026-12-19
+
+### Fixed
+- **Multi-Relay Probation Registration (`fsmpd` — Ubuntu, Windows, macOS & Android):** `register_identity()` no longer aborts or displays `identity_error` when a non-origin mirror returns a transient `403` (`burn-in probation`, `is not registered`, `pending-dns`, `setup required`) while the authoritative origin CDS accepts the claim; origin `cds_bind_sig_hex` is now persisted across relays.
+- **Cross-Relay `__domains__` KT False Positives (`server-node`):** Tracked Level-1 `__domains__` `SignedTreeHead` consistency strictly per `relayKtPkHex` (catching genuine same-relay rollback/equivocation without flagging different gossip arrival orders between independent relays).
+- **Standalone Relay Tests (`server-node`):** `test/vectors.test.js` now skips cleanly outside the monorepo (while remaining strictly enforced in the monorepo and when `CI=1`).
+
+### Changed
+- **`/org` Portal UX & Open-Node Hardening:** Configured organizational relays now display a read-only **`1. Current Organizational Domain (.fsmp)`** card instead of the founding form, with the `3-of-5` Multi-USB recovery block collapsed inside `<details>`; finalized `mode = "open"` relays return `HTTP 404` on `/org`.
+- **Client Onboarding Label:** Clarified in the shared Desktop/Android UI that the onboarding address field is for personal mailboxes while corporate mailboxes import `.fsmp-invite`.
+
+### Added
+- **Auto-Detecting Relay Upgrade Script:** Added `server-node/deploy/upgrade-relay.sh` (`--check` + automatic PM2 vs. Docker Compose detection without touching `data/`, `ecosystem.config.cjs`, or `compose.yml`).
+- **Deploy Guards & Architecture Docs:** Hardened `setup-nginx-ssl.sh` against placeholders and active Apache/non-Nginx listeners, documented quick-install prerequisites, declared FSMP's closed native-only network and IETF `RFC 6761` track (`FAQ.md`, `RFC-0001`, `RFC-0005`, `ROADMAP.md`), and fixed CI `cargo audit` (`.cargo/audit.toml` + `taiki-e/install-action@cargo-audit`).
+
 ## [0.9.1] - 2026-12-19
 
 ### Added
@@ -39,5 +54,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Updated `SECURITY.md` with GitHub Private Vulnerability Reporting as the sole disclosure channel.
 - Validated Android release keystore upfront in `android-app/build-apk.sh`, published the official RSA-4096 APK signing certificate SHA-256 fingerprint, and added cleanup traps for `Cargo.lock` across build scripts.
 
+[0.9.2]: https://github.com/ilsuocero/fsmp/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/ilsuocero/fsmp/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/ilsuocero/fsmp/releases/tag/v0.9.0

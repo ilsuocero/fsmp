@@ -67,7 +67,7 @@ EOF
 
 cat > "${DEB_STAGE}/DEBIAN/control" <<'EOF'
 Package: fsmp-mail
-Version: 0.9.1
+Version: 0.9.2
 Section: mail
 Priority: optional
 Architecture: amd64
@@ -79,8 +79,8 @@ Description: FSMP Mail - Free Sovereign Mail Protocol Desktop Client & Bridge
  concurrent loopback IMAP/SMTP bridge (127.0.0.1:1143 / :1025).
 EOF
 
-dpkg-deb --build --root-owner-group "${DEB_STAGE}" "${DIST_DIR}/fsmp-mail_0.9.1_amd64.deb"
-cp -f "${DIST_DIR}/fsmp-mail_0.9.1_amd64.deb" "${DIST_DIR}/fsmp-mail-latest_amd64.deb"
+dpkg-deb --build --root-owner-group "${DEB_STAGE}" "${DIST_DIR}/fsmp-mail_0.9.2_amd64.deb"
+cp -f "${DIST_DIR}/fsmp-mail_0.9.2_amd64.deb" "${DIST_DIR}/fsmp-mail-latest_amd64.deb"
 rm -rf "${DEB_STAGE}"
 rm -f "${ROOT_DIR}/desktop-tauri/src-tauri/Cargo.lock"
-ls -lh "${DIST_DIR}/fsmp-mail-desktop" "${DIST_DIR}/fsmp-mail_0.9.1_amd64.deb" "${DIST_DIR}/fsmp-mail-latest_amd64.deb"
+ls -lh "${DIST_DIR}/fsmp-mail-desktop" "${DIST_DIR}/fsmp-mail_0.9.2_amd64.deb" "${DIST_DIR}/fsmp-mail-latest_amd64.deb"

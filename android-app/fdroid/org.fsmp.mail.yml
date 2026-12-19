@@ -13,7 +13,7 @@ Summary: Sovereign post-quantum FSMP mail node and loopback IMAP/SMTP bridge
 
 Description: |-
   FSMP Mail runs a local Rust daemon (fsmpd) implementing the Federated
-  Sovereign Mail Protocol (FSMP v0.9.1) directly on your Android device.
+  Sovereign Mail Protocol (FSMP v0.9.2) directly on your Android device.
 
   Features:
   * Universal .fsmp cryptographic domain addresses (<local>@<base>-<tag4>.fsmp
@@ -72,7 +72,27 @@ Builds:
       - "$TOOLCHAIN/llvm-strip" target/aarch64-linux-android/release/fsmpd -o android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
       - ./android-app/build-apk.sh
 
+  - versionName: 0.9.2
+    versionCode: 22
+    commit: v0.9.2
+    output: dist/FSMP-Mail-v0.9.2.apk
+    srclibs:
+      - rustup@1.27.1
+    ndk: r26d
+    build:
+      - cmp -s bins/fsmpd/ui/index.html android-app/app/src/main/assets/www/index.html
+      - cmp -s bins/fsmpd/ui/fsmp-cert.js android-app/app/src/main/assets/www/fsmp-cert.js
+      - rustup target add aarch64-linux-android
+      - export TOOLCHAIN="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+      - export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+      - export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+      - export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+      - cargo build --release --target aarch64-linux-android -p fsmpd --locked
+      - mkdir -p android-app/app/build/jni/lib/arm64-v8a
+      - "$TOOLCHAIN/llvm-strip" target/aarch64-linux-android/release/fsmpd -o android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
+      - ./android-app/build-apk.sh
+
 AutoUpdateMode: Version v%v
 UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
-CurrentVersion: 0.9.1
-CurrentVersionCode: 21
+CurrentVersion: 0.9.2
+CurrentVersionCode: 22

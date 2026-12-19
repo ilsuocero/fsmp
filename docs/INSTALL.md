@@ -17,21 +17,21 @@ Choose the section that matches what you want to set up:
 
 ## 1. Android App
 
-### Download & Verify (`FSMP-Mail-v0.9.1.apk`)
+### Download & Verify (`FSMP-Mail-v0.9.2.apk`)
 
-Download from your phone browser on [GitHub Releases (`v0.9.1`)](https://github.com/ilsuocero/fsmp/releases/tag/v0.9.1), or download and verify from a Linux/macOS terminal before transferring:
+Download from your phone browser on [GitHub Releases (`v0.9.2`)](https://github.com/ilsuocero/fsmp/releases/tag/v0.9.2), or download and verify from a Linux/macOS terminal before transferring:
 
 ```bash
-curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.1/FSMP-Mail-v0.9.1.apk
-curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.1/SHA256SUMS.txt
+curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/FSMP-Mail-v0.9.2.apk
+curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
 ```
 
-*(With `wget`: `wget https://github.com/ilsuocero/fsmp/releases/download/v0.9.1/FSMP-Mail-v0.9.1.apk https://github.com/ilsuocero/fsmp/releases/download/v0.9.1/SHA256SUMS.txt`.)*
+*(With `wget`: `wget https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/FSMP-Mail-v0.9.2.apk https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/SHA256SUMS.txt`.)*
 
 Verify the signing certificate (`apksigner` from Android SDK Build-Tools):
 ```bash
-apksigner verify --verbose --print-certs FSMP-Mail-v0.9.1.apk
+apksigner verify --verbose --print-certs FSMP-Mail-v0.9.2.apk
 ```
 Expected official certificate values (`CN=FSMP Mail Release, O=FSMP Open Standard, C=IT`, RSA-4096, APK Signature Scheme v2 + v3):
 - **Signer #1 certificate SHA-256 digest:** `82dbe88016d5c95a258ab038944b60027a0daa8d4a00009fdfb4f0c35bdab968`
@@ -54,16 +54,16 @@ The built-in FSMP dashboard works immediately, and you can also connect installe
 ### Ubuntu / Debian (`.deb` Package)
 
 ```bash
-curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.1/fsmp-mail_0.9.1_amd64.deb
-curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.1/SHA256SUMS.txt
+curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/fsmp-mail_0.9.2_amd64.deb
+curl -fLO https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
-sudo apt install ./fsmp-mail_0.9.1_amd64.deb
+sudo apt install ./fsmp-mail_0.9.2_amd64.deb
 fsmp-mail
 ```
 
-*(With `wget`: `wget https://github.com/ilsuocero/fsmp/releases/download/v0.9.1/fsmp-mail_0.9.1_amd64.deb https://github.com/ilsuocero/fsmp/releases/download/v0.9.1/SHA256SUMS.txt`.)*
+*(With `wget`: `wget https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/fsmp-mail_0.9.2_amd64.deb https://github.com/ilsuocero/fsmp/releases/download/v0.9.2/SHA256SUMS.txt`.)*
 
-*(For Windows / macOS builds, download the CI-built bundles from [GitHub Actions / Releases](https://github.com/ilsuocero/fsmp/releases/tag/v0.9.1) or build locally from [`desktop-tauri/`](../desktop-tauri/).)*
+*(For Windows / macOS builds, download the CI-built bundles from [GitHub Actions / Releases](https://github.com/ilsuocero/fsmp/releases/tag/v0.9.2) or build locally from [`desktop-tauri/`](../desktop-tauri/).)*
 
 ### Connect Installed Mail Apps (`127.0.0.1` Loopback)
 

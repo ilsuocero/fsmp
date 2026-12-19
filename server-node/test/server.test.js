@@ -202,9 +202,9 @@ test('FSMP v0.9 Core: Sovereign .fsmp domains, brand guard, 1-Relay-1-CDS, open 
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
   try {
-    // 1. Health exposes v0.9.1 & open-domain catalog returns active local CDS domain
+    // 1. Health exposes v0.9.2 & open-domain catalog returns active local CDS domain
     const h = await (await fetch(`${baseUrl}/health`)).json();
-    assert.equal(h.version, '0.9.1');
+    assert.equal(h.version, '0.9.2');
     assert.ok(h.localCdsDomain?.startsWith('celeste-'));
 
     const domListRes = await fetch(`${baseUrl}/api/v1/cds/domains?mode=open&status=active`);
@@ -1203,7 +1203,7 @@ test('ADR-0002: Strict open vs DNS org separation, multilingual blocklist, /setu
   const urlOpen = `http://127.0.0.1:${srvOpen.server.address().port}`;
   try {
     const h = await (await fetch(`${urlOpen}/health`)).json();
-    assert.equal(h.version, '0.9.1');
+    assert.equal(h.version, '0.9.2');
     assert.equal(h.setupRequired, true);
     const stJson = await (await fetch(`${urlOpen}/api/v1/setup/status`)).json();
     assert.equal(stJson.setupCompleted, false);
