@@ -74,3 +74,9 @@ These 14 self-contained issues translate open roadmap milestones, security harde
 - **Labels:** `help wanted`, `android`
 - **Scope:** `android-app/app/src/main/java/org/fsmp/mail/MainActivity.java`
 - **Description:** Allow users on supported Android devices to require `BiometricPrompt` / device credential gate before unsealing AES-256-GCM wrapped `fsmpd` secrets from `EncryptedSharedPreferences`/Keystore.
+
+### 15. Build iOS / iPadOS App & Local Bridge (`Swift` + Rust `UniFFI` + Secure Enclave Keychain)
+- **Labels:** `help wanted`, `mobile`, `ios`
+- **Scope:** `crates/fsmp-*`, `bins/fsmpd`, new `ios-app/` directory
+- **Description:** Create a native iOS/iPadOS application embedding the Rust FSMP core via `UniFFI` (storing keys/vault secrets in iOS Keychain / Secure Enclave), exposing both the reference demo UI and a local loopback bridge (`127.0.0.1`) or background sync/extension workflow (accounting for iOS background execution limits) so iPhone and iPad users can use FSMP alongside their preferred mail app.
+- **Acceptance Criteria:** Cross-language `tests/vectors/fsmp-v0.9-vectors.json` parity verified on `aarch64-apple-ios`, Keychain-backed secret storage (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), onboarding via open-domain catalog, `.fsmp-vault` backup/restore, and end-to-end encrypted send/receive against a `v0.9.0` relay.

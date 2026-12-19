@@ -6,8 +6,9 @@ This roadmap separates what is **shipped today (`v0.9.0`)** from staged engineer
 
 ## Milestone 1 — `v0.9.0` Baseline *(Shipped)*
 
-- Universal `.fsmp` domains (`<base>-<tag4>.fsmp` sovereign + `<fqdn>.fsmp` DNS-anchored) replacing pre-launch `p:`/`o:` syntax ([ADR-0001](docs/adr/0001-cryptographic-domains-and-fsmp-addressing.md), [RFC-0001](docs/rfcs/0001-addressing-and-pow-ledger.md)).
-- Split-plane CDS (`1-Relay-1-CDS`, `probation -> active -> frozen / tombstoned`), 3,099 reserved brand skeletons, `/24` HRW mirrors, per-domain RFC 6962 Key Transparency (`FSMP-KT-STH-v2`), and non-silent `/api/v1/cds/conflicts`.
+- Universal `.fsmp` domains (`mode=open` `<base>-<tag4>.fsmp` vs. DNS-verified `mode=org` `<fqdn>.fsmp`) replacing pre-launch `p:`/`o:` syntax ([ADR-0001](docs/adr/0001-cryptographic-domains-and-fsmp-addressing.md), [ADR-0002](docs/adr/0002-strict-open-vs-dns-org-domains-and-mandatory-cds-setup.md), [RFC-0001](docs/rfcs/0001-addressing-and-pow-ledger.md)).
+- Split-plane CDS (`1-Relay-1-CDS`, `probation -> active -> frozen / tombstoned`), **3,641 multilingual reserved skeletons** (35+ languages), First-Install `/setup` wizard & `npm run setup`, `/24` HRW mirrors, per-domain RFC 6962 Key Transparency (`FSMP-KT-STH-v2`), anti-phishing sender class badges (`X-FSMP-Sender-Class`), and non-silent `/api/v1/cds/conflicts`.
+- Official RSA-4096 signed `FSMP-Mail-v0.9.0.apk` (published certificate SHA-256) and `fsmp-mail_0.9.0_amd64.deb` released on GitHub Releases.
 - `4096 B` `FSMP02` frames, IETF `X-Wing` (`ML-KEM-768 + X25519`), PQXDH one-time prekeys, `SignedNonRepudiable` + `2-DH DeniableConfidential`, `PADMÉ` `256 KiB` blobs, Causal Merkle-DAG CRDT, `cert2:`/`invite2:`/`org-revoke`, `Argon2id` vaults, unified `3-of-5` Shamir recovery, and loopback `IMAP`/`SMTP` bridge.
 - Cross-language canonical test vectors ([tests/vectors/fsmp-v0.9-vectors.json](tests/vectors/fsmp-v0.9-vectors.json)), 4 `cargo-fuzz` harness targets, and 4-container Docker E2E verification lab.
 
@@ -20,6 +21,8 @@ This roadmap separates what is **shipped today (`v0.9.0`)** from staged engineer
 - **Resilient Directory Bootstrap:** Signed multi-seed HTTPS/DNS-over-HTTPS bootstrap lists and stale-mirror failover hardening.
 - **F-Droid Inclusion & Offline Signed Releases:** Reproducible F-Droid packaging ([android-app/fdroid/org.fsmp.mail.yml](android-app/fdroid/org.fsmp.mail.yml)) and published maintainer release signing fingerprints.
 - **Thunderbird Autoconfig & Desktop UX:** Loopback `/autoconfig/mail/config-v1.1.xml` helper and packaged hardware keychain integration.
+- **To-Do — iOS / iPadOS App & Local Bridge:** Native iOS/iPadOS application embedding the Rust `fsmpd` core (`Swift` + `UniFFI` + iOS Keychain / Secure Enclave) providing both the reference demo UI and local loopback bridge support for iPhone and iPad users.
+- **To-Do — Native Integration in Third-Party Email Clients:** Provide clean SDK/FFI bindings (`fsmp-ffi`) and collaborate with upstream mail client communities so established apps worldwide can integrate FSMP natively (removing the need for a separate local IMAP/SMTP bridge).
 
 ---
 
@@ -43,4 +46,3 @@ This roadmap separates what is **shipped today (`v0.9.0`)** from staged engineer
 
 - **Rich-Text Draft CRDT (`Loro / Peritext`):** Conflict-free concurrent rich-text draft editing across devices.
 - **Opt-In Federated Legacy SMTP / DKIM Gateway:** Bridge nodes allowing domains that choose external legacy email interoperability (`SPF + DKIM + DMARC + DANE/MTA-STS` outbound, sanitized inbound into `FSMP02` with clear trust-downgrade warnings).
-- **iOS Client & Native MUA Upstream Plugins:** Native Swift FFI client and plugins/patches for Thunderbird / K-9 Mail replacing the local loopback bridge where possible.

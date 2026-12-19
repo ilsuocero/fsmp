@@ -41,6 +41,12 @@ Think of an FSMP **Blind Transport Relay** like a wall of locked anonymous post-
 
 ## 3. Quick Installation
 
+> [!IMPORTANT]
+> **Reference Client UI vs. Your Existing Email App (Why You Still Need the Local Bridge)**
+> - The mail interface built into the FSMP **Android** and **Desktop** apps is provided strictly as a **reference / demonstration client** — it is **not** intended to replace mature email apps you already know and love.
+> - Because the FSMP protocol specification is `CC0-1.0` Public Domain, we **eagerly look forward to native FSMP integration directly inside email clients worldwide** (Thunderbird, K-9 Mail, Apple Mail, FairEmail, Outlook, and others).
+> - **Until a client integrates FSMP natively**, using FSMP inside any traditional email app via local IMAP/SMTP (`127.0.0.1:1143` / `127.0.0.1:1025`) **still requires installing and running the FSMP App / Local Bridge (`fsmpd`) on that same desktop, smartphone, or tablet** — even if you never open the built-in FSMP mail UI. The local bridge performs all post-quantum `X-Wing` encryption/decryption, Key Transparency checks, and CRDT sync directly on your device.
+
 Full step-by-step details live in **[docs/INSTALL.md](docs/INSTALL.md)**. Pick the profile that fits you:
 
 ### 📱 1. Android App (Consumer)
@@ -53,7 +59,7 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 ```
 *(Or with `wget`: `wget https://github.com/ilsuocero/fsmp/releases/download/v0.9.0/FSMP-Mail-v0.9.0.apk https://github.com/ilsuocero/fsmp/releases/download/v0.9.0/SHA256SUMS.txt`.)*
 
-Open the app, point it to a public community relay URL (or your home LAN relay), and create your `.fsmp` mailbox (or tap **Pick Random Domain**).
+Open the app, point it to a public community relay URL (or your home LAN relay), and create your `.fsmp` mailbox (or tap **Pick Random Domain**). *(**iOS / iPadOS App & Local Bridge:** on our [To-Do / Roadmap](ROADMAP.md) — contributors welcome!)*
 
 ### 💻 2. Desktop App & Your Favorite Mail Apps (Nerd-Consumer)
 Install the Desktop app on Ubuntu/Debian (Windows/macOS bundles are built by CI on release tags):
@@ -125,6 +131,7 @@ Every feature listed in our architecture and [Threat Model](docs/SECURITY_AND_TH
 | `Argon2id` `.fsmpid`/`.fsmp-vault`/`.fsmp-org` + unified `3-of-5` `.fsmp-share` recovery + Android Keystore wrapping | **Implemented** | [crates/fsmp-recovery](crates/fsmp-recovery/src/lib.rs), [MainActivity.java](android-app/app/src/main/java/org/fsmp/mail/MainActivity.java) |
 | Cross-language Rust ↔ JS canonical test vectors & 4 `cargo-fuzz` harness targets | **Implemented** | [tests/vectors/fsmp-v0.9-vectors.json](tests/vectors/fsmp-v0.9-vectors.json), [fuzz/](fuzz/Cargo.toml) |
 | Android APK signing with offline release key & F-Droid reproducible metadata | **Implemented / Partial** | Signed `FSMP-Mail-v0.9.0.apk` (RSA-4096, v2+v3) & published cert SHA-256 (`82dbe880...5bdab968`) below; upstream F-Droid inclusion pending release tag submission ([android-app/fdroid/](android-app/fdroid/org.fsmp.mail.yml)) |
+| iOS / iPadOS App & Local Bridge + Native Upstream MUA Plugins (Thunderbird / K-9 / etc.) | **To-Do / Roadmap** | Planned in [ROADMAP.md](ROADMAP.md) & [docs/CONTRIBUTOR_ISSUES_BACKLOG.md](docs/CONTRIBUTOR_ISSUES_BACKLOG.md) |
 | External independent KT witness cosigning (Sigsum-style) | **Future Roadmap** | Relays & clients cross-check HRW mirrors today; independent witness cosigning planned in M2 |
 | Hybrid `Ed25519 + ML-DSA-65` signatures & `FROST` threshold `K_domain` signing | **Future Roadmap** | Signatures currently use classical strict `Ed25519`; see [ROADMAP.md](ROADMAP.md) |
 | Multi-hop `Sphinx / Nym` mixnet routing, `OpenMLS` groups, `libp2p` DHT, `Loro/Peritext`, external SMTP/DKIM bridge | **Future Roadmap** | Explicit non-goals for `v0.9.0`; documented in [ROADMAP.md](ROADMAP.md) & RFCs |

@@ -9,6 +9,10 @@ Choose the section that matches your role:
 
 > **⚠️ Experimental Alpha Notice:** FSMP `v0.9.0` has not yet undergone an independent cryptographic security audit. Do not use it for high-risk, legal, medical, or life-safety communications.
 
+> **ℹ️ Reference Client UI vs. Local Bridge Requirement:**  
+> The mail UI included in the FSMP **Android** and **Desktop** apps is strictly a **demonstration / reference client** — it is **not** meant to replace established email clients (`Thunderbird`, `K-9 Mail`, `Apple Mail`, `Outlook`, `Gmail App`, etc.). We **eagerly welcome native FSMP integration directly inside email clients worldwide** (the protocol spec is `CC0-1.0` Public Domain).  
+> Until your email app speaks FSMP natively, reading and sending `.fsmp` mail inside a traditional client via local IMAP/SMTP (`127.0.0.1:1143` / `127.0.0.1:1025`) **still requires installing and running the FSMP App / Local Bridge (`fsmpd`) on that same desktop, smartphone, or tablet** — even if you never use the built-in FSMP client UI. *(An **iOS / iPadOS app & local bridge** is tracked on our [To-Do / Roadmap](../ROADMAP.md).)*
+
 ---
 
 ## 1. Android App (Consumer)
