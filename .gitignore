@@ -13,6 +13,8 @@ desktop-tauri/src-tauri/Cargo.lock
 dist/*.deb
 dist/*.AppImage
 dist/fsmp-mail-desktop*
+/fsmp-mail_*.deb
+/SHA256SUMS.txt
 
 # Node.js
 node_modules/

@@ -1,0 +1,72 @@
+services:
+  directory:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["fsmp-directory"]
+    environment:
+      FSMP_BIND_ADDR: "0.0.0.0:8101"
+      FSMP_DOMAIN: "${FSMP_DOMAIN:-staging.example.org}"
+      FSMP_POLICY: "${FSMP_POLICY:-org_only}"
+      FSMP_DATA_DIR: "/data"
+    volumes:
+      - dir_data:/data
+    ports:
+      - "127.0.0.1:8101:8101"
+
+  witness-1:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["fsmp-witness"]
+    environment:
+      FSMP_BIND_ADDR: "0.0.0.0:8102"
+      FSMP_DATA_DIR: "/data"
+    volumes:
+      - w1_data:/data
+    ports:
+      - "127.0.0.1:8102:8102"
+
+  witness-2:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["fsmp-witness"]
+    environment:
+      FSMP_BIND_ADDR: "0.0.0.0:8102"
+      FSMP_DATA_DIR: "/data"
+    volumes:
+      - w2_data:/data
+    ports:
+      - "127.0.0.1:8105:8102"
+
+  dropbox:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["fsmp-dropbox"]
+    environment:
+      FSMP_BIND_ADDR: "0.0.0.0:8103"
+      FSMP_DATA_DIR: "/data"
+      FSMP_IP_HMAC_SECRET: "${FSMP_IP_HMAC_SECRET:-}"
+    volumes:
+      - dbx_data:/data
+    ports:
+      - "127.0.0.1:8103:8103"
+
+  ohttp:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["fsmp-ohttp"]
+    environment:
+      FSMP_BIND_ADDR: "0.0.0.0:8104"
+      FSMP_OHTTP_ALLOW_LOCAL: "${FSMP_OHTTP_ALLOW_LOCAL:-0}"
+    ports:
+      - "127.0.0.1:8104:8104"
+
+volumes:
+  dir_data:
+  w1_data:
+  w2_data:
+  dbx_data:

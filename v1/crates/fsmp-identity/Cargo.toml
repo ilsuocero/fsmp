@@ -1,0 +1,18 @@
+[package]
+name = "fsmp-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+blake3.workspace = true
+ciborium.workspace = true
+data-encoding.workspace = true
+fsmp-crypto = { path = "../fsmp-crypto" }
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

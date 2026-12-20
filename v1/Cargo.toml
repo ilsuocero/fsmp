@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fsmp-crypto",
+    "crates/fsmp-kt",
+    "crates/fsmp-identity",
+    "crates/fsmp-envelope",
+    "crates/fsmp-vault",
+    "crates/fsmp-transport",
+    "crates/fsmp-tests",
+    "bins/fsmp-directory",
+    "bins/fsmp-witness",
+    "bins/fsmp-dropbox",
+    "bins/fsmp-ohttp",
+    "bins/fsmp-admin",
+    "bins/fsmp-bridge",
+]
+
+[workspace.package]
+version = "0.10.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+argon2 = "0.5"
+async-trait = "0.1"
+axum = "0.7"
+base64 = "0.22"
+blake3 = "1.5"
+chacha20poly1305 = "0.10"
+ciborium = "0.2"
+clap = { version = "4.5", features = ["derive", "env"] }
+curve25519-dalek = { version = "4.1", features = ["rand_core"] }
+data-encoding = "2.6"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+fips203 = "0.4"
+hex = "0.4"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha3 = "0.10"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize = { version = "1.8", features = ["derive"] }
