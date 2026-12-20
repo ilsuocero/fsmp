@@ -227,9 +227,9 @@ pub(crate) fn spawn_primary_imap_smtp(
                         text_html: parsed.text_html,
                         attachments: Vec::new(),
                         blind_pass: None,
-                        pow_m_kib: 16_384,
-                        pow_t_cost: 2,
-                        pow_bits: 10,
+                        pow_m_kib: fsmp_crypto::DEFAULT_POW_M_KIB,
+                        pow_t_cost: fsmp_crypto::DEFAULT_POW_T_COST,
+                        pow_bits: fsmp_crypto::DEFAULT_POW_BITS,
                     };
                     let rt_send = rt_conn.clone();
                     let prof_send = prof.clone();

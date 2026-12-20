@@ -33,7 +33,7 @@ pub use padme::{
 };
 pub use pow::{
     issue_blind_pass, solve_pow, verify_blind_pass, verify_pow, BlindPassToken, PowProof,
-    MIN_POW_BITS,
+    DEFAULT_POW_BITS, DEFAULT_POW_M_KIB, DEFAULT_POW_T_COST, MIN_POW_BITS,
 };
 pub use sign::{Ed25519Keypair, Ed25519PublicKey, Ed25519Signature, SIG_SIZE};
 pub use vss::{reconstruct_secret_32, split_secret_32, verify_share, GuardianShare, VssCommitment};

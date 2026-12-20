@@ -22,8 +22,10 @@ use crate::{
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 const APP_JS: &str = include_str!("../ui/app.js");
+const MAIL_JS: &str = include_str!("../ui/mail.js");
 const COMPOSE_JS: &str = include_str!("../ui/compose.js");
 const PAIRING_JS: &str = include_str!("../ui/pairing.js");
+const ADMIN_JS: &str = include_str!("../ui/admin.js");
 
 pub struct AppDaemonConfig {
     pub data_dir: PathBuf,
@@ -83,8 +85,10 @@ pub fn build_app_router(rt: AppRuntime) -> Router {
         .route("/", get(serve_index))
         .route("/style.css", get(serve_css))
         .route("/app.js", get(|| serve_js_body(APP_JS)))
+        .route("/mail.js", get(|| serve_js_body(MAIL_JS)))
         .route("/compose.js", get(|| serve_js_body(COMPOSE_JS)))
         .route("/pairing.js", get(|| serve_js_body(PAIRING_JS)))
+        .route("/admin.js", get(|| serve_js_body(ADMIN_JS)))
         .route("/health", get(ui_api::health))
         .route("/api/status", get(ui_api::get_status))
         .route("/api/accounts/open", post(ui_api::create_open_account))
@@ -101,6 +105,8 @@ pub fn build_app_router(rt: AppRuntime) -> Router {
         .route("/api/messages/send", post(ui_api_mail::send_message_api))
         .route("/api/messages/poll", post(ui_api_mail::trigger_poll))
         .route("/api/messages/read", post(ui_api_mail::mark_read))
+        .route("/api/messages/move", post(ui_api_mail::move_message))
+        .route("/api/messages/retry", post(ui_api_mail::retry_message))
         .route("/api/messages/delete", post(ui_api_mail::delete_message))
         .route(
             "/api/messages/attachments/stage",

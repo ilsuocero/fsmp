@@ -8,6 +8,7 @@ pub mod engine;
 pub mod imap;
 pub mod imap_server;
 pub mod outbound;
+pub mod outbox;
 pub mod pairing_crypto;
 pub mod poller;
 pub mod serve;

@@ -425,9 +425,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 allow_local,
                 strict_dnssec,
                 doh_endpoints,
-                pow_m_kib: 16_384,
-                pow_t_cost: 2,
-                pow_bits: 10,
+                pow_m_kib: fsmp_crypto::DEFAULT_POW_M_KIB,
+                pow_t_cost: fsmp_crypto::DEFAULT_POW_T_COST,
+                pow_bits: fsmp_crypto::DEFAULT_POW_BITS,
             })
             .await?;
         }

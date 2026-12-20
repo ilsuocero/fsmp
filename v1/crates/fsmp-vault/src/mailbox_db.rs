@@ -289,6 +289,30 @@ impl MailboxDb {
         Ok(changed > 0)
     }
 
+    pub fn update_message_status(
+        &self,
+        uid: i64,
+        folder: &str,
+        trust_status: SenderTrustStatus,
+        attachments: Option<Vec<StoredAttachment>>,
+    ) -> Result<bool, VaultError> {
+        let Some((mut msg, _)) = self.get_message_by_uid(uid)? else {
+            return Ok(false);
+        };
+        msg.folder = folder.to_string();
+        msg.trust_status = trust_status;
+        if let Some(atts) = attachments {
+            msg.attachments = atts;
+        }
+        let pt = cbor_encode(&msg)?;
+        let (nonce, ct) = self.encrypt_row(&msg.msg_id, &pt)?;
+        let changed = self.conn.execute(
+            "UPDATE messages SET folder = ?1, nonce = ?2, ciphertext = ?3 WHERE imap_uid = ?4",
+            params![folder, nonce, ct, uid],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn count_folder(&self, folder: &str) -> Result<i64, VaultError> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM messages WHERE folder = ?1",

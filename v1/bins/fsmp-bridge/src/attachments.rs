@@ -30,7 +30,7 @@ pub struct OverflowManifest {
     pub attachments: Vec<AttachmentRef>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundAttachment {
     pub filename: String,
     pub mime_type: String,

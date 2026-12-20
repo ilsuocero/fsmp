@@ -53,12 +53,17 @@ pub(crate) fn check_rate_limit(
     Ok(())
 }
 
-pub async fn health() -> Json<serde_json::Value> {
+pub async fn health(State(st): State<DropboxState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
         "service": "fsmp-dropbox",
         "version": env!("CARGO_PKG_VERSION"),
-        "uniform_ttl_s": UNIFORM_FRAME_TTL_S
+        "uniform_ttl_s": UNIFORM_FRAME_TTL_S,
+        "pow": {
+            "m_cost_kib": st.config.min_pow_m_kib,
+            "t_cost": st.config.min_pow_t_cost,
+            "difficulty_bits": st.config.min_pow_bits
+        }
     }))
 }
 

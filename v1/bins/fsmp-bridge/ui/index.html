@@ -7,389 +7,400 @@
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <div class="shell">
-    <aside class="sidebar">
+  <header class="app-header">
+    <div class="hdr-top">
       <div class="brand">
         <div class="logo">F</div>
         <div>
-          <div class="brand-name">FSMP Mail</div>
-          <div class="brand-ver" id="verLabel">v0.10.0 • PQ</div>
+          <div class="brand-name">FSMP Mail <span id="verLabel" class="pill accent">v0.10.0</span></div>
+          <div class="hdr-sub" id="hdrIdentity">Post-Quantum Sovereign Multi-Mailbox Client</div>
+        </div>
+      </div>
+      <span id="statusPill" class="pill warn">INITIALIZING</span>
+    </div>
+    <div class="hdr-pills">
+      <span class="pill ok">X-Wing PQXDH</span>
+      <span class="pill ok">.fsmp.alt</span>
+      <span class="pill accent">OHTTP L2</span>
+    </div>
+  </header>
+
+  <div id="toast" class="banner">Ready.</div>
+
+  <main class="app-main">
+    <!-- TAB 1: MAIL (Unified Mailboxes + 2-Pane Split View) -->
+    <section id="view-mail" class="view">
+      <div class="card toolbar-card">
+        <div class="toolbar-row">
+          <div id="mailboxChips" class="chip-bar"></div>
+          <div class="row-gap toolbar-actions">
+            <button class="btn btn-ok btn-sm" id="btnCompose" type="button">+ Compose</button>
+            <button class="btn btn-ghost btn-sm" id="btnRefresh" type="button">↻ Sync</button>
+          </div>
+        </div>
+        <div class="toolbar-row folder-bar">
+          <div id="folderChips" class="chip-bar"></div>
+          <input id="mailSearch" class="input search-input" type="search" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="Search subject, sender, body..." />
         </div>
       </div>
 
-      <label class="side-label">Active account</label>
-      <select id="accountSelect" class="select"></select>
-      <button class="btn btn-primary btn-block" id="btnCompose">+ Compose</button>
-
-      <nav class="nav">
-        <button class="nav-item active" data-view="inbox">📥 Inbox <span class="badge" id="unreadBadge">0</span></button>
-        <button class="nav-item" data-view="sent">📤 Sent</button>
-        <button class="nav-item" data-view="contacts">🔑 QR Contacts &amp; Pins</button>
-        <button class="nav-item" data-view="accounts">➕ Accounts &amp; Setup</button>
-        <button class="nav-item" data-view="backup">🛟 Backup &amp; Recovery</button>
-        <button class="nav-item" data-view="bridge">🔌 Thunderbird Bridge</button>
-        <button class="nav-item desktop-only" data-view="admin">🏢 Domain Admin (Org)</button>
-      </nav>
-    </aside>
-
-    <main class="main">
-      <header class="topbar">
-        <h1 id="viewTitle">Inbox</h1>
-        <div class="topbar-actions">
-          <button class="btn btn-ghost" id="btnRefresh">↻ Refresh</button>
+      <!-- Collapsible Compose Card -->
+      <div id="composeCard" class="card hidden">
+        <div class="row-between">
+          <h3>New Encrypted Message</h3>
+          <button class="btn btn-ghost btn-sm" id="btnCancelCompose" type="button">Close</button>
         </div>
-      </header>
-      <div id="toast" class="toast hidden"></div>
-
-      <!-- Inbox / Sent View -->
-      <section id="view-messages" class="view">
-        <div id="msgList" class="msg-list"></div>
-        <div id="msgReader" class="card reader hidden">
-          <div class="row-gap" style="margin-bottom:8px">
-            <button class="btn btn-ghost btn-sm" id="btnCloseReader">← Back</button>
-            <button class="btn btn-primary btn-sm" id="btnReplyMsg">↩ Reply</button>
-            <button class="btn btn-ghost btn-sm" id="btnReplyAllMsg">↩ Reply All</button>
-            <button class="btn btn-ghost btn-sm" id="btnForwardMsg">↪ Forward</button>
-            <button class="btn btn-danger btn-sm" id="btnDeleteMsg">🗑 Delete</button>
-          </div>
-          <h2 id="rdSubject"></h2>
-          <div class="rd-meta">
-            <div><strong>From:</strong> <span id="rdFrom"></span></div>
-            <div><strong>To:</strong> <span id="rdTo"></span></div>
-            <div id="rdTrustWrap"></div>
-          </div>
-          <pre id="rdBody" class="rd-body"></pre>
-          <div id="rdAttachments" class="att-list hidden"></div>
+        <label>From mailbox</label>
+        <select id="cmpFrom" class="select"></select>
+        <label>To (comma-separated <code>.fsmp.alt</code> addresses)</label>
+        <input id="cmpTo" class="input" type="email" inputmode="email" multiple autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="john.doe@acme.com.fsmp.alt" />
+        <div id="cmpContactChips" class="chip-bar" style="margin-top:6px"></div>
+        <label>CC (optional)</label>
+        <input id="cmpCc" class="input" type="email" inputmode="email" multiple autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="" />
+        <label>Subject</label>
+        <input id="cmpSubject" class="input" type="text" placeholder="Message subject" />
+        <label>Message</label>
+        <textarea id="cmpBody" class="textarea" rows="7" placeholder="Write your post-quantum encrypted message..."></textarea>
+        <label>Attachments (PADMÉ chunks — <span id="cmpAttQuota">0 B / 25.00 MB max</span>)</label>
+        <input id="cmpAttFiles" class="input" type="file" multiple />
+        <div id="cmpAttList" class="share-chips" style="margin-top:8px"></div>
+        <div class="row-end" style="margin-top:10px">
+          <button class="btn btn-primary" id="btnSendMail" type="button">🔒 Encrypt &amp; Queue Send</button>
         </div>
-      </section>
+      </div>
 
-      <!-- Compose View -->
-      <section id="view-compose" class="view hidden">
-        <div class="card">
-          <label>From</label>
-          <input id="cmpFrom" class="input" readonly />
-          <label>To (comma-separated <code>.fsmp.alt</code> addresses)</label>
-          <input id="cmpTo" class="input" placeholder="john.doe@acme.com.fsmp.alt" />
-          <label>CC (optional)</label>
-          <input id="cmpCc" class="input" placeholder="" />
-          <label>Subject</label>
-          <input id="cmpSubject" class="input" placeholder="Message subject" />
-          <label>Message</label>
-          <textarea id="cmpBody" class="textarea" rows="9" placeholder="Write your post-quantum encrypted message..."></textarea>
-          <label>Attachments (encrypted PADMÉ chunks — <span id="cmpAttQuota">0 B / 25.00 MB max</span>)</label>
-          <input id="cmpAttFiles" class="input" type="file" multiple />
-          <div id="cmpAttList" class="share-chips" style="margin-top:8px"></div>
-          <div class="row-end">
-            <button class="btn btn-primary" id="btnSendMail">🔒 Encrypt &amp; Send</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Contacts QR & Pinned Domains -->
-      <section id="view-contacts" class="view hidden">
-        <div class="card">
-          <h3>Import QR Contact (<code>.key.fsmp.alt</code>)</h3>
-          <textarea id="impCardUri" class="textarea" rows="3" placeholder="fsmp1://card/..."></textarea>
-          <button class="btn btn-primary" id="btnImportCard">Import &amp; Verify</button>
-        </div>
-        <div class="card">
-          <h3>Pinned Contacts</h3>
-          <div id="contactsList" class="kv-list"></div>
-        </div>
-        <div class="card">
-          <h3>Anchored Domains (DNSSEC vs TOFU)</h3>
-          <div id="pinsList" class="kv-list"></div>
-        </div>
-      </section>
-
-      <!-- Accounts Onboarding View -->
-      <section id="view-accounts" class="view hidden">
-        <div class="grid-3">
-          <div class="card">
-            <h3>🌐 Public Mailbox</h3>
-            <p class="muted">Create an address on an open community provider (e.g. <code>fsmpmail.me</code>).</p>
-            <label>Username</label>
-            <input id="openLocal" class="input" placeholder="john.doe" />
-            <label>Provider Domain</label>
-            <select id="openDomainSel" class="select">
-              <option value="fsmpmail.me">fsmpmail.me (FSMP Community)</option>
-              <option value="__custom__">Custom domain...</option>
-            </select>
-            <input id="openDomainCustom" class="input hidden" style="margin-top:6px" placeholder="mail.example.org" />
-            <label>OHTTP Privacy Relay</label>
-            <select id="openOhttpSel" class="select">
-              <option value="https://ohttp.fsmpmail.me">https://ohttp.fsmpmail.me (FSMP Community Relay)</option>
-              <option value="__custom__">Custom OHTTP Relay URL...</option>
-            </select>
-            <input id="openOhttpCustom" class="input hidden" style="margin-top:6px" placeholder="https://ohttp.example.org" />
-            <button class="btn btn-primary btn-block" id="btnCreateOpen">Create Public Mailbox</button>
-          </div>
-
-          <div class="card">
-            <h3>🏢 Organization Invite (Org)</h3>
-            <p class="muted">Activate an organization mailbox using a one-time invite from your admin. Keys are generated strictly on this device.</p>
-            <label>Invite Code / URI</label>
-            <textarea id="inviteUri" class="textarea" rows="4" placeholder="fsmp1://invite/..."></textarea>
-            <button class="btn btn-primary btn-block" id="btnActivateInvite">Activate Org Mailbox</button>
-          </div>
-
-          <div class="card">
-            <h3>🔒 Key-Only / QR (Zero-DNS)</h3>
-            <p class="muted">Sovereign 128-bit <code>.key.fsmp.alt</code> identity with no directory server.</p>
-            <label>Local name</label>
-            <input id="scLocal" class="input" placeholder="john.doe" />
-            <label>Hint (optional)</label>
-            <input id="scHint" class="input" placeholder="personal" />
-            <label>Blind Dropbox (HTTPS)</label>
-            <select id="scDbxSel" class="select">
-              <option value="https://dbx.fsmpmail.me">https://dbx.fsmpmail.me</option>
-              <option value="__custom__">Custom URL...</option>
-            </select>
-            <input id="scDbxCustom" class="input hidden" style="margin-top:6px" placeholder="https://dbx.example.org" />
-            <label>OHTTP Relay (HTTPS)</label>
-            <select id="scOhttpSel" class="select">
-              <option value="https://ohttp.fsmpmail.me">https://ohttp.fsmpmail.me</option>
-              <option value="__custom__">Custom URL...</option>
-            </select>
-            <input id="scOhttpCustom" class="input hidden" style="margin-top:6px" placeholder="https://ohttp.example.org" />
-            <button class="btn btn-primary btn-block" id="btnCreateSelfCert">Generate QR Identity</button>
-          </div>
-        </div>
-
-        <!-- Bidirectional Link Existing Account Card -->
-        <div class="card">
-          <h3>🔗 Link Existing Account</h3>
-
-          <!-- Desktop Mode: Desktop ALWAYS emits QR -->
-          <div class="desktop-only">
-            <p class="muted"><strong>Receive an account from your Phone:</strong> Desktop always displays the QR code. On your phone, open the account row → <em>Link Desktop (Scan QR)</em>, scan this QR and enter the 6-digit PIN.</p>
-            <div class="grid-2">
-              <div>
-                <label>Blind Dropbox (HTTPS)</label>
-                <select id="rxDbxSel" class="select">
-                  <option value="https://dbx.fsmpmail.me">https://dbx.fsmpmail.me</option>
-                  <option value="__custom__">Custom URL...</option>
-                </select>
-                <input id="rxDbxCustom" class="input hidden" style="margin-top:6px" placeholder="https://dbx.example.org" />
-              </div>
-              <div>
-                <label>OHTTP Relay (HTTPS)</label>
-                <select id="rxOhttpSel" class="select">
-                  <option value="https://ohttp.fsmpmail.me">https://ohttp.fsmpmail.me</option>
-                  <option value="__custom__">Custom URL...</option>
-                </select>
-                <input id="rxOhttpCustom" class="input hidden" style="margin-top:6px" placeholder="https://ohttp.example.org" />
-              </div>
+      <!-- 2-Pane Split Layout -->
+      <div id="mailLayout" class="mail-layout">
+        <div id="msgList" class="card list-card"></div>
+        <div id="msgReader" class="card reader-card">
+          <div id="rdPlaceholder" class="muted empty-reader">Select a message to inspect its verified post-quantum signature, headers, and contents.</div>
+          <div id="rdContent" class="hidden">
+            <div class="row-gap reader-actions">
+              <button class="btn btn-ghost btn-sm mobile-back" id="btnCloseReader" type="button">← Back</button>
+              <button class="btn btn-primary btn-sm" id="btnReplyMsg" type="button">↩ Reply</button>
+              <button class="btn btn-ghost btn-sm" id="btnReplyAllMsg" type="button">↩ All</button>
+              <button class="btn btn-ghost btn-sm" id="btnForwardMsg" type="button">↪ Forward</button>
+              <button class="btn btn-ghost btn-sm" id="btnToggleReadMsg" type="button">Mark Unread</button>
+              <button class="btn btn-ghost btn-sm" id="btnArchiveMsg" type="button">Archive</button>
+              <button class="btn btn-ghost btn-sm" id="btnTrashMsg" type="button">Trash</button>
+              <button class="btn btn-ok btn-sm hidden" id="btnRetryOutboxMsg" type="button">↻ Retry Send</button>
+              <button class="btn btn-danger btn-sm" id="btnDeleteMsg" type="button">🗑 Delete</button>
             </div>
-            <div class="row-gap">
-              <button class="btn btn-primary" id="btnStartReceiveDesktop">Generate Desktop Pairing QR</button>
-              <button class="btn btn-ghost hidden" id="btnCancelReceiveDesktop">Cancel</button>
+            <h2 id="rdSubject" class="rd-subj"></h2>
+            <div class="rd-meta">
+              <div><strong>From:</strong> <code id="rdFrom"></code></div>
+              <div><strong>To:</strong> <code id="rdTo"></code></div>
+              <div class="rd-meta-sub"><span id="rdDate" class="muted"></span> <span id="rdAccount" class="pill accent"></span></div>
+              <div id="rdTrustWrap"></div>
             </div>
-            <div id="rxDesktopOut" class="invite-box hidden">
-              <div class="qr-panel" id="rxDesktopQr"></div>
-              <div class="grow">
-                <div class="pin-label">One-Time 6-Digit PIN</div>
-                <div class="pin-code" id="rxDesktopPin">------</div>
-                <p class="muted" id="rxDesktopStatus">Waiting for phone to scan...</p>
-                <label>Pairing URI (fallback if camera unavailable)</label>
-                <textarea id="rxDesktopUri" class="textarea" rows="3" readonly></textarea>
-                <button class="btn btn-ghost btn-sm" id="btnCopyRxUri">Copy URI</button>
-              </div>
-            </div>
-            <details style="margin-top:12px">
-              <summary class="muted" style="cursor:pointer">Or import a Desktop Pairing URI (<code>fsmp1://pair-in/...</code>)</summary>
-              <label>Pairing URI</label>
-              <textarea id="deskImpUri" class="textarea" rows="3" placeholder="fsmp1://pair-in/..."></textarea>
-              <label>6-digit PIN</label>
-              <input id="deskImpPin" class="input" maxlength="6" placeholder="123456" />
-              <button class="btn btn-ghost" id="btnDeskImportPairing">Import Account</button>
-            </details>
-          </div>
-
-          <!-- Android / Phone Mode: Scan Desktop QR -->
-          <div class="mobile-only">
-            <p class="muted"><strong>Link an account from your Desktop:</strong> click <em>Link Phone</em> on Desktop to display its QR code, then scan it below and enter the 6-digit PIN.</p>
-            <div class="row-gap">
-              <button class="btn btn-primary" id="btnScanImpQr">📷 Scan Desktop QR</button>
-              <button class="btn btn-ghost hidden" id="btnStopImpQr">Stop Camera</button>
-            </div>
-            <video id="impQrVideo" class="cam-video hidden" playsinline muted></video>
-            <p class="muted hidden" id="impQrStatus"></p>
-            <label>Pairing URI (<code>fsmp1://pair-in/...</code>)</label>
-            <textarea id="impPairUri" class="textarea" rows="3" placeholder="fsmp1://pair-in/..."></textarea>
-            <label>6-digit PIN shown on Desktop</label>
-            <input id="impPairPin" class="input" inputmode="numeric" maxlength="6" placeholder="123456" />
-            <button class="btn btn-primary btn-block" id="btnImportPairing">Link Account</button>
+            <pre id="rdBody" class="rd-body"></pre>
+            <div id="rdAttachments" class="att-list hidden"></div>
           </div>
         </div>
+      </div>
+    </section>
 
-        <!-- Inline Pairing Modal (Export to Phone on Desktop / Scan Desktop QR on Phone) -->
-        <div id="pairModal" class="card hidden" style="border-color:var(--accent)">
-          <div class="row-between">
-            <h3 id="pairModalTitle">Device Pairing</h3>
-            <button class="btn btn-ghost btn-sm" id="btnClosePairModal">✕ Close</button>
-          </div>
-          <div id="pairExportPanel" class="hidden">
-            <p class="muted">On your Phone, open <strong>Accounts &amp; Setup → Link Existing Account</strong>, scan this QR code and enter the 6-digit PIN. Expires in 5 minutes.</p>
-            <div class="invite-box">
-              <div class="qr-panel" id="pairExportQr"></div>
-              <div class="grow">
-                <div class="pin-label">One-Time 6-Digit PIN</div>
-                <div class="pin-code" id="pairExportPin">------</div>
-                <label>Pairing URI (<code>fsmp1://pair-in/...</code>)</label>
-                <textarea id="pairExportUri" class="textarea" rows="3" readonly></textarea>
-                <button class="btn btn-ghost btn-sm" id="btnCopyExportUri">Copy URI</button>
-              </div>
-            </div>
-          </div>
-          <div id="pairFulfillPanel" class="hidden">
-            <p class="muted">On your Desktop, open <strong>Accounts &amp; Setup → Generate Desktop Pairing QR</strong>. Scan that QR code with your Phone below and enter the 6-digit PIN shown on Desktop.</p>
-            <div class="row-gap">
-              <button class="btn btn-primary" id="btnScanFulfillQr">📷 Scan Desktop QR</button>
-              <button class="btn btn-ghost hidden" id="btnStopFulfillQr">Stop Camera</button>
-            </div>
-            <video id="fulfillQrVideo" class="cam-video hidden" playsinline muted></video>
-            <p class="muted hidden" id="fulfillQrStatus"></p>
-            <label>Desktop Pairing URI (<code>fsmp1://pair-desktop/...</code>)</label>
-            <textarea id="fulfillPairUri" class="textarea" rows="3" placeholder="fsmp1://pair-desktop/..."></textarea>
-            <label>6-digit PIN shown on Desktop</label>
-            <input id="fulfillPairPin" class="input" inputmode="numeric" maxlength="6" placeholder="123456" />
-            <button class="btn btn-primary btn-block" id="btnSubmitFulfill">Authorize &amp; Link Desktop</button>
-          </div>
-        </div>
+    <!-- TAB 2: ACCOUNTS, PAIRING & SETUP -->
+    <section id="view-accounts" class="view hidden">
+      <div class="card">
+        <h3>Accounts Configured on This Device</h3>
+        <div id="accountsList"></div>
+      </div>
 
-        <div class="card">
-          <h3>Accounts configured on this device</h3>
-          <div id="accountsList"></div>
-        </div>
-      </section>
-
-      <!-- Sovereign Backup & Recovery View (Desktop + Android) -->
-      <section id="view-backup" class="view hidden">
-        <div class="card">
-          <h3>Export Recovery Backup</h3>
-          <label>Account to back up</label>
-          <select id="bkAccountSelect" class="select"></select>
-          <div class="grid-2" style="margin-top:10px">
-            <div class="subcard">
-              <h4>🔐 Option 1 — Single Password-Protected File (<code>.fsmp-backup</code>)</h4>
-              <p class="muted">Encrypted with Argon2id + XChaCha20-Poly1305. Keep the file and passphrase separately.</p>
-              <label>Backup passphrase (min 8 chars)</label>
-              <input id="bkPw1" class="input" type="password" placeholder="Strong passphrase" />
-              <label>Confirm passphrase</label>
-              <input id="bkPw2" class="input" type="password" placeholder="Repeat passphrase" />
-              <button class="btn btn-primary btn-block" id="btnExportPw">Export Password Backup</button>
-              <div id="bkPwOut" class="hidden" style="margin-top:10px"></div>
-            </div>
-            <div class="subcard">
-              <h4>🧩 Option 2 — 5 Passwordless Files (3-of-5 Feldman VSS)</h4>
-              <p class="muted">Splits a random recovery key into 5 independent <code>.fsmp-share</code> files. Store them in 5 different places: <strong>any 3 of 5</strong> resurrect your account with <strong>zero password</strong>.</p>
-              <button class="btn btn-primary btn-block" id="btnExportShares">Generate 5 Recovery Shares</button>
-              <div id="bkSharesOut" class="hidden" style="margin-top:10px"></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <h3>Restore / Resurrect Account</h3>
+      <div class="card">
+        <h3>🔗 Link Existing Account (Bidirectional Desktop QR)</h3>
+        <div class="desktop-only">
+          <p class="muted"><strong>Receive an account from your Phone:</strong> Desktop always emits the QR code. On your phone, tap <em>Link Desktop (Scan QR)</em>, scan this QR and enter the 6-digit PIN.</p>
           <div class="grid-2">
-            <div class="subcard">
-              <h4>🔐 Restore from Password File (<code>.fsmp-backup</code>)</h4>
-              <label>Select <code>.fsmp-backup</code> file</label>
-              <input id="rsPwFile" class="input" type="file" accept=".fsmp-backup,.json,application/json,text/plain" />
-              <label>Backup passphrase</label>
-              <input id="rsPwPass" class="input" type="password" placeholder="Enter backup passphrase" />
-              <button class="btn btn-primary btn-block" id="btnRestorePw">Restore Account</button>
-            </div>
-            <div class="subcard">
-              <h4>🧩 Restore from 3-of-5 Passwordless Shares (<code>.fsmp-share</code>)</h4>
-              <label>Add <code>.fsmp-share</code> files (pick 3+ at once or one by one)</label>
-              <input id="rsSharesFiles" class="input" type="file" multiple accept=".fsmp-share,.json,application/json,text/plain" />
-              <div id="rsSharesList" class="share-chips" style="margin-top:8px"></div>
-              <div class="row-gap">
-                <button class="btn btn-primary" id="btnRestoreShares">Resurrect Account (3+ Shares)</button>
-                <button class="btn btn-ghost btn-sm" id="btnClearShares">Clear</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Thunderbird Bridge Info -->
-      <section id="view-bridge" class="view hidden">
-        <div class="card">
-          <h3>Thunderbird / K-9 Mail Setup</h3>
-          <p class="muted">Connect using the built-in loopback bridge (the primary account is the first item in your list).</p>
-          <div id="bridgeInfo" class="kv-list"></div>
-        </div>
-      </section>
-
-      <!-- Desktop-Only Org Admin Console -->
-      <section id="view-admin" class="view hidden">
-        <div class="card">
-          <h3>1. Connect an Existing Domain (e.g. <code>acme.com</code>)</h3>
-          <div class="grid-2">
-            <div><label>Domain FQDN</label><input id="admConnFqdn" class="input" placeholder="acme.com" /></div>
-            <div><label>Admin Token</label><input id="admConnTok" class="input" type="password" placeholder="FSMP_ADMIN_TOKEN" /></div>
-          </div>
-          <button class="btn btn-primary" id="btnConnectOrg">Connect Domain</button>
-        </div>
-
-        <div class="card">
-          <h3>2. Users &amp; QR Invites</h3>
-          <label>Managed domain</label>
-          <select id="admOrgSelect" class="select"></select>
-          <div class="row-gap">
-            <button class="btn btn-ghost" id="btnAdmHealth">Check VPS Health</button>
-            <button class="btn btn-ghost" id="btnAdmList">Refresh List</button>
-          </div>
-          <div id="admHealthOut" class="code-box hidden"></div>
-
-          <div class="divider"></div>
-          <div class="grid-2">
-            <div><label>New member address</label><input id="admInvAddr" class="input" placeholder="john.doe@acme.com.fsmp.alt" /></div>
-            <div><label>Expires in (hours)</label><input id="admInvTtl" class="input" type="number" value="24" min="1" max="168" /></div>
-          </div>
-          <button class="btn btn-primary" id="btnCreateInvite">Generate One-Time Invite + QR</button>
-          <div id="admInviteOut" class="hidden invite-box">
-            <div class="qr-panel" id="admInviteQr"></div>
-            <div class="grow">
-              <label>Invite URI to share with the user</label>
-              <textarea id="admInviteUri" class="textarea" rows="4" readonly></textarea>
-              <button class="btn btn-ghost" id="btnCopyInvite">Copy URI</button>
-            </div>
-          </div>
-
-          <div class="divider"></div>
-          <h4>Active / revoked users</h4>
-          <div id="admUsersList"></div>
-          <h4>Issued invites</h4>
-          <div id="admInvitesList"></div>
-        </div>
-
-        <div class="card">
-          <h3>3. New Domain Setup Wizard (Offline — replaces <code>/setup</code>)</h3>
-          <p class="muted">Generates the root <code>K_domain</code> key locally (never online) and prints ready-to-paste DNS records.</p>
-          <div class="grid-2">
-            <div><label>New domain FQDN</label><input id="admNewFqdn" class="input" placeholder="example.org" /></div>
             <div>
-              <label>Policy</label>
-              <select id="admNewPolicy" class="select">
-                <option value="org_only">org_only (invite-only organization)</option>
-                <option value="open_provider">open_provider (open public provider)</option>
+              <label>Blind Dropbox (HTTPS)</label>
+              <select id="rxDbxSel" class="select">
+                <option value="https://dbx.fsmpmail.me">https://dbx.fsmpmail.me</option>
+                <option value="__custom__">Custom URL...</option>
               </select>
+              <input id="rxDbxCustom" class="input hidden" style="margin-top:6px" type="url" inputmode="url" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="https://dbx.example.org" />
             </div>
-            <div><label>Offline vault passphrase (min 8 chars)</label><input id="admNewPass" class="input" type="password" /></div>
-            <div><label>Existing Witness PKs (optional CSV)</label><input id="admNewWitnesses" class="input" placeholder="empty = generate new W1" /></div>
+            <div>
+              <label>OHTTP Relay (HTTPS)</label>
+              <select id="rxOhttpSel" class="select">
+                <option value="https://ohttp.fsmpmail.me">https://ohttp.fsmpmail.me</option>
+                <option value="__custom__">Custom URL...</option>
+              </select>
+              <input id="rxOhttpCustom" class="input hidden" style="margin-top:6px" type="url" inputmode="url" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="https://ohttp.example.org" />
+            </div>
           </div>
-          <button class="btn btn-primary" id="btnInitDomain">Generate Offline Vault + DNS Records</button>
-          <pre id="admInitOut" class="code-box hidden"></pre>
+          <div class="row-gap">
+            <button class="btn btn-primary" id="btnStartReceiveDesktop" type="button">Generate Desktop Pairing QR</button>
+            <button class="btn btn-ghost hidden" id="btnCancelReceiveDesktop" type="button">Cancel</button>
+          </div>
+          <div id="rxDesktopOut" class="invite-box hidden">
+            <div class="qr-panel" id="rxDesktopQr"></div>
+            <div class="grow">
+              <div class="pin-label">One-Time 6-Digit PIN</div>
+              <div class="pin-code" id="rxDesktopPin">------</div>
+              <p class="muted" id="rxDesktopStatus">Waiting for phone to scan...</p>
+              <label>Pairing URI (fallback)</label>
+              <textarea id="rxDesktopUri" class="textarea" rows="3" readonly autocapitalize="none" autocorrect="off" spellcheck="false"></textarea>
+              <button class="btn btn-ghost btn-sm" id="btnCopyRxUri" type="button">Copy URI</button>
+            </div>
+          </div>
+          <details style="margin-top:12px">
+            <summary class="muted" style="cursor:pointer">Or import a Desktop Pairing URI (<code>fsmp1://pair-in/...</code>)</summary>
+            <label>Pairing URI</label>
+            <textarea id="deskImpUri" class="textarea" rows="3" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="fsmp1://pair-in/..."></textarea>
+            <label>6-digit PIN</label>
+            <input id="deskImpPin" class="input" inputmode="numeric" maxlength="6" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="123456" />
+            <button class="btn btn-ghost" id="btnDeskImportPairing" type="button">Import Account</button>
+          </details>
         </div>
-      </section>
-    </main>
-  </div>
+
+        <div class="mobile-only">
+          <p class="muted"><strong>Link an account from your Desktop:</strong> click <em>Link Phone</em> on Desktop, scan its QR below and enter the 6-digit PIN.</p>
+          <div class="row-gap">
+            <button class="btn btn-primary" id="btnScanImpQr" type="button">📷 Scan Desktop QR</button>
+            <button class="btn btn-ghost hidden" id="btnStopImpQr" type="button">Stop Camera</button>
+          </div>
+          <video id="impQrVideo" class="cam-video hidden" playsinline muted></video>
+          <p class="muted hidden" id="impQrStatus"></p>
+          <label>Pairing URI (<code>fsmp1://pair-in/...</code>)</label>
+          <textarea id="impPairUri" class="textarea" rows="3" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="fsmp1://pair-in/..."></textarea>
+          <label>6-digit PIN shown on Desktop</label>
+          <input id="impPairPin" class="input" inputmode="numeric" maxlength="6" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="123456" />
+          <button class="btn btn-primary btn-block" id="btnImportPairing" type="button">Link Account</button>
+        </div>
+      </div>
+
+      <div id="pairModal" class="card hidden" style="border-color:var(--accent)">
+        <div class="row-between">
+          <h3 id="pairModalTitle">Device Pairing</h3>
+          <button class="btn btn-ghost btn-sm" id="btnClosePairModal" type="button">✕ Close</button>
+        </div>
+        <div id="pairExportPanel" class="hidden">
+          <p class="muted">Scan this QR code on your Phone under <strong>Accounts → Link Existing Account</strong> and enter the 6-digit PIN. Expires in 5 minutes.</p>
+          <div class="invite-box">
+            <div class="qr-panel" id="pairExportQr"></div>
+            <div class="grow">
+              <div class="pin-label">One-Time 6-Digit PIN</div>
+              <div class="pin-code" id="pairExportPin">------</div>
+              <label>Pairing URI (<code>fsmp1://pair-in/...</code>)</label>
+              <textarea id="pairExportUri" class="textarea" rows="3" readonly autocapitalize="none" autocorrect="off" spellcheck="false"></textarea>
+              <button class="btn btn-ghost btn-sm" id="btnCopyExportUri" type="button">Copy URI</button>
+            </div>
+          </div>
+        </div>
+        <div id="pairFulfillPanel" class="hidden">
+          <p class="muted">Open <strong>Accounts → Generate Desktop Pairing QR</strong> on Desktop, scan it below and enter the 6-digit PIN.</p>
+          <div class="row-gap">
+            <button class="btn btn-primary" id="btnScanFulfillQr" type="button">📷 Scan Desktop QR</button>
+            <button class="btn btn-ghost hidden" id="btnStopFulfillQr" type="button">Stop Camera</button>
+          </div>
+          <video id="fulfillQrVideo" class="cam-video hidden" playsinline muted></video>
+          <p class="muted hidden" id="fulfillQrStatus"></p>
+          <label>Desktop Pairing URI (<code>fsmp1://pair-desktop/...</code>)</label>
+          <textarea id="fulfillPairUri" class="textarea" rows="3" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="fsmp1://pair-desktop/..."></textarea>
+          <label>6-digit PIN shown on Desktop</label>
+          <input id="fulfillPairPin" class="input" inputmode="numeric" maxlength="6" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="123456" />
+          <button class="btn btn-primary btn-block" id="btnSubmitFulfill" type="button">Authorize &amp; Link Desktop</button>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <h3>🌐 Public Mailbox</h3>
+          <p class="muted">Open community mailbox (e.g. <code>fsmpmail.me</code>).</p>
+          <label>Username</label>
+          <input id="openLocal" class="input" type="text" inputmode="email" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="john.doe" />
+          <label>Provider Domain</label>
+          <select id="openDomainSel" class="select">
+            <option value="fsmpmail.me">fsmpmail.me (FSMP Community)</option>
+            <option value="__custom__">Custom domain...</option>
+          </select>
+          <input id="openDomainCustom" class="input hidden" style="margin-top:6px" type="text" inputmode="url" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="mail.example.org" />
+          <label>OHTTP Privacy Relay</label>
+          <select id="openOhttpSel" class="select">
+            <option value="https://ohttp.fsmpmail.me">https://ohttp.fsmpmail.me (FSMP Community Relay)</option>
+            <option value="__custom__">Custom OHTTP Relay URL...</option>
+          </select>
+          <input id="openOhttpCustom" class="input hidden" style="margin-top:6px" type="url" inputmode="url" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="https://ohttp.example.org" />
+          <button class="btn btn-primary btn-block" id="btnCreateOpen" type="button">Create Public Mailbox</button>
+        </div>
+
+        <div class="card">
+          <h3>🏢 Organization Invite</h3>
+          <p class="muted">Activate a managed mailbox with a one-time invite URI.</p>
+          <label>Invite Code / URI</label>
+          <textarea id="inviteUri" class="textarea" rows="4" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="fsmp1://invite/..."></textarea>
+          <button class="btn btn-primary btn-block" id="btnActivateInvite" type="button">Activate Org Mailbox</button>
+        </div>
+
+        <div class="card">
+          <h3>🔒 Key-Only / QR (Zero-DNS)</h3>
+          <p class="muted">Self-certifying <code>.key.fsmp.alt</code> identity with no directory server.</p>
+          <label>Local name</label>
+          <input id="scLocal" class="input" type="text" inputmode="email" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="john.doe" />
+          <label>Hint (optional)</label>
+          <input id="scHint" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="personal" />
+          <label>Blind Dropbox (HTTPS)</label>
+          <select id="scDbxSel" class="select">
+            <option value="https://dbx.fsmpmail.me">https://dbx.fsmpmail.me</option>
+            <option value="__custom__">Custom URL...</option>
+          </select>
+          <input id="scDbxCustom" class="input hidden" style="margin-top:6px" type="url" inputmode="url" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="https://dbx.example.org" />
+          <label>OHTTP Relay (HTTPS)</label>
+          <select id="scOhttpSel" class="select">
+            <option value="https://ohttp.fsmpmail.me">https://ohttp.fsmpmail.me</option>
+            <option value="__custom__">Custom URL...</option>
+          </select>
+          <input id="scOhttpCustom" class="input hidden" style="margin-top:6px" type="url" inputmode="url" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="https://ohttp.example.org" />
+          <button class="btn btn-primary btn-block" id="btnCreateSelfCert" type="button">Generate QR Identity</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: BACKUP & RECOVERY -->
+    <section id="view-backup" class="view hidden">
+      <div class="card">
+        <h3>Export Recovery Backup</h3>
+        <label>Account to back up</label>
+        <select id="bkAccountSelect" class="select"></select>
+        <div class="grid-2" style="margin-top:10px">
+          <div class="subcard">
+            <h4>🔐 Option 1 — Password File (<code>.fsmp-backup</code>)</h4>
+            <p class="muted">Argon2id + XChaCha20-Poly1305 encrypted backup file.</p>
+            <label>Backup passphrase (min 8 chars)</label>
+            <input id="bkPw1" class="input" type="password" autocomplete="new-password" placeholder="Strong passphrase" />
+            <label>Confirm passphrase</label>
+            <input id="bkPw2" class="input" type="password" autocomplete="new-password" placeholder="Repeat passphrase" />
+            <button class="btn btn-primary btn-block" id="btnExportPw" type="button">Export Password Backup</button>
+            <div id="bkPwOut" class="hidden" style="margin-top:10px"></div>
+          </div>
+          <div class="subcard">
+            <h4>🧩 Option 2 — 5 Passwordless Shares (3-of-5 VSS)</h4>
+            <p class="muted">Store 5 <code>.fsmp-share</code> files separately: any 3 resurrect your account.</p>
+            <button class="btn btn-primary btn-block" id="btnExportShares" type="button">Generate 5 Recovery Shares</button>
+            <div id="bkSharesOut" class="hidden" style="margin-top:10px"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Restore / Resurrect Account</h3>
+        <div class="grid-2">
+          <div class="subcard">
+            <h4>🔐 From Password File (<code>.fsmp-backup</code>)</h4>
+            <label>Select <code>.fsmp-backup</code> file</label>
+            <input id="rsPwFile" class="input" type="file" accept=".fsmp-backup,.json,application/json,text/plain" />
+            <label>Backup passphrase</label>
+            <input id="rsPwPass" class="input" type="password" autocomplete="current-password" placeholder="Enter backup passphrase" />
+            <button class="btn btn-primary btn-block" id="btnRestorePw" type="button">Restore Account</button>
+          </div>
+          <div class="subcard">
+            <h4>🧩 From 3-of-5 Shares (<code>.fsmp-share</code>)</h4>
+            <label>Add <code>.fsmp-share</code> files (3+ required)</label>
+            <input id="rsSharesFiles" class="input" type="file" multiple accept=".fsmp-share,.json,application/json,text/plain" />
+            <div id="rsSharesList" class="share-chips" style="margin-top:8px"></div>
+            <div class="row-gap">
+              <button class="btn btn-primary" id="btnRestoreShares" type="button">Resurrect (3+ Shares)</button>
+              <button class="btn btn-ghost btn-sm" id="btnClearShares" type="button">Clear</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: CONTACTS & PINS -->
+    <section id="view-contacts" class="view hidden">
+      <div class="card">
+        <h3>Import QR Contact (<code>.key.fsmp.alt</code>)</h3>
+        <textarea id="impCardUri" class="textarea" rows="3" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="fsmp1://card/..."></textarea>
+        <button class="btn btn-primary" id="btnImportCard" type="button">Import &amp; Verify</button>
+      </div>
+      <div class="card"><h3>Pinned Contacts</h3><div id="contactsList" class="kv-list"></div></div>
+      <div class="card"><h3>Anchored Domains (DNSSEC vs TOFU)</h3><div id="pinsList" class="kv-list"></div></div>
+    </section>
+
+    <!-- TAB 5: THUNDERBIRD / K-9 BRIDGE -->
+    <section id="view-bridge" class="view hidden">
+      <div class="card">
+        <h3>Thunderbird / K-9 Mail Loopback Bridge</h3>
+        <p class="muted">Connect standard RFC 3501/5321 mail clients to your local encrypted bridge (primary account is first in your list).</p>
+        <div id="bridgeInfo" class="kv-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 6: DESKTOP-ONLY ORG ADMIN -->
+    <section id="view-admin" class="view hidden">
+      <div class="card">
+        <h3>1. Connect an Existing Domain</h3>
+        <div class="grid-2">
+          <div><label>Domain FQDN</label><input id="admConnFqdn" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="acme.com" /></div>
+          <div><label>Admin Token</label><input id="admConnTok" class="input" type="password" autocomplete="off" placeholder="FSMP_ADMIN_TOKEN" /></div>
+        </div>
+        <button class="btn btn-primary" id="btnConnectOrg" type="button">Connect Domain</button>
+      </div>
+
+      <div class="card">
+        <h3>2. Users &amp; QR Invites</h3>
+        <label>Managed domain</label>
+        <select id="admOrgSelect" class="select"></select>
+        <div class="row-gap">
+          <button class="btn btn-ghost btn-sm" id="btnAdmHealth" type="button">Check VPS Health</button>
+          <button class="btn btn-ghost btn-sm" id="btnAdmList" type="button">Refresh List</button>
+        </div>
+        <div id="admHealthOut" class="code-box hidden"></div>
+        <div class="divider"></div>
+        <div class="grid-2">
+          <div><label>New member address</label><input id="admInvAddr" class="input" type="email" inputmode="email" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="john.doe@acme.com.fsmp.alt" /></div>
+          <div><label>Expires in (hours)</label><input id="admInvTtl" class="input" type="number" value="24" min="1" max="168" /></div>
+        </div>
+        <button class="btn btn-primary" id="btnCreateInvite" type="button">Generate One-Time Invite + QR</button>
+        <div id="admInviteOut" class="hidden invite-box">
+          <div class="qr-panel" id="admInviteQr"></div>
+          <div class="grow">
+            <label>Invite URI</label>
+            <textarea id="admInviteUri" class="textarea" rows="4" readonly autocapitalize="none" autocorrect="off" spellcheck="false"></textarea>
+            <button class="btn btn-ghost btn-sm" id="btnCopyInvite" type="button">Copy URI</button>
+          </div>
+        </div>
+        <div class="divider"></div>
+        <h4>Active / revoked users</h4><div id="admUsersList"></div>
+        <h4>Issued invites</h4><div id="admInvitesList"></div>
+      </div>
+
+      <div class="card">
+        <h3>3. New Domain Setup Wizard (Offline)</h3>
+        <p class="muted">Generates the root <code>K_domain</code> key locally and prints ready-to-paste DNS records.</p>
+        <div class="grid-2">
+          <div><label>New domain FQDN</label><input id="admNewFqdn" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="example.org" /></div>
+          <div>
+            <label>Policy</label>
+            <select id="admNewPolicy" class="select">
+              <option value="org_only">org_only (invite-only organization)</option>
+              <option value="open_provider">open_provider (open public provider)</option>
+            </select>
+          </div>
+          <div><label>Offline vault passphrase (min 8 chars)</label><input id="admNewPass" class="input" type="password" autocomplete="new-password" /></div>
+          <div><label>Existing Witness PKs (optional CSV)</label><input id="admNewWitnesses" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="empty = generate new W1" /></div>
+        </div>
+        <button class="btn btn-primary" id="btnInitDomain" type="button">Generate Offline Vault + DNS Records</button>
+        <pre id="admInitOut" class="code-box hidden"></pre>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="nav-item active" data-view="mail" type="button">📬 Mail <span class="badge" id="unreadBadge">0</span><span class="badge warn hidden" id="outboxBadge">0</span></button>
+    <button class="nav-item" data-view="accounts" type="button">👤 Accounts</button>
+    <button class="nav-item" data-view="backup" type="button">🛟 Backup</button>
+    <button class="nav-item" data-view="contacts" type="button">🔑 Contacts</button>
+    <button class="nav-item" data-view="bridge" type="button">🔌 Bridge</button>
+    <button class="nav-item desktop-only" data-view="admin" type="button">🏢 Admin</button>
+  </nav>
+
   <script src="/app.js"></script>
+  <script src="/mail.js"></script>
   <script src="/compose.js"></script>
   <script src="/pairing.js"></script>
+  <script src="/admin.js"></script>
 </body>
 </html>

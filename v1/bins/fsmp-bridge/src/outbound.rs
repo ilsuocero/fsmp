@@ -22,7 +22,7 @@ use fsmp_kt::{
 };
 use fsmp_transport::TransportAdapter;
 use fsmp_vault::{MailboxDb, StoredAttachment, StoredMessage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     attachments::{
@@ -32,7 +32,7 @@ use crate::{
     config::BridgeProfile,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundMailRequest {
     pub to: Vec<String>,
     pub cc: Vec<String>,
@@ -190,48 +190,73 @@ pub async fn resolve_verified_domain_recipient(
     Ok((anchor, view))
 }
 
-/// Sends an E2EE mail to all deduplicated `To`/`Cc`/`Bcc` recipients via OHTTP + Blind Dropbox.
-/// `Bcc` recipients receive sealed frames but are NEVER written into `headers.to`/`headers.cc`.
-pub async fn send_mail(
+async fn resolve_dropbox_pow(
+    transport: &dyn TransportAdapter,
+    dbx_base: &str,
+    fallback: (u32, u32, u8),
+) -> (u32, u32, u8) {
+    let Ok(resp) = transport.get_bytes(&format!("{dbx_base}/v1/health")).await else {
+        return fallback;
+    };
+    if resp.status != 200 {
+        return fallback;
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp.body) else {
+        return fallback;
+    };
+    let pow = &v["pow"];
+    let (Some(m), Some(t), Some(b)) = (
+        pow["m_cost_kib"].as_u64(),
+        pow["t_cost"].as_u64(),
+        pow["difficulty_bits"].as_u64(),
+    ) else {
+        return fallback;
+    };
+    if (1_024..=32_768).contains(&m) && (1..=4).contains(&t) && (4..=14).contains(&b) {
+        (m as u32, t as u32, b as u8)
+    } else {
+        fallback
+    }
+}
+
+/// Delivers E2EE frames and attachments for an existing `msg_id` via OHTTP + Blind Dropbox.
+pub async fn deliver_mail_frames(
     profile: &BridgeProfile,
     sender_dev: &DeviceKeyState,
     db: &MailboxDb,
     resolver: &dyn DnsResolver,
     transport: &dyn TransportAdapter,
     req: &OutboundMailRequest,
-) -> Result<(i64, usize), String> {
+    msg_id: [u8; 16],
+) -> Result<(usize, Vec<StoredAttachment>), String> {
     let now = now_s();
     let mut seen = HashSet::new();
     let mut envelope_rcpts = Vec::new();
     for raw in req.to.iter().chain(req.cc.iter()).chain(req.bcc.iter()) {
         let parsed = FsmpAddress::parse(raw).map_err(|e| e.to_string())?;
-        let canon = parsed.canonical();
-        if seen.insert(canon.clone()) {
+        if seen.insert(parsed.canonical()) {
             envelope_rcpts.push(parsed);
         }
     }
     if envelope_rcpts.is_empty() {
         return Err("no valid .fsmp.alt recipients".to_string());
     }
-
     let total_att_bytes: usize = req.attachments.iter().map(|a| a.bytes.len()).sum();
     if total_att_bytes > MAX_ATTACHMENT_BYTES {
         return Err(format!(
             "total attachment size ({total_att_bytes} B) exceeds 25 MiB limit"
         ));
     }
-
     let use_manifest = !req.attachments.is_empty() || req.text_plain.len() > INLINE_BODY_SOFT_LIMIT;
     let inline_body = if use_manifest {
         String::new()
     } else {
         req.text_plain.clone()
     };
-
-    let msg_id = fsmp_crypto::random_bytes::<16>();
     let mut deposited_frames = 0usize;
     let mut sent_attachments: Vec<StoredAttachment> = Vec::new();
     let mut uploaded_by_dbx: HashMap<String, Vec<AttachmentRef>> = HashMap::new();
+    let mut pow_by_dbx: HashMap<String, (u32, u32, u8)> = HashMap::new();
 
     for rcpt in &envelope_rcpts {
         let (devices, archive_pk_opt) = match rcpt {
@@ -361,11 +386,22 @@ pub async fn send_mail(
             if let Some(pass) = &req.blind_pass {
                 deposit["blind_pass"] = serde_json::to_value(pass).map_err(|e| e.to_string())?;
             } else {
+                let (pow_m, pow_t, pow_b) = if let Some(&cached) = pow_by_dbx.get(dbx_base) {
+                    cached
+                } else {
+                    let p = resolve_dropbox_pow(
+                        transport,
+                        dbx_base,
+                        (req.pow_m_kib, req.pow_t_cost, req.pow_bits),
+                    )
+                    .await;
+                    pow_by_dbx.insert(dbx_base.to_string(), p);
+                    p
+                };
                 let mut challenge = Vec::with_capacity(64);
                 challenge.extend_from_slice(&mailbox_id);
                 challenge.extend_from_slice(blake3::hash(&sealed.frame).as_bytes());
-                let pow = solve_pow(&challenge, req.pow_m_kib, req.pow_t_cost, req.pow_bits)
-                    .map_err(|e| e.to_string())?;
+                let pow = solve_pow(&challenge, pow_m, pow_t, pow_b).map_err(|e| e.to_string())?;
                 deposit["pow"] = serde_json::to_value(pow).map_err(|e| e.to_string())?;
             }
 
@@ -387,6 +423,22 @@ pub async fn send_mail(
         }
     }
 
+    Ok((deposited_frames, sent_attachments))
+}
+
+/// Sends an E2EE mail to all deduplicated `To`/`Cc`/`Bcc` recipients via OHTTP + Blind Dropbox.
+/// `Bcc` recipients receive sealed frames but are NEVER written into `headers.to`/`headers.cc`.
+pub async fn send_mail(
+    profile: &BridgeProfile,
+    sender_dev: &DeviceKeyState,
+    db: &MailboxDb,
+    resolver: &dyn DnsResolver,
+    transport: &dyn TransportAdapter,
+    req: &OutboundMailRequest,
+) -> Result<(i64, usize), String> {
+    let msg_id = fsmp_crypto::random_bytes::<16>();
+    let (deposited_frames, sent_attachments) =
+        deliver_mail_frames(profile, sender_dev, db, resolver, transport, req, msg_id).await?;
     let sent_msg = StoredMessage {
         msg_id,
         folder: "Sent".to_string(),
@@ -399,7 +451,7 @@ pub async fn send_mail(
         body_text: req.text_plain.clone(),
         body_html: req.text_html.clone(),
         attachments: sent_attachments,
-        sent_at_s: now,
+        sent_at_s: now_s(),
         trust_status: SenderTrustStatus::Unverified {
             reason: "local-sent".to_string(),
         },

@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{random_bytes, CryptoError, Ed25519Keypair, Ed25519PublicKey, Ed25519Signature};
 
-pub const MIN_POW_BITS: u8 = 8;
+pub const DEFAULT_POW_M_KIB: u32 = 4_096;
+pub const DEFAULT_POW_T_COST: u32 = 1;
+pub const DEFAULT_POW_BITS: u8 = 6;
+pub const MIN_POW_BITS: u8 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PowProof {
@@ -120,7 +123,7 @@ pub fn solve_pow(
         return Err(CryptoError::InvalidPow);
     }
     let max_workers = if cfg!(target_os = "android") { 4 } else { 8 };
-    let workers = if difficulty_bits < 6 {
+    let workers = if difficulty_bits < 5 {
         1
     } else {
         std::thread::available_parallelism()

@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fsmp_admin::commands::DomainVault;
-use fsmp_crypto::{Ed25519Keypair, XWingKeypair};
+use fsmp_crypto::{
+    Ed25519Keypair, XWingKeypair, DEFAULT_POW_BITS, DEFAULT_POW_M_KIB, DEFAULT_POW_T_COST,
+};
 use fsmp_dropbox::{
     archive_gw::ArchiveGatewayConfig, build_router, db::DropboxDb, DropboxConfig, DropboxState,
 };
@@ -78,11 +80,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let min_pow_m_kib: u32 = std::env::var("FSMP_MIN_POW_M_KIB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_POW_M_KIB)
+        .clamp(1_024, 65_536);
+    let min_pow_t_cost: u32 = std::env::var("FSMP_MIN_POW_T_COST")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_POW_T_COST)
+        .clamp(1, 8);
     let min_pow_bits: u8 = std::env::var("FSMP_MIN_POW_BITS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(10)
-        .clamp(8, 20);
+        .unwrap_or(DEFAULT_POW_BITS)
+        .clamp(4, 20);
     let max_per_min: u32 = std::env::var("FSMP_RATE_LIMIT_PER_MIN")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -91,8 +103,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = DropboxState {
         config: DropboxConfig {
             pass_issuer_pk,
-            min_pow_m_kib: 16_384,
-            min_pow_t_cost: 2,
+            min_pow_m_kib,
+            min_pow_t_cost,
             min_pow_bits,
             pass_lane_cap_per_mailbox: 5_000,
             pow_lane_cap_per_mailbox: 1_000,

@@ -1,4 +1,4 @@
-//! Authenticated loopback REST API for messages, outbound send, polling, and contacts.
+//! Authenticated loopback REST API for messages, async Outbox, folders, polling, and contacts.
 
 use std::collections::HashSet;
 
@@ -7,20 +7,33 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use fsmp_crypto::MAX_ATTACHMENT_BYTES;
-use fsmp_identity::{ContactCard, DohResolver, FsmpAddress};
-use fsmp_transport::{OhttpTransport, SsrfPolicy};
+use fsmp_crypto::{DEFAULT_POW_BITS, DEFAULT_POW_M_KIB, DEFAULT_POW_T_COST, MAX_ATTACHMENT_BYTES};
+use fsmp_identity::{ContactCard, FsmpAddress};
 use serde::Deserialize;
 
 use crate::{
     app_state::AppRuntime,
-    attachments::{delete_cached_blob, save_cached_blob, OVERFLOW_MANIFEST_MIME},
+    attachments::{delete_cached_blob, OutboundAttachment, OVERFLOW_MANIFEST_MIME},
+    config::BridgeProfile,
     imap::trust_status_header,
-    outbound::{send_mail, OutboundMailRequest},
-    serve::DEFAULT_DOH_ENDPOINTS,
+    outbound::OutboundMailRequest,
+    outbox::{cleanup_outbox_job, enqueue_outbox_send, retry_outbox_message},
     ui_api::{err_json, now_s, require_auth},
     ui_api_attachments::{load_and_consume_staged, resolve_attachment_bytes},
 };
+
+const ALL_FOLDERS: [&str; 5] = ["INBOX", "Outbox", "Sent", "Archive", "Trash"];
+
+fn clean_address_list(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(|s| {
+            s.split_whitespace()
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ListMessagesQuery {
@@ -34,20 +47,34 @@ pub async fn list_messages(
     Query(q): Query<ListMessagesQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     require_auth(&headers, &rt.admin_token)?;
-    let prof = rt
-        .find_account(&q.account)
-        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "account not found"))?;
     let folder = q.folder.unwrap_or_else(|| "INBOX".to_string());
-    let db = rt
-        .open_account_db(&prof)
-        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let mut items = db
-        .list_folder(&folder)
-        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    items.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let out: Vec<serde_json::Value> = items
+    let profiles: Vec<BridgeProfile> = if q.account.trim() == "*" {
+        rt.accounts
+            .lock()
+            .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))?
+            .accounts
+            .clone()
+    } else {
+        vec![rt
+            .find_account(&q.account)
+            .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "account not found"))?]
+    };
+    let mut rows = Vec::new();
+    for prof in profiles {
+        let db = rt
+            .open_account_db(&prof)
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        let items = db
+            .list_folder(&folder)
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+        for (uid, m) in items {
+            rows.push((m.sent_at_s, uid, prof.address.clone(), m));
+        }
+    }
+    rows.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+    let out: Vec<serde_json::Value> = rows
         .into_iter()
-        .map(|(uid, m)| {
+        .map(|(_, uid, account, m)| {
             let atts: Vec<serde_json::Value> = m
                 .attachments
                 .iter()
@@ -63,6 +90,8 @@ pub async fn list_messages(
                 })
                 .collect();
             serde_json::json!({
+                "account": account,
+                "folder": m.folder,
                 "imap_uid": uid,
                 "msg_id_hex": hex::encode(m.msg_id),
                 "from": m.from,
@@ -107,42 +136,24 @@ pub async fn send_message_api(
     Json(req): Json<SendMessageReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     require_auth(&headers, &rt.admin_token)?;
-    let req_account = req.account.clone();
     let prof = rt
         .find_account(&req.account)
         .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "account not found"))?;
-    let to_list: Vec<String> = req
-        .to
-        .split([',', ';'])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let cc_list: Vec<String> = req
-        .cc
-        .unwrap_or_default()
-        .split([',', ';'])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let to_list = clean_address_list(&req.to);
+    let cc_list = clean_address_list(req.cc.as_deref().unwrap_or(""));
 
-    let mut all_atts = load_and_consume_staged(&rt, req.staged_attachment_ids.as_deref().unwrap_or(&[]))
-        .map_err(|e| {
-            tracing::warn!(account = %req_account, error = %e, "send_message_api staged attachment error");
-            err_json(StatusCode::BAD_REQUEST, &e)
-        })?;
+    let mut all_atts =
+        load_and_consume_staged(&rt, req.staged_attachment_ids.as_deref().unwrap_or(&[]))
+            .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
     if let Some(fwd_list) = req.forward_attachments {
         for f in fwd_list {
             let src_prof = rt
                 .find_account(&f.account)
                 .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "source account not found"))?;
-            let (att_meta, bytes) =
-                resolve_attachment_bytes(&rt, &src_prof, f.uid, &f.blob_id_hex)
-                    .await
-                    .map_err(|e| {
-                        tracing::warn!(account = %req_account, error = %e, "send_message_api forward att error");
-                        err_json(StatusCode::BAD_GATEWAY, &e)
-                    })?;
-            all_atts.push(crate::attachments::OutboundAttachment {
+            let (att_meta, bytes) = resolve_attachment_bytes(&rt, &src_prof, f.uid, &f.blob_id_hex)
+                .await
+                .map_err(|e| err_json(StatusCode::BAD_GATEWAY, &e))?;
+            all_atts.push(OutboundAttachment {
                 filename: att_meta.filename,
                 mime_type: att_meta.mime_type,
                 bytes,
@@ -156,8 +167,6 @@ pub async fn send_message_api(
             "total attachments exceed 25 MiB limit",
         ));
     }
-
-    let plain_att_bytes: Vec<Vec<u8>> = all_atts.iter().map(|a| a.bytes.clone()).collect();
     let out_req = OutboundMailRequest {
         to: to_list,
         cc: cc_list,
@@ -169,64 +178,18 @@ pub async fn send_message_api(
         text_html: None,
         attachments: all_atts,
         blind_pass: None,
-        pow_m_kib: 16_384,
-        pow_t_cost: 2,
-        pow_bits: 10,
+        pow_m_kib: DEFAULT_POW_M_KIB,
+        pow_t_cost: DEFAULT_POW_T_COST,
+        pow_bits: DEFAULT_POW_BITS,
     };
-    let rt_clone = rt.clone();
-    let prof_for_cache = prof.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let local_rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        local_rt.block_on(async move {
-            let ssrf = if rt_clone.allow_local {
-                SsrfPolicy::for_local_tests()
-            } else {
-                SsrfPolicy::default()
-            };
-            let doh_list: Vec<String> = DEFAULT_DOH_ENDPOINTS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
-            let resolver =
-                DohResolver::new(doh_list, rt_clone.strict_dnssec).map_err(|e| e.to_string())?;
-            let ohttp_cfg = OhttpTransport::fetch_config(&prof.ohttp_relay_url, ssrf)
-                .await
-                .map_err(|e| e.to_string())?;
-            let transport = OhttpTransport::new(prof.ohttp_relay_url.clone(), ohttp_cfg, ssrf)
-                .map_err(|e| e.to_string())?;
-            let dev = prof.device_state().map_err(|e| e.to_string())?;
-            let db = rt_clone.open_account_db(&prof)?;
-            send_mail(&prof, &dev, &db, &resolver, &transport, &out_req).await
-        })
-    })
-    .await
-    .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    match res {
-        Ok((uid, frames)) => {
-            if !plain_att_bytes.is_empty() {
-                if let (Ok(db), Ok(mk)) = (
-                    rt.open_account_db(&prof_for_cache),
-                    prof_for_cache.vault_master_key(),
-                ) {
-                    if let Ok(Some((msg, _))) = db.get_message_by_uid(uid) {
-                        for (att, bytes) in msg.attachments.iter().zip(plain_att_bytes.iter()) {
-                            let _ = save_cached_blob(&rt.data_dir, &mk, &att.blob_id, bytes);
-                        }
-                    }
-                }
-            }
-            Ok(Json(
-                serde_json::json!({ "ok": true, "uid": uid, "frames": frames }),
-            ))
-        }
-        Err(e) => {
-            tracing::warn!(account = %req_account, error = %e, "send_message_api failed");
-            Err(err_json(StatusCode::BAD_REQUEST, &e))
-        }
-    }
+    let uid = enqueue_outbox_send(rt, prof, out_req)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "queued": true,
+        "uid": uid,
+        "folder": "Outbox"
+    })))
 }
 
 pub async fn trigger_poll(
@@ -264,6 +227,60 @@ pub async fn mark_read(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct MoveMessageReq {
+    pub account: String,
+    pub uid: i64,
+    pub folder: String,
+}
+
+pub async fn move_message(
+    State(rt): State<AppRuntime>,
+    headers: HeaderMap,
+    Json(req): Json<MoveMessageReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    require_auth(&headers, &rt.admin_token)?;
+    if !matches!(req.folder.as_str(), "INBOX" | "Archive" | "Trash") {
+        return Err(err_json(StatusCode::BAD_REQUEST, "invalid target folder"));
+    }
+    let prof = rt
+        .find_account(&req.account)
+        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "account not found"))?;
+    let db = rt
+        .open_account_db(&prof)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let moved = db
+        .update_folder(req.uid, &req.folder)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    if !moved {
+        return Err(err_json(StatusCode::NOT_FOUND, "message not found"));
+    }
+    Ok(Json(
+        serde_json::json!({ "ok": true, "uid": req.uid, "folder": req.folder }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RetryMessageReq {
+    pub account: String,
+    pub uid: i64,
+}
+
+pub async fn retry_message(
+    State(rt): State<AppRuntime>,
+    headers: HeaderMap,
+    Json(req): Json<RetryMessageReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    require_auth(&headers, &rt.admin_token)?;
+    let prof = rt
+        .find_account(&req.account)
+        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "account not found"))?;
+    retry_outbox_message(rt, prof, req.uid).map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "queued": true, "uid": req.uid }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct DeleteMessageReq {
     pub account: String,
     pub uid: i64,
@@ -292,9 +309,10 @@ pub async fn delete_message(
     if !deleted {
         return Err(err_json(StatusCode::NOT_FOUND, "message not found"));
     }
+    cleanup_outbox_job(&rt.data_dir, &prof.address, req.uid);
     if !candidate_blobs.is_empty() {
         let mut still_referenced: HashSet<[u8; 32]> = HashSet::new();
-        for folder in ["INBOX", "Sent"] {
+        for folder in ALL_FOLDERS {
             if let Ok(items) = db.list_folder(folder) {
                 for (_, m) in items {
                     for a in m.attachments {
@@ -349,9 +367,42 @@ pub async fn list_contacts(
             })
         })
         .collect();
-    Ok(Json(
-        serde_json::json!({ "contacts": cards, "pinned_domains": anchors }),
-    ))
+    let self_lower = prof.address.to_ascii_lowercase();
+    let mut seen_peers: HashSet<String> = HashSet::new();
+    let mut recent_peers: Vec<String> = Vec::new();
+    for folder in ["INBOX", "Sent", "Outbox"] {
+        if let Ok(mut items) = db.list_folder(folder) {
+            items.sort_by_key(|a| std::cmp::Reverse(a.1.sent_at_s));
+            for (_, m) in items {
+                let iter = std::iter::once(m.from.as_str())
+                    .chain(m.to.iter().map(String::as_str))
+                    .chain(m.cc.iter().map(String::as_str));
+                for addr in iter {
+                    let norm = addr.trim().to_ascii_lowercase();
+                    if norm.ends_with(".fsmp.alt")
+                        && norm != self_lower
+                        && seen_peers.insert(norm.clone())
+                    {
+                        recent_peers.push(norm);
+                        if recent_peers.len() >= 12 {
+                            break;
+                        }
+                    }
+                }
+                if recent_peers.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        if recent_peers.len() >= 12 {
+            break;
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "contacts": cards,
+        "pinned_domains": anchors,
+        "recent_peers": recent_peers
+    })))
 }
 
 #[derive(Debug, Deserialize)]
