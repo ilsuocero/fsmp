@@ -55,7 +55,6 @@ impl IpRateLimiter {
         let Ok(mut map) = self.buckets.lock() else {
             return false;
         };
-        // Opportunistic sweep to keep memory bounded.
         if map.len() > 10_000 {
             let win = self.window;
             map.retain(|_, (_, started)| now.duration_since(*started) < win);

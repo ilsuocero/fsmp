@@ -23,7 +23,8 @@ async fn inv_06_otk_atomic_claim_and_zeroize_after_open() {
     // Upload single OTK to Dropbox and claim concurrently from two senders.
     let (dbx_url, _) = spawn_dropbox(Ed25519Keypair::generate().public_key(), 10, 10, None).await;
     let client = reqwest::Client::new();
-    let sig_msg = fsmp_crypto::derive_key("FSMP-V1-OTK-UPLOAD", &bob_dev.mailbox_id);
+    let ts = now_s();
+    let sig_msg = fsmp_dropbox::auth::owner_auth_digest("otk-upload", &bob_dev.mailbox_id, &[], ts);
     let sig = bob_dev.sign_kp.sign(&sig_msg);
     let up = client
         .post(format!("{dbx_url}/v1/otk/upload"))
@@ -31,6 +32,7 @@ async fn inv_06_otk_atomic_claim_and_zeroize_after_open() {
             "mailbox_id_hex": hex::encode(bob_dev.mailbox_id),
             "auth_pk": bob_dev.sign_kp.public_key(),
             "otks": otks,
+            "timestamp_s": ts,
             "sig": sig
         }))
         .send()

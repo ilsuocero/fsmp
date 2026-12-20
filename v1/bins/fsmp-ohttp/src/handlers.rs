@@ -1,6 +1,10 @@
-//! HTTP handlers for `fsmp-ohttp`, stripping all client IP headers.
+//! HTTP handlers for `fsmp-ohttp`, stripping all client IP headers and enforcing HMAC rate limits.
 
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    Json,
+};
 use fsmp_crypto::{open_request, seal_response, OhttpInnerResponse, OhttpSealedRequest};
 
 use crate::OhttpState;
@@ -10,9 +14,11 @@ fn err_resp(code: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>
 }
 
 pub async fn health() -> Json<serde_json::Value> {
-    Json(
-        serde_json::json!({ "ok": true, "service": "fsmp-ohttp", "version": env!("CARGO_PKG_VERSION") }),
-    )
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "fsmp-ohttp",
+        "version": env!("CARGO_PKG_VERSION")
+    }))
 }
 
 pub async fn get_config(State(st): State<OhttpState>) -> Json<serde_json::Value> {
@@ -21,8 +27,20 @@ pub async fn get_config(State(st): State<OhttpState>) -> Json<serde_json::Value>
 
 pub async fn relay(
     State(st): State<OhttpState>,
+    headers: HeaderMap,
     Json(sealed_req): Json<OhttpSealedRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ip = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown");
+    if !st.limiter.check_and_record(ip) {
+        return Err(err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded",
+        ));
+    }
+
     let opened = open_request(&st.kp, &sealed_req)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
 

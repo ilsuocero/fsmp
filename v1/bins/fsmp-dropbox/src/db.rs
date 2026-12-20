@@ -355,4 +355,21 @@ impl DropboxDb {
         }
         Ok(out)
     }
+
+    /// Garbage-collects expired frames, blobs, and spent blind passes.
+    pub fn purge_expired(&self, now_s: u64) -> Result<(usize, usize, usize), DropboxDbError> {
+        let frames = self.conn.execute(
+            "DELETE FROM frames WHERE expires_at_s <= ?1",
+            params![now_s as i64],
+        )?;
+        let blobs = self.conn.execute(
+            "DELETE FROM blobs WHERE expires_at_s <= ?1",
+            params![now_s as i64],
+        )?;
+        let passes = self.conn.execute(
+            "DELETE FROM spent_passes WHERE expires_at_s <= ?1",
+            params![now_s as i64],
+        )?;
+        Ok((frames, blobs, passes))
+    }
 }

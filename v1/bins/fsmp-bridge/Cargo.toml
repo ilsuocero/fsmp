@@ -5,14 +5,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+blake3.workspace = true
+clap.workspace = true
 fsmp-crypto = { path = "../../crates/fsmp-crypto" }
 fsmp-envelope = { path = "../../crates/fsmp-envelope" }
 fsmp-identity = { path = "../../crates/fsmp-identity" }
+fsmp-kt = { path = "../../crates/fsmp-kt" }
+fsmp-transport = { path = "../../crates/fsmp-transport" }
 fsmp-vault = { path = "../../crates/fsmp-vault" }
 hex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize.workspace = true

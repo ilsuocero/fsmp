@@ -3,6 +3,7 @@
 
 pub mod mixnet_stub;
 pub mod ohttp_client;
+pub mod rate_limit;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
@@ -12,6 +13,7 @@ use thiserror::Error;
 
 pub use mixnet_stub::{SphinxMixnetConfig, SphinxMixnetTransport};
 pub use ohttp_client::OhttpTransport;
+pub use rate_limit::IpRateLimiter;
 
 #[derive(Debug, Error)]
 pub enum TransportError {

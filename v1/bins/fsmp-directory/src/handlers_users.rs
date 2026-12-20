@@ -1,49 +1,71 @@
-//! HTTP handlers for `fsmp-directory`. Zero listing/export/presence endpoints.
-
-use std::time::{SystemTime, UNIX_EPOCH};
+//! User lookup, signed open registration, device rotation/revocation, and org attestations.
 
 use axum::{
-    extract::{Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     Json,
 };
-use fsmp_crypto::Ed25519PublicKey;
+use fsmp_crypto::{cbor_encode, Ed25519PublicKey, Ed25519Signature};
 use fsmp_identity::{
     derive_subject_hash, DeviceGrant, DomainPolicy, FsmpAddress, MembershipAttestation,
+    RevokeDevice,
 };
 use fsmp_kt::{InclusionProof, KtEntry, KtEntryKind, SignedTreeHead, WitnessCosignature};
 use serde::{Deserialize, Serialize};
 
-use crate::{db::UserDirectoryRecord, DirectoryState};
+use crate::{
+    db::UserDirectoryRecord,
+    handlers_kt::{check_admin, err_resp, now_s},
+    DirectoryState,
+};
 
-fn now_s() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+pub fn open_register_signing_bytes(
+    fqdn: &str,
+    canonical_address: &str,
+    user_root_pk: &Ed25519PublicKey,
+    logical_time_s: u64,
+) -> Result<Vec<u8>, fsmp_crypto::CryptoError> {
+    #[derive(Serialize)]
+    struct Body<'a> {
+        tag: &'static str,
+        fqdn: &'a str,
+        address: &'a str,
+        user_root_pk: &'a Ed25519PublicKey,
+        logical_time_s: u64,
+    }
+    cbor_encode(&Body {
+        tag: "FSMP-V1-OPEN-REGISTER",
+        fqdn,
+        address: canonical_address,
+        user_root_pk,
+        logical_time_s,
+    })
 }
 
-fn check_admin(headers: &HeaderMap, expected: &str) -> bool {
-    headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(|tok| fsmp_crypto::ct_eq(tok.as_bytes(), expected.as_bytes()))
-        .unwrap_or(false)
-}
-
-fn err_resp(code: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
-    (code, Json(serde_json::json!({ "error": msg })))
-}
-
-pub async fn health() -> Json<serde_json::Value> {
-    Json(
-        serde_json::json!({ "ok": true, "service": "fsmp-directory", "version": env!("CARGO_PKG_VERSION") }),
-    )
-}
-
-pub async fn get_manifest(State(st): State<DirectoryState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!(st.manifest))
+pub fn device_update_signing_bytes(
+    fqdn: &str,
+    canonical_address: &str,
+    devices: &[DeviceGrant],
+    revocations: &[RevokeDevice],
+    logical_time_s: u64,
+) -> Result<Vec<u8>, fsmp_crypto::CryptoError> {
+    #[derive(Serialize)]
+    struct Body<'a> {
+        tag: &'static str,
+        fqdn: &'a str,
+        address: &'a str,
+        devices: &'a [DeviceGrant],
+        revocations: &'a [RevokeDevice],
+        logical_time_s: u64,
+    }
+    cbor_encode(&Body {
+        tag: "FSMP-V1-DEVICE-UPDATE",
+        fqdn,
+        address: canonical_address,
+        devices,
+        revocations,
+        logical_time_s,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,6 +137,7 @@ pub struct RegisterRequest {
     pub user_root_pk: Ed25519PublicKey,
     pub devices: Vec<DeviceGrant>,
     pub logical_time_s: Option<u64>,
+    pub register_sig: Option<Ed25519Signature>,
 }
 
 pub async fn register_user(
@@ -122,12 +145,6 @@ pub async fn register_user(
     headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    if st.manifest.policy == DomainPolicy::OrgOnly && !check_admin(&headers, &st.admin_token) {
-        return Err(err_resp(
-            StatusCode::UNAUTHORIZED,
-            "org_only domain requires admin bearer token",
-        ));
-    }
     let parsed = FsmpAddress::parse(&req.address)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
     if parsed.fqdn() != Some(st.fqdn.as_str()) {
@@ -137,6 +154,32 @@ pub async fn register_user(
         ));
     }
     let t = req.logical_time_s.unwrap_or_else(now_s);
+    let canonical = parsed.canonical();
+
+    match st.manifest.policy {
+        DomainPolicy::OrgOnly => {
+            if !check_admin(&headers, &st.admin_token) {
+                return Err(err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "org_only domain requires admin bearer token",
+                ));
+            }
+        }
+        DomainPolicy::OpenProvider => {
+            let sig = req.register_sig.as_ref().ok_or_else(|| {
+                err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "open_provider requires register_sig signed by user_root_pk",
+                )
+            })?;
+            let msg = open_register_signing_bytes(&st.fqdn, &canonical, &req.user_root_pk, t)
+                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
+            req.user_root_pk
+                .verify(&msg, sig)
+                .map_err(|_| err_resp(StatusCode::UNAUTHORIZED, "invalid register_sig"))?;
+        }
+    }
+
     for g in &req.devices {
         g.verify(&req.user_root_pk, t)
             .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
@@ -170,7 +213,7 @@ pub async fn register_user(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     let rec = UserDirectoryRecord {
         subject_hash,
-        address: parsed.canonical(),
+        address: canonical,
         user_root_pk: req.user_root_pk,
         devices: req.devices,
         revoked: false,
@@ -180,7 +223,6 @@ pub async fn register_user(
     };
     db.upsert_user(&rec)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-
     let sth = SignedTreeHead::sign(
         &st.domain_kp,
         st.fqdn.clone(),
@@ -189,11 +231,120 @@ pub async fn register_user(
         t,
     )
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-
     Ok(Json(serde_json::json!({
         "ok": true,
         "subject_hash_hex": hex::encode(subject_hash),
         "kt_leaf_index": leaf_index,
+        "sth": sth
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateDevicesRequest {
+    pub address: String,
+    pub devices: Vec<DeviceGrant>,
+    pub revocations: Vec<RevokeDevice>,
+    pub logical_time_s: u64,
+    pub sig_by_user_root: Ed25519Signature,
+}
+
+pub async fn update_devices(
+    State(st): State<DirectoryState>,
+    Json(req): Json<UpdateDevicesRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let parsed = FsmpAddress::parse(&req.address)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let canonical = parsed.canonical();
+    let subject_hash = derive_subject_hash(&parsed);
+
+    let mut db = st
+        .db
+        .lock()
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))?;
+    let mut rec = db
+        .get_user(&subject_hash)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "user not found"))?;
+    if rec.revoked {
+        return Err(err_resp(StatusCode::FORBIDDEN, "user is revoked"));
+    }
+    let msg = device_update_signing_bytes(
+        &st.fqdn,
+        &canonical,
+        &req.devices,
+        &req.revocations,
+        req.logical_time_s,
+    )
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    rec.user_root_pk
+        .verify(&msg, &req.sig_by_user_root)
+        .map_err(|_| err_resp(StatusCode::UNAUTHORIZED, "invalid sig_by_user_root"))?;
+
+    for g in &req.devices {
+        g.verify(&rec.user_root_pk, req.logical_time_s)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        let seq = db.kt_log.len() + 1;
+        let encoded =
+            cbor_encode(g).map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        let gh = fsmp_crypto::derive_key("FSMP-V1-GRANT-HASH", &encoded);
+        db.append_kt(KtEntry {
+            domain: st.fqdn.clone(),
+            seq,
+            logical_time_s: req.logical_time_s,
+            kind: KtEntryKind::DeviceGrantUpdate {
+                subject_hash,
+                device_id: g.device_id,
+                grant_hash: gh,
+            },
+        })
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    }
+    for rv in &req.revocations {
+        rv.verify(&rec.user_root_pk)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        let seq = db.kt_log.len() + 1;
+        db.append_kt(KtEntry {
+            domain: st.fqdn.clone(),
+            seq,
+            logical_time_s: req.logical_time_s,
+            kind: KtEntryKind::DeviceRevocation {
+                subject_hash,
+                device_id: rv.device_id,
+                revoked_at_s: rv.revoked_at_s,
+            },
+        })
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    }
+
+    let revoked_ids: std::collections::HashSet<[u8; 16]> =
+        req.revocations.iter().map(|r| r.device_id).collect();
+    let mut updated: Vec<DeviceGrant> = rec
+        .devices
+        .into_iter()
+        .filter(|d| !revoked_ids.contains(&d.device_id))
+        .collect();
+    for g in req.devices {
+        if revoked_ids.contains(&g.device_id) {
+            continue;
+        }
+        updated.retain(|d| d.device_id != g.device_id);
+        updated.push(g);
+    }
+    rec.devices = updated;
+    db.upsert_user(&rec)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+
+    let sth = SignedTreeHead::sign(
+        &st.domain_kp,
+        st.fqdn.clone(),
+        db.kt_log.len(),
+        db.kt_log.root_hash(),
+        req.logical_time_s,
+    )
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "active_devices": rec.devices.len(),
         "sth": sth
     })))
 }
@@ -288,7 +439,6 @@ pub async fn revoke_user(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     db.upsert_user(&rec)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-
     let sth = SignedTreeHead::sign(
         &st.domain_kp,
         st.fqdn.clone(),
@@ -300,79 +450,4 @@ pub async fn revoke_user(
     Ok(Json(
         serde_json::json!({ "ok": true, "kt_leaf_index": idx, "sth": sth }),
     ))
-}
-
-pub async fn get_sth(
-    State(st): State<DirectoryState>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let db = st
-        .db
-        .lock()
-        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))?;
-    let sth = SignedTreeHead::sign(
-        &st.domain_kp,
-        st.fqdn.clone(),
-        db.kt_log.len(),
-        db.kt_log.root_hash(),
-        now_s(),
-    )
-    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    let cosigs = db
-        .list_cosigs(sth.tree_size)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    Ok(Json(serde_json::json!({ "sth": sth, "cosigs": cosigs })))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ConsistencyQuery {
-    pub old_size: u64,
-}
-
-pub async fn get_consistency(
-    State(st): State<DirectoryState>,
-    Query(q): Query<ConsistencyQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let db = st
-        .db
-        .lock()
-        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))?;
-    let proof = db
-        .consistency_proof(q.old_size)
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
-    Ok(Json(serde_json::json!(proof)))
-}
-
-pub async fn store_cosignature(
-    State(st): State<DirectoryState>,
-    Json(cosig): Json<WitnessCosignature>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    if !st.manifest.witnesses.contains(&cosig.witness_pk) {
-        return Err(err_resp(StatusCode::FORBIDDEN, "untrusted witness"));
-    }
-    let mut db = st
-        .db
-        .lock()
-        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))?;
-    if cosig.tree_size != db.kt_log.len()
-        || !fsmp_crypto::ct_eq(&cosig.root_hash, &db.kt_log.root_hash())
-    {
-        return Err(err_resp(
-            StatusCode::CONFLICT,
-            "cosignature does not match current KT tree head",
-        ));
-    }
-    let sth = SignedTreeHead::sign(
-        &st.domain_kp,
-        st.fqdn.clone(),
-        cosig.tree_size,
-        cosig.root_hash,
-        cosig.cosigned_at_s,
-    )
-    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
-    cosig
-        .verify(&sth)
-        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "invalid cosignature"))?;
-    db.store_cosig(&cosig)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    Ok(Json(serde_json::json!({ "ok": true })))
 }

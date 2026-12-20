@@ -87,6 +87,13 @@ impl DeviceKeyState {
         self.otks.get(&otk_id)
     }
 
+    pub fn insert_otk(&mut self, otk_id: u64, kp: XWingKeypair) {
+        self.otks.insert(otk_id, kp);
+        if otk_id >= self.next_otk_id {
+            self.next_otk_id = otk_id.saturating_add(1);
+        }
+    }
+
     /// Removes and zeroizes a single-use OTK immediately after consumption.
     pub fn take_and_consume_otk(&mut self, otk_id: u64) -> Result<XWingKeypair, EnvelopeError> {
         self.otks

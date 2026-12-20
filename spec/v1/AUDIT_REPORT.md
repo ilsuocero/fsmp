@@ -22,6 +22,7 @@ Maps every critical/high flaw found across **both** independent `v0.9.2` audits 
 | 16 | `FSMP_IP_HMAC_SECRET` unused | Full review | Wired into `IpRateLimiter::from_env` with CSPRNG ephemeral fallback (`fsmp-dropbox/src/rate_limit.rs`) | `inv_20_hmac_rate_limit_and_uniform_ttl` |
 | 17 | X-Wing all-zero check, strict Ed25519, PADMÉ chunk AAD | Full review | Preserved and enforced solely in `fsmp-crypto` (`xwing.rs`, `sign.rs`, `padme.rs`) | `inv_09_xwing_all_zero_reject_and_padme_aad` |
 | 18 | Monolithic 3k–4.5k line files & duplicate JS crypto | Both audits | Single Rust core; every source/script/config file under `v1/` enforced `<= 500` lines by `v1/scripts/check-rules.sh` | `check-rules.sh` |
+| 19 | Static mailbox owner signatures & unthrottled OHTTP relay | `0.10.0` hardening | Timestamped replay-protected owner auth (`fsmp-dropbox/src/auth.rs`), shared HMAC `IpRateLimiter` in `fsmp-ohttp`, signed `open_provider` registration & `/v1/devices/update` | `inv_21_dropbox_replay_timestamp_rejected`, `inv_22_ohttp_rate_limit_and_signed_open_register`, `e2e_thunderbird_smtp_ohttp_archive_poller_imap` |
 
 ## Deferred Items (Explicitly Documented)
 - **Level 3 Mixnet (GPA timing correlation):** `TransportAdapter` is in place with `SphinxMixnetTransport` contract ready for `v1.1`.

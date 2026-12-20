@@ -7,14 +7,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use fsmp_crypto::{Ed25519Keypair, Ed25519Signature, OhttpKeypair};
 use fsmp_directory::{db::DirectoryDb, DirectoryState};
-use fsmp_dropbox::{
-    archive_gw::ArchiveGatewayConfig, db::DropboxDb, rate_limit::IpRateLimiter, DropboxConfig,
-    DropboxState,
-};
+use fsmp_dropbox::{archive_gw::ArchiveGatewayConfig, db::DropboxDb, DropboxConfig, DropboxState};
 use fsmp_envelope::{AuthMode, DeviceKeyState, EnvelopeKind, InnerEnvelope, MailBody, MailHeaders};
 use fsmp_identity::{ComplianceMode, DeviceGrant, DomainManifest, DomainPolicy};
 use fsmp_ohttp::OhttpState;
-use fsmp_transport::{build_http_client, SsrfPolicy};
+use fsmp_transport::{build_http_client, IpRateLimiter, SsrfPolicy};
 use fsmp_witness::{db::WitnessDb, WitnessServiceState};
 
 pub fn now_s() -> u64 {
@@ -169,14 +166,23 @@ pub async fn spawn_dropbox(
     (url, admin)
 }
 
-pub async fn spawn_ohttp() -> (String, fsmp_crypto::OhttpConfig) {
+pub async fn spawn_ohttp_with_limit(max_per_min: u32) -> (String, fsmp_crypto::OhttpConfig) {
     let kp = OhttpKeypair::generate(1).expect("ohttp kp");
     let cfg = kp.config();
     let state = OhttpState {
         kp,
         ssrf_policy: SsrfPolicy::for_local_tests(),
         client: build_http_client(10).expect("client"),
+        limiter: Arc::new(IpRateLimiter::new(
+            [5u8; 32],
+            Duration::from_secs(60),
+            max_per_min,
+        )),
     };
     let url = spawn_router(fsmp_ohttp::build_router(state)).await;
     (url, cfg)
+}
+
+pub async fn spawn_ohttp() -> (String, fsmp_crypto::OhttpConfig) {
+    spawn_ohttp_with_limit(500).await
 }

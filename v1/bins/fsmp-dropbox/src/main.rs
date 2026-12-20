@@ -1,12 +1,43 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fsmp_crypto::Ed25519Keypair;
+use fsmp_admin::commands::DomainVault;
+use fsmp_crypto::{Ed25519Keypair, XWingKeypair};
 use fsmp_dropbox::{
-    build_router, db::DropboxDb, rate_limit::IpRateLimiter, DropboxConfig, DropboxState,
+    archive_gw::ArchiveGatewayConfig, build_router, db::DropboxDb, DropboxConfig, DropboxState,
 };
+use fsmp_transport::IpRateLimiter;
+use fsmp_vault::read_encrypted_file;
+use zeroize::Zeroizing;
+
+fn load_archive_gateway() -> Result<Option<ArchiveGatewayConfig>, Box<dyn std::error::Error>> {
+    let Ok(vault_path) = std::env::var("FSMP_ARCHIVE_VAULT_PATH") else {
+        return Ok(None);
+    };
+    if vault_path.trim().is_empty() {
+        return Ok(None);
+    }
+    let pass = std::env::var("FSMP_VAULT_PASS")?;
+    let raw = Zeroizing::new(read_encrypted_file(
+        std::path::Path::new(vault_path.trim()),
+        pass.as_bytes(),
+    )?);
+    let vault: DomainVault = serde_json::from_slice(&raw)?;
+    let archive_hex = vault
+        .archive_sk_hex
+        .ok_or("archive vault does not contain archive_sk_hex")?;
+    let archive_sk = Zeroizing::new(hex::decode(archive_hex.trim())?);
+    let archive_kp = XWingKeypair::from_secret_bytes(&archive_sk)?;
+    let org_fqdn = std::env::var("FSMP_ARCHIVE_ORG_FQDN").unwrap_or(vault.fqdn);
+    let gateway_sign_kp = Ed25519Keypair::generate();
+    Ok(Some(ArchiveGatewayConfig {
+        org_fqdn,
+        archive_kp,
+        gateway_sign_kp,
+    }))
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,8 +54,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let admin_token = std::env::var("FSMP_ADMIN_TOKEN")
         .unwrap_or_else(|_| hex::encode(fsmp_crypto::random_bytes::<32>()));
+    let archive_gateway = load_archive_gateway()?;
 
-    let db = DropboxDb::open(&data_dir.join("dropbox.sqlite"))?;
+    let db = Arc::new(Mutex::new(DropboxDb::open(
+        &data_dir.join("dropbox.sqlite"),
+    )?));
+    let gc_db = Arc::clone(&db);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(600));
+        loop {
+            interval.tick().await;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Ok(guard) = gc_db.lock() {
+                if let Ok((f, b, p)) = guard.purge_expired(now) {
+                    if f + b + p > 0 {
+                        tracing::info!(frames = f, blobs = b, passes = p, "purged expired rows");
+                    }
+                }
+            }
+        }
+    });
+
     let state = DropboxState {
         config: DropboxConfig {
             pass_issuer_pk,
@@ -35,9 +88,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             pow_lane_cap_per_mailbox: 1_000,
             max_blobs_total: 8_192,
             admin_token,
-            archive_gateway: None,
+            archive_gateway,
         },
-        db: Arc::new(Mutex::new(db)),
+        db,
         limiter: Arc::new(IpRateLimiter::from_env(Duration::from_secs(60), 120)),
     };
     tracing::info!(%bind, "starting fsmp-dropbox (blind split-plane)");

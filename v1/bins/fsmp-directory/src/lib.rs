@@ -3,7 +3,8 @@
 //! Deliberately omits `/export`, `/presence`, and any prefix/wildcard listing.
 
 pub mod db;
-pub mod handlers;
+pub mod handlers_kt;
+pub mod handlers_users;
 
 use std::sync::{Arc, Mutex};
 
@@ -27,14 +28,15 @@ pub struct DirectoryState {
 
 pub fn build_router(state: DirectoryState) -> Router {
     Router::new()
-        .route("/v1/health", get(handlers::health))
-        .route("/v1/manifest", get(handlers::get_manifest))
-        .route("/v1/lookup", post(handlers::lookup))
-        .route("/v1/register", post(handlers::register_user))
-        .route("/v1/attest/renew", post(handlers::renew_attestation))
-        .route("/v1/revoke", post(handlers::revoke_user))
-        .route("/v1/kt/sth", get(handlers::get_sth))
-        .route("/v1/kt/consistency", get(handlers::get_consistency))
-        .route("/v1/kt/cosign", post(handlers::store_cosignature))
+        .route("/v1/health", get(handlers_kt::health))
+        .route("/v1/manifest", get(handlers_kt::get_manifest))
+        .route("/v1/lookup", post(handlers_users::lookup))
+        .route("/v1/register", post(handlers_users::register_user))
+        .route("/v1/devices/update", post(handlers_users::update_devices))
+        .route("/v1/attest/renew", post(handlers_users::renew_attestation))
+        .route("/v1/revoke", post(handlers_users::revoke_user))
+        .route("/v1/kt/sth", get(handlers_kt::get_sth))
+        .route("/v1/kt/consistency", get(handlers_kt::get_consistency))
+        .route("/v1/kt/cosign", post(handlers_kt::store_cosignature))
         .with_state(state)
 }

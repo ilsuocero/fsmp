@@ -6,11 +6,11 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fsmp_bridge::smtp::{parse_rfc5322_message, validate_smtp_recipient};
 use fsmp_crypto::{issue_blind_pass, solve_pow, Ed25519Keypair};
-use fsmp_dropbox::{rate_limit::IpRateLimiter, UNIFORM_FRAME_TTL_S};
+use fsmp_dropbox::UNIFORM_FRAME_TTL_S;
 use fsmp_envelope::seal_cover_frame;
 use fsmp_identity::{FsmpAddress, SenderTrustStatus};
 use fsmp_tests::{now_s, spawn_dropbox};
-use fsmp_transport::SsrfPolicy;
+use fsmp_transport::{IpRateLimiter, SsrfPolicy};
 use fsmp_vault::{MailboxDb, StoredMessage};
 
 #[tokio::test]

@@ -2,18 +2,21 @@
 
 pub mod handlers;
 
+use std::sync::Arc;
+
 use axum::{
     routing::{get, post},
     Router,
 };
 use fsmp_crypto::OhttpKeypair;
-use fsmp_transport::SsrfPolicy;
+use fsmp_transport::{IpRateLimiter, SsrfPolicy};
 
 #[derive(Clone)]
 pub struct OhttpState {
     pub kp: OhttpKeypair,
     pub ssrf_policy: SsrfPolicy,
     pub client: reqwest::Client,
+    pub limiter: Arc<IpRateLimiter>,
 }
 
 pub fn build_router(state: OhttpState) -> Router {

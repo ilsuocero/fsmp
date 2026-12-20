@@ -73,3 +73,13 @@ jobs:
       - name: Tear Down Isolated Lab
         if: always()
         run: docker compose -p fsmp-ci down -v
+
+  fsmp-v1-gates:
+    name: FSMP 0.10.0 (v1/) Rules, Fmt, Clippy & Adversarial Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: bash v1/scripts/check-rules.sh

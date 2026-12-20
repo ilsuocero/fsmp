@@ -1,5 +1,6 @@
 //! Strict fail-closed local SMTP parser & command handler (`550` on non-`.fsmp.alt`).
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use fsmp_identity::FsmpAddress;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -8,6 +9,7 @@ use tokio::net::TcpStream;
 pub struct ParsedRfc5322 {
     pub to: Vec<String>,
     pub cc: Vec<String>,
+    pub bcc: Vec<String>,
     pub subject: String,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
@@ -82,6 +84,7 @@ pub fn parse_rfc5322_message(raw: &str) -> ParsedRfc5322 {
     ParsedRfc5322 {
         to,
         cc,
+        bcc: Vec::new(),
         subject,
         in_reply_to,
         references,
@@ -90,15 +93,29 @@ pub fn parse_rfc5322_message(raw: &str) -> ParsedRfc5322 {
     }
 }
 
-/// Minimal loopback SMTP session rejecting non-`.fsmp.alt` recipients immediately with `550`.
+fn verify_auth_plain(b64: &str, expected_password: &str) -> bool {
+    let Ok(bytes) = STANDARD.decode(b64.trim()) else {
+        return false;
+    };
+    let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    fsmp_crypto::ct_eq(parts[2], expected_password.as_bytes())
+}
+
+/// Loopback SMTP session supporting optional `AUTH PLAIN` and rejecting non-`.fsmp.alt`
+/// recipients immediately with `550`. Computes `bcc` from envelope `RCPT TO:` absent from `To`/`Cc`.
 pub async fn handle_smtp_session(
     stream: TcpStream,
+    expected_password: Option<&str>,
 ) -> std::io::Result<Vec<(Vec<String>, ParsedRfc5322)>> {
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     w.write_all(b"220 fsmp-bridge.local ESMTP ready (fail-closed .fsmp.alt)\r\n")
         .await?;
 
+    let mut authed = expected_password.is_none();
     let mut line = String::new();
     let mut rcpts = Vec::new();
     let mut submitted = Vec::new();
@@ -111,12 +128,39 @@ pub async fn handle_smtp_session(
         let cmd = line.trim_end_matches(['\r', '\n']);
         let upper = cmd.to_ascii_uppercase();
         if upper.starts_with("EHLO") || upper.starts_with("HELO") {
-            w.write_all(b"250-fsmp-bridge.local\r\n250 8BITMIME\r\n")
+            w.write_all(b"250-fsmp-bridge.local\r\n250-AUTH PLAIN\r\n250 8BITMIME\r\n")
                 .await?;
+        } else if upper.starts_with("AUTH PLAIN") {
+            let token = cmd[10..].trim();
+            match expected_password {
+                Some(pw) if verify_auth_plain(token, pw) => {
+                    authed = true;
+                    w.write_all(b"235 2.7.0 Authentication successful\r\n")
+                        .await?;
+                }
+                None => {
+                    authed = true;
+                    w.write_all(b"235 2.7.0 Authentication successful\r\n")
+                        .await?;
+                }
+                _ => {
+                    w.write_all(b"535 5.7.8 Authentication failed\r\n").await?;
+                }
+            }
         } else if upper.starts_with("MAIL FROM:") {
+            if !authed {
+                w.write_all(b"530 5.7.0 Authentication required\r\n")
+                    .await?;
+                continue;
+            }
             rcpts.clear();
             w.write_all(b"250 2.1.0 OK\r\n").await?;
         } else if upper.starts_with("RCPT TO:") {
+            if !authed {
+                w.write_all(b"530 5.7.0 Authentication required\r\n")
+                    .await?;
+                continue;
+            }
             let addr = cmd[8..].trim();
             match validate_smtp_recipient(addr) {
                 Ok(parsed) => {
@@ -146,7 +190,17 @@ pub async fn handle_smtp_session(
                 }
                 data.push_str(&line);
             }
-            let parsed = parse_rfc5322_message(&data);
+            let mut parsed = parse_rfc5322_message(&data);
+            for r_addr in &rcpts {
+                let in_visible = parsed
+                    .to
+                    .iter()
+                    .chain(parsed.cc.iter())
+                    .any(|v| v.eq_ignore_ascii_case(r_addr));
+                if !in_visible {
+                    parsed.bcc.push(r_addr.clone());
+                }
+            }
             submitted.push((rcpts.clone(), parsed));
             rcpts.clear();
             w.write_all(b"250 2.0.0 Queued for PQ sealing\r\n").await?;

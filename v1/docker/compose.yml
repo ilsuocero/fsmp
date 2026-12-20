@@ -1,13 +1,14 @@
 services:
   directory:
+    image: fsmp-v1:0.10.0
     build:
       context: ..
       dockerfile: docker/Dockerfile
     command: ["fsmp-directory"]
     environment:
       FSMP_BIND_ADDR: "0.0.0.0:8101"
-      FSMP_DOMAIN: "${FSMP_DOMAIN:-staging.example.org}"
-      FSMP_POLICY: "${FSMP_POLICY:-org_only}"
+      FSMP_DOMAIN: "${FSMP_DOMAIN:-fsmpmail.me}"
+      FSMP_POLICY: "${FSMP_POLICY:-open_provider}"
       FSMP_DATA_DIR: "/data"
     volumes:
       - dir_data:/data
@@ -15,9 +16,9 @@ services:
       - "127.0.0.1:8101:8101"
 
   witness-1:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
+    image: fsmp-v1:0.10.0
+    depends_on:
+      - directory
     command: ["fsmp-witness"]
     environment:
       FSMP_BIND_ADDR: "0.0.0.0:8102"
@@ -28,9 +29,9 @@ services:
       - "127.0.0.1:8102:8102"
 
   witness-2:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
+    image: fsmp-v1:0.10.0
+    depends_on:
+      - directory
     command: ["fsmp-witness"]
     environment:
       FSMP_BIND_ADDR: "0.0.0.0:8102"
@@ -41,9 +42,9 @@ services:
       - "127.0.0.1:8105:8102"
 
   dropbox:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
+    image: fsmp-v1:0.10.0
+    depends_on:
+      - directory
     command: ["fsmp-dropbox"]
     environment:
       FSMP_BIND_ADDR: "0.0.0.0:8103"
@@ -55,9 +56,9 @@ services:
       - "127.0.0.1:8103:8103"
 
   ohttp:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
+    image: fsmp-v1:0.10.0
+    depends_on:
+      - directory
     command: ["fsmp-ohttp"]
     environment:
       FSMP_BIND_ADDR: "0.0.0.0:8104"

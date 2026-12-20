@@ -1,6 +1,7 @@
 //! Encrypted-at-rest local vault and persistent mailbox database with stable IMAP UIDs.
 
 pub mod cipher_store;
+pub mod contacts_db;
 pub mod mailbox_db;
 
 use thiserror::Error;

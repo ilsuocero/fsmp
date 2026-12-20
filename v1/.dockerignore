@@ -1,0 +1,10 @@
+target/
+**/target/
+data/
+**/data/
+docker/
+*.sqlite
+*.sqlite-*
+*.fsmp-vault
+*.fsmp-share
+.git/
