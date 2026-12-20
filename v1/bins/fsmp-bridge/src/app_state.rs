@@ -34,6 +34,21 @@ pub struct AdminOrgsStore {
     pub orgs: Vec<ManagedOrg>,
 }
 
+/// Active Desktop pairing session waiting for the Phone to scan Desktop's QR code.
+pub struct PendingReceiveSession {
+    pub created_at_s: u64,
+    pub expires_at_s: u64,
+    pub dropbox_url: String,
+    pub ohttp_url: String,
+    pub resp_blob_id: [u8; 32],
+    pub qr_secret: [u8; 32],
+    pub pin: String,
+    pub device_id: [u8; 16],
+    pub device_sign_seed: Zeroizing<[u8; 32]>,
+    pub device_spk_sk: Zeroizing<Vec<u8>>,
+    pub device_spk_pk: fsmp_crypto::XWingPublicKey,
+}
+
 #[derive(Clone)]
 pub struct AppRuntime {
     pub data_dir: PathBuf,
@@ -46,6 +61,7 @@ pub struct AppRuntime {
     pub allow_local: bool,
     pub accounts: Arc<Mutex<AccountsStore>>,
     pub admin_orgs: Arc<Mutex<AdminOrgsStore>>,
+    pub pending_receive: Arc<Mutex<Option<PendingReceiveSession>>>,
     pub poll_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -104,6 +120,7 @@ impl AppRuntime {
             allow_local,
             accounts: Arc::new(Mutex::new(accounts)),
             admin_orgs: Arc::new(Mutex::new(admin_orgs)),
+            pending_receive: Arc::new(Mutex::new(None)),
             poll_notify: Arc::new(tokio::sync::Notify::new()),
         })
     }

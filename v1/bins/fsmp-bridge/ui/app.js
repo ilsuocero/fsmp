@@ -19,6 +19,8 @@
 
   if (shell === "android") {
     document.querySelectorAll(".desktop-only").forEach((el) => el.classList.add("hidden"));
+  } else {
+    document.querySelectorAll(".mobile-only").forEach((el) => el.classList.add("hidden"));
   }
 
   const $ = (id) => document.getElementById(id);
@@ -93,6 +95,7 @@
       compose: "New Encrypted Message",
       contacts: "QR Contacts & Anchored Domains",
       accounts: "Accounts & Setup",
+      backup: "Backup & Recovery",
       bridge: "Thunderbird / K-9 Bridge",
       admin: "Domain Admin (Org)",
     };
@@ -112,6 +115,9 @@
     } else if (v === "accounts") {
       $("view-accounts").classList.remove("hidden");
       renderAccounts();
+    } else if (v === "backup") {
+      $("view-backup").classList.remove("hidden");
+      if (window.FsmpPairing) window.FsmpPairing.refreshBackupView();
     } else if (v === "bridge") {
       $("view-bridge").classList.remove("hidden");
       renderBridgeInfo();
@@ -150,6 +156,7 @@
       $("unreadBadge").textContent = cur ? cur.unread_count : 0;
       if (currentView === "inbox" || currentView === "sent") loadMessages();
       if (currentView === "accounts") renderAccounts();
+      if (currentView === "backup" && window.FsmpPairing) window.FsmpPairing.refreshBackupView();
       if (currentView === "bridge") renderBridgeInfo();
     } catch (e) {
       toast("Status error: " + e.message, true);
@@ -214,14 +221,30 @@
         const qr = a.self_card_qr_svg
           ? `<div style="margin-top:8px">${a.self_card_qr_svg}<div class="code-box">${esc(a.self_card_uri)}</div></div>`
           : "";
+        const linkBtn =
+          shell === "android"
+            ? `<button class="btn btn-ghost btn-sm" data-link-desktop="${esc(a.address)}">🖥️ Link Desktop (Scan QR)</button>`
+            : `<button class="btn btn-ghost btn-sm" data-link-export="${esc(a.address)}">📱 Link Phone</button>`;
         return `<div class="kv-row" style="flex-direction:column;align-items:stretch">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
             <div><strong>${esc(a.address)}</strong><div class="muted">${esc(a.policy)} • Dropbox: ${esc(a.dropbox_url)} • OHTTP: ${esc(a.ohttp_relay_url)}${esc(exp)}</div></div>
-            <button class="btn btn-danger" data-del="${esc(a.address)}">Remove</button>
+            <div class="row-gap">${linkBtn}<button class="btn btn-ghost btn-sm" data-backup="${esc(a.address)}">💾 Backup</button><button class="btn btn-danger" data-del="${esc(a.address)}">Remove</button></div>
           </div>${qr}
         </div>`;
       })
       .join("");
+    box.querySelectorAll("[data-link-export]").forEach((btn) => {
+      btn.onclick = () => window.FsmpPairing?.openExportPairing(btn.dataset.linkExport);
+    });
+    box.querySelectorAll("[data-link-desktop]").forEach((btn) => {
+      btn.onclick = () => window.FsmpPairing?.openFulfillDesktop(btn.dataset.linkDesktop);
+    });
+    box.querySelectorAll("[data-backup]").forEach((btn) => {
+      btn.onclick = () => {
+        window.FsmpPairing?.selectBackupAccount(btn.dataset.backup);
+        switchView("backup");
+      };
+    });
     box.querySelectorAll("[data-del]").forEach((btn) => {
       btn.onclick = async () => {
         await api("/api/accounts/delete", "POST", { address: btn.dataset.del });
@@ -431,6 +454,20 @@
       ].filter(Boolean).join("\n");
       toast("Offline vault generated!");
     } catch (e) { toast("Domain setup error: " + e.message, true); }
+  };
+
+  window.FsmpApp = {
+    api,
+    toast,
+    esc,
+    shell,
+    bindCombo,
+    readCombo,
+    getState: () => state,
+    getActiveAccount: () => activeAccount,
+    setActiveAccount: (a) => { activeAccount = a; },
+    refreshStatus,
+    switchView,
   };
 
   refreshStatus();

@@ -26,6 +26,7 @@
         <button class="nav-item" data-view="sent">📤 Sent</button>
         <button class="nav-item" data-view="contacts">🔑 QR Contacts &amp; Pins</button>
         <button class="nav-item" data-view="accounts">➕ Accounts &amp; Setup</button>
+        <button class="nav-item" data-view="backup">🛟 Backup &amp; Recovery</button>
         <button class="nav-item" data-view="bridge">🔌 Thunderbird Bridge</button>
         <button class="nav-item desktop-only" data-view="admin">🏢 Domain Admin (Org)</button>
       </nav>
@@ -145,9 +146,162 @@
           </div>
         </div>
 
+        <!-- Bidirectional Link Existing Account Card -->
+        <div class="card">
+          <h3>🔗 Link Existing Account</h3>
+
+          <!-- Desktop Mode: Desktop ALWAYS emits QR -->
+          <div class="desktop-only">
+            <p class="muted"><strong>Receive an account from your Phone:</strong> Desktop always displays the QR code. On your phone, open the account row → <em>Link Desktop (Scan QR)</em>, scan this QR and enter the 6-digit PIN.</p>
+            <div class="grid-2">
+              <div>
+                <label>Blind Dropbox (HTTPS)</label>
+                <select id="rxDbxSel" class="select">
+                  <option value="https://dbx.fsmpmail.me">https://dbx.fsmpmail.me</option>
+                  <option value="__custom__">Custom URL...</option>
+                </select>
+                <input id="rxDbxCustom" class="input hidden" style="margin-top:6px" placeholder="https://dbx.example.org" />
+              </div>
+              <div>
+                <label>OHTTP Relay (HTTPS)</label>
+                <select id="rxOhttpSel" class="select">
+                  <option value="https://ohttp.fsmpmail.me">https://ohttp.fsmpmail.me</option>
+                  <option value="__custom__">Custom URL...</option>
+                </select>
+                <input id="rxOhttpCustom" class="input hidden" style="margin-top:6px" placeholder="https://ohttp.example.org" />
+              </div>
+            </div>
+            <div class="row-gap">
+              <button class="btn btn-primary" id="btnStartReceiveDesktop">Generate Desktop Pairing QR</button>
+              <button class="btn btn-ghost hidden" id="btnCancelReceiveDesktop">Cancel</button>
+            </div>
+            <div id="rxDesktopOut" class="invite-box hidden">
+              <div class="qr-panel" id="rxDesktopQr"></div>
+              <div class="grow">
+                <div class="pin-label">One-Time 6-Digit PIN</div>
+                <div class="pin-code" id="rxDesktopPin">------</div>
+                <p class="muted" id="rxDesktopStatus">Waiting for phone to scan...</p>
+                <label>Pairing URI (fallback if camera unavailable)</label>
+                <textarea id="rxDesktopUri" class="textarea" rows="3" readonly></textarea>
+                <button class="btn btn-ghost btn-sm" id="btnCopyRxUri">Copy URI</button>
+              </div>
+            </div>
+            <details style="margin-top:12px">
+              <summary class="muted" style="cursor:pointer">Or import a Desktop Pairing URI (<code>fsmp1://pair-in/...</code>)</summary>
+              <label>Pairing URI</label>
+              <textarea id="deskImpUri" class="textarea" rows="3" placeholder="fsmp1://pair-in/..."></textarea>
+              <label>6-digit PIN</label>
+              <input id="deskImpPin" class="input" maxlength="6" placeholder="123456" />
+              <button class="btn btn-ghost" id="btnDeskImportPairing">Import Account</button>
+            </details>
+          </div>
+
+          <!-- Android / Phone Mode: Scan Desktop QR -->
+          <div class="mobile-only">
+            <p class="muted"><strong>Link an account from your Desktop:</strong> click <em>Link Phone</em> on Desktop to display its QR code, then scan it below and enter the 6-digit PIN.</p>
+            <div class="row-gap">
+              <button class="btn btn-primary" id="btnScanImpQr">📷 Scan Desktop QR</button>
+              <button class="btn btn-ghost hidden" id="btnStopImpQr">Stop Camera</button>
+            </div>
+            <video id="impQrVideo" class="cam-video hidden" playsinline muted></video>
+            <p class="muted hidden" id="impQrStatus"></p>
+            <label>Pairing URI (<code>fsmp1://pair-in/...</code>)</label>
+            <textarea id="impPairUri" class="textarea" rows="3" placeholder="fsmp1://pair-in/..."></textarea>
+            <label>6-digit PIN shown on Desktop</label>
+            <input id="impPairPin" class="input" inputmode="numeric" maxlength="6" placeholder="123456" />
+            <button class="btn btn-primary btn-block" id="btnImportPairing">Link Account</button>
+          </div>
+        </div>
+
+        <!-- Inline Pairing Modal (Export to Phone on Desktop / Scan Desktop QR on Phone) -->
+        <div id="pairModal" class="card hidden" style="border-color:var(--accent)">
+          <div class="row-between">
+            <h3 id="pairModalTitle">Device Pairing</h3>
+            <button class="btn btn-ghost btn-sm" id="btnClosePairModal">✕ Close</button>
+          </div>
+          <div id="pairExportPanel" class="hidden">
+            <p class="muted">On your Phone, open <strong>Accounts &amp; Setup → Link Existing Account</strong>, scan this QR code and enter the 6-digit PIN. Expires in 5 minutes.</p>
+            <div class="invite-box">
+              <div class="qr-panel" id="pairExportQr"></div>
+              <div class="grow">
+                <div class="pin-label">One-Time 6-Digit PIN</div>
+                <div class="pin-code" id="pairExportPin">------</div>
+                <label>Pairing URI (<code>fsmp1://pair-in/...</code>)</label>
+                <textarea id="pairExportUri" class="textarea" rows="3" readonly></textarea>
+                <button class="btn btn-ghost btn-sm" id="btnCopyExportUri">Copy URI</button>
+              </div>
+            </div>
+          </div>
+          <div id="pairFulfillPanel" class="hidden">
+            <p class="muted">On your Desktop, open <strong>Accounts &amp; Setup → Generate Desktop Pairing QR</strong>. Scan that QR code with your Phone below and enter the 6-digit PIN shown on Desktop.</p>
+            <div class="row-gap">
+              <button class="btn btn-primary" id="btnScanFulfillQr">📷 Scan Desktop QR</button>
+              <button class="btn btn-ghost hidden" id="btnStopFulfillQr">Stop Camera</button>
+            </div>
+            <video id="fulfillQrVideo" class="cam-video hidden" playsinline muted></video>
+            <p class="muted hidden" id="fulfillQrStatus"></p>
+            <label>Desktop Pairing URI (<code>fsmp1://pair-desktop/...</code>)</label>
+            <textarea id="fulfillPairUri" class="textarea" rows="3" placeholder="fsmp1://pair-desktop/..."></textarea>
+            <label>6-digit PIN shown on Desktop</label>
+            <input id="fulfillPairPin" class="input" inputmode="numeric" maxlength="6" placeholder="123456" />
+            <button class="btn btn-primary btn-block" id="btnSubmitFulfill">Authorize &amp; Link Desktop</button>
+          </div>
+        </div>
+
         <div class="card">
           <h3>Accounts configured on this device</h3>
           <div id="accountsList"></div>
+        </div>
+      </section>
+
+      <!-- Sovereign Backup & Recovery View (Desktop + Android) -->
+      <section id="view-backup" class="view hidden">
+        <div class="card">
+          <h3>Export Recovery Backup</h3>
+          <label>Account to back up</label>
+          <select id="bkAccountSelect" class="select"></select>
+          <div class="grid-2" style="margin-top:10px">
+            <div class="subcard">
+              <h4>🔐 Option 1 — Single Password-Protected File (<code>.fsmp-backup</code>)</h4>
+              <p class="muted">Encrypted with Argon2id + XChaCha20-Poly1305. Keep the file and passphrase separately.</p>
+              <label>Backup passphrase (min 8 chars)</label>
+              <input id="bkPw1" class="input" type="password" placeholder="Strong passphrase" />
+              <label>Confirm passphrase</label>
+              <input id="bkPw2" class="input" type="password" placeholder="Repeat passphrase" />
+              <button class="btn btn-primary btn-block" id="btnExportPw">Export Password Backup</button>
+              <div id="bkPwOut" class="hidden" style="margin-top:10px"></div>
+            </div>
+            <div class="subcard">
+              <h4>🧩 Option 2 — 5 Passwordless Files (3-of-5 Feldman VSS)</h4>
+              <p class="muted">Splits a random recovery key into 5 independent <code>.fsmp-share</code> files. Store them in 5 different places: <strong>any 3 of 5</strong> resurrect your account with <strong>zero password</strong>.</p>
+              <button class="btn btn-primary btn-block" id="btnExportShares">Generate 5 Recovery Shares</button>
+              <div id="bkSharesOut" class="hidden" style="margin-top:10px"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Restore / Resurrect Account</h3>
+          <div class="grid-2">
+            <div class="subcard">
+              <h4>🔐 Restore from Password File (<code>.fsmp-backup</code>)</h4>
+              <label>Select <code>.fsmp-backup</code> file</label>
+              <input id="rsPwFile" class="input" type="file" accept=".fsmp-backup,.json,application/json,text/plain" />
+              <label>Backup passphrase</label>
+              <input id="rsPwPass" class="input" type="password" placeholder="Enter backup passphrase" />
+              <button class="btn btn-primary btn-block" id="btnRestorePw">Restore Account</button>
+            </div>
+            <div class="subcard">
+              <h4>🧩 Restore from 3-of-5 Passwordless Shares (<code>.fsmp-share</code>)</h4>
+              <label>Add <code>.fsmp-share</code> files (pick 3+ at once or one by one)</label>
+              <input id="rsSharesFiles" class="input" type="file" multiple accept=".fsmp-share,.json,application/json,text/plain" />
+              <div id="rsSharesList" class="share-chips" style="margin-top:8px"></div>
+              <div class="row-gap">
+                <button class="btn btn-primary" id="btnRestoreShares">Resurrect Account (3+ Shares)</button>
+                <button class="btn btn-ghost btn-sm" id="btnClearShares">Clear</button>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -188,7 +342,7 @@
           </div>
           <button class="btn btn-primary" id="btnCreateInvite">Generate One-Time Invite + QR</button>
           <div id="admInviteOut" class="hidden invite-box">
-            <div id="admInviteQr"></div>
+            <div class="qr-panel" id="admInviteQr"></div>
             <div class="grow">
               <label>Invite URI to share with the user</label>
               <textarea id="admInviteUri" class="textarea" rows="4" readonly></textarea>
@@ -225,5 +379,6 @@
     </main>
   </div>
   <script src="/app.js"></script>
+  <script src="/pairing.js"></script>
 </body>
 </html>

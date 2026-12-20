@@ -26,12 +26,14 @@ use crate::{
     poller::{poll_once, refill_otks_if_needed},
     serve::DEFAULT_DOH_ENDPOINTS,
     smtp::handle_smtp_session,
-    ui_api, ui_api_admin, ui_api_mail,
+    ui_api, ui_api_admin, ui_api_mail, ui_api_pairing, ui_api_pairing_rx, ui_api_recovery,
+    ui_api_recovery_vss,
 };
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 const APP_JS: &str = include_str!("../ui/app.js");
+const PAIRING_JS: &str = include_str!("../ui/pairing.js");
 
 pub struct AppDaemonConfig {
     pub data_dir: PathBuf,
@@ -86,11 +88,26 @@ async fn serve_js() -> impl IntoResponse {
     )
 }
 
+async fn serve_pairing_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        PAIRING_JS,
+    )
+}
+
 pub fn build_app_router(rt: AppRuntime) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/style.css", get(serve_css))
         .route("/app.js", get(serve_js))
+        .route("/pairing.js", get(serve_pairing_js))
         .route("/health", get(ui_api::health))
         .route("/api/status", get(ui_api::get_status))
         .route("/api/accounts/open", post(ui_api::create_open_account))
@@ -129,6 +146,43 @@ pub fn build_app_router(rt: AppRuntime) -> Router {
             post(ui_api_admin::admin_revoke_user),
         )
         .route("/api/admin/health", post(ui_api_admin::admin_health))
+        .route(
+            "/api/pairing/export-start",
+            post(ui_api_pairing::export_start),
+        )
+        .route("/api/pairing/import", post(ui_api_pairing::import_pairing))
+        .route(
+            "/api/pairing/receive-start",
+            post(ui_api_pairing_rx::receive_start),
+        )
+        .route(
+            "/api/pairing/fulfill-desktop",
+            post(ui_api_pairing_rx::fulfill_desktop),
+        )
+        .route(
+            "/api/pairing/receive-poll",
+            post(ui_api_pairing_rx::receive_poll),
+        )
+        .route(
+            "/api/pairing/receive-cancel",
+            post(ui_api_pairing_rx::receive_cancel),
+        )
+        .route(
+            "/api/recovery/export-password",
+            post(ui_api_recovery::export_password),
+        )
+        .route(
+            "/api/recovery/restore-password",
+            post(ui_api_recovery::restore_password),
+        )
+        .route(
+            "/api/recovery/export-shares",
+            post(ui_api_recovery_vss::export_shares),
+        )
+        .route(
+            "/api/recovery/restore-shares",
+            post(ui_api_recovery_vss::restore_shares),
+        )
         .with_state(rt)
 }
 

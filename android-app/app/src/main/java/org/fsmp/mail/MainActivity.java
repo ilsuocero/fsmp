@@ -12,7 +12,9 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
@@ -25,6 +27,13 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
 import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import android.content.ContentValues;
 
 public class MainActivity extends Activity {
     private static final int REQ_CAMERA_PERM = 2003;
@@ -104,6 +113,7 @@ public class MainActivity extends Activity {
                 try {
                     Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                     intent.setType("*/*");
                     startActivityForResult(Intent.createChooser(intent, "Select file"), REQ_FILE_CHOOSER);
                     return true;
@@ -159,9 +169,18 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_FILE_CHOOSER && filePathCallback != null) {
-            Uri[] results = (resultCode == RESULT_OK && data != null && data.getData() != null)
-                    ? new Uri[]{data.getData()}
-                    : null;
+            Uri[] results = null;
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                    int n = data.getClipData().getItemCount();
+                    results = new Uri[n];
+                    for (int i = 0; i < n; i++) {
+                        results[i] = data.getClipData().getItemAt(i).getUri();
+                    }
+                } else if (data.getData() != null) {
+                    results = new Uri[]{data.getData()};
+                }
+            }
             filePathCallback.onReceiveValue(results);
             filePathCallback = null;
         }
@@ -204,6 +223,69 @@ public class MainActivity extends Activity {
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText(label != null ? label : "FSMP", text != null ? text : ""));
             }
+            return "{\"ok\":true}";
+        }
+
+        @JavascriptInterface
+        public String saveBackupFile(String filename, String content) {
+            JSONObject resp = new JSONObject();
+            try {
+                String safeName = (filename == null ? "fsmp-backup.json" : filename)
+                        .replaceAll("[/\\\\:*?\"<>|]", "_");
+                byte[] bytes = (content == null ? "" : content).getBytes(StandardCharsets.UTF_8);
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                    cv.put(MediaStore.Downloads.MIME_TYPE, "application/json");
+                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FSMP-Recovery");
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (uri == null) {
+                        resp.put("ok", false);
+                        resp.put("error", "MediaStore insert failed");
+                        return resp.toString();
+                    }
+                    try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                        if (os == null) throw new IllegalStateException("output stream unavailable");
+                        os.write(bytes);
+                    }
+                    resp.put("ok", true);
+                    resp.put("path", "Downloads/FSMP-Recovery/" + safeName);
+                } else {
+                    File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir != null && !dir.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        dir.mkdirs();
+                    }
+                    File out = new File(dir != null ? dir : getFilesDir(), safeName);
+                    try (FileOutputStream fos = new FileOutputStream(out)) {
+                        fos.write(bytes);
+                    }
+                    resp.put("ok", true);
+                    resp.put("path", out.getAbsolutePath());
+                }
+            } catch (Exception e) {
+                try {
+                    resp.put("ok", false);
+                    resp.put("error", String.valueOf(e.getMessage()));
+                } catch (Exception ignored) {}
+            }
+            return resp.toString();
+        }
+
+        @JavascriptInterface
+        public String shareBackupFile(String filename, String content) {
+            String safeName = (filename == null ? "fsmp-backup.json" : filename)
+                    .replaceAll("[/\\\\:*?\"<>|]", "_");
+            String body = content == null ? "" : content;
+            runOnUiThread(() -> {
+                try {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("text/plain");
+                    send.putExtra(Intent.EXTRA_SUBJECT, safeName);
+                    send.putExtra(Intent.EXTRA_TEXT, body);
+                    startActivity(Intent.createChooser(send, "Share " + safeName));
+                } catch (Exception ignored) {}
+            });
             return "{\"ok\":true}";
         }
 
