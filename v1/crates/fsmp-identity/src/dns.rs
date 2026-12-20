@@ -201,14 +201,30 @@ impl DohResolver {
         fqdn: &str,
     ) -> Result<ResolvedDnsRecord, IdentityError> {
         let name = format!("_fsmp.{fqdn}");
-        let resp = self
-            .client
-            .get(endpoint)
-            .query(&[("name", name.as_str()), ("type", "TXT")])
-            .header("accept", "application/dns-json")
-            .send()
-            .await
-            .map_err(|e| IdentityError::Dns(e.to_string()))?;
+        let mut last_err = String::new();
+        let mut resp_opt = None;
+        for attempt in 0..2 {
+            match self
+                .client
+                .get(endpoint)
+                .query(&[("name", name.as_str()), ("type", "TXT")])
+                .header("accept", "application/dns-json")
+                .send()
+                .await
+            {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        }
+        let resp = resp_opt.ok_or(IdentityError::Dns(last_err))?;
         if !resp.status().is_success() {
             return Err(IdentityError::Dns(format!("DoH status {}", resp.status())));
         }

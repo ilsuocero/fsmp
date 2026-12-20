@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>FSMP Mail 0.10.0</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">F</div>
+        <div>
+          <div class="brand-name">FSMP Mail</div>
+          <div class="brand-ver" id="verLabel">v0.10.0 • PQ</div>
+        </div>
+      </div>
+
+      <label class="side-label">Account attivo</label>
+      <select id="accountSelect" class="select"></select>
+      <button class="btn btn-primary btn-block" id="btnCompose">+ Scrivi</button>
+
+      <nav class="nav">
+        <button class="nav-item active" data-view="inbox">📥 Posta in arrivo <span class="badge" id="unreadBadge">0</span></button>
+        <button class="nav-item" data-view="sent">📤 Inviati</button>
+        <button class="nav-item" data-view="contacts">🔑 Contatti QR &amp; Pin</button>
+        <button class="nav-item" data-view="accounts">➕ Account &amp; Setup</button>
+        <button class="nav-item" data-view="bridge">🔌 Bridge Thunderbird</button>
+        <button class="nav-item desktop-only" data-view="admin">🏢 Admin Dominio (Org)</button>
+      </nav>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <h1 id="viewTitle">Posta in arrivo</h1>
+        <div class="topbar-actions">
+          <button class="btn btn-ghost" id="btnRefresh">↻ Aggiorna</button>
+        </div>
+      </header>
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- Inbox / Sent View -->
+      <section id="view-messages" class="view">
+        <div id="msgList" class="msg-list"></div>
+        <div id="msgReader" class="card reader hidden">
+          <button class="btn btn-ghost" id="btnCloseReader">← Indietro</button>
+          <h2 id="rdSubject"></h2>
+          <div class="rd-meta">
+            <div><strong>Da:</strong> <span id="rdFrom"></span></div>
+            <div><strong>A:</strong> <span id="rdTo"></span></div>
+            <div id="rdTrustWrap"></div>
+          </div>
+          <pre id="rdBody" class="rd-body"></pre>
+        </div>
+      </section>
+
+      <!-- Compose View -->
+      <section id="view-compose" class="view hidden">
+        <div class="card">
+          <label>Da</label>
+          <input id="cmpFrom" class="input" readonly />
+          <label>A (indirizzi <code>.fsmp.alt</code> separati da virgola)</label>
+          <input id="cmpTo" class="input" placeholder="mario@narrasite.com.fsmp.alt" />
+          <label>CC (opzionale)</label>
+          <input id="cmpCc" class="input" placeholder="" />
+          <label>Oggetto</label>
+          <input id="cmpSubject" class="input" placeholder="Oggetto del messaggio" />
+          <label>Messaggio</label>
+          <textarea id="cmpBody" class="textarea" rows="9" placeholder="Scrivi il tuo messaggio cifrato post-quantum..."></textarea>
+          <div class="row-end">
+            <button class="btn btn-primary" id="btnSendMail">🔒 Cifra e Invia</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Contacts QR & Pinned Domains -->
+      <section id="view-contacts" class="view hidden">
+        <div class="card">
+          <h3>Importa Contatto QR (<code>.key.fsmp.alt</code>)</h3>
+          <textarea id="impCardUri" class="textarea" rows="3" placeholder="fsmp1://card/..."></textarea>
+          <button class="btn btn-primary" id="btnImportCard">Importa e Verifica</button>
+        </div>
+        <div class="card">
+          <h3>Contatti Pinned</h3>
+          <div id="contactsList" class="kv-list"></div>
+        </div>
+        <div class="card">
+          <h3>Domini Ancorati (DNSSEC vs TOFU)</h3>
+          <div id="pinsList" class="kv-list"></div>
+        </div>
+      </section>
+
+      <!-- Accounts Onboarding View -->
+      <section id="view-accounts" class="view hidden">
+        <div class="grid-3">
+          <div class="card">
+            <h3>🌐 Casella Pubblica</h3>
+            <p class="muted">Crea subito un indirizzo su un provider aperto (es. <code>fsmpmail.me</code>).</p>
+            <label>Nome</label>
+            <input id="openLocal" class="input" placeholder="roberto" />
+            <label>Dominio</label>
+            <input id="openDomain" class="input" value="fsmpmail.me" />
+            <label>Relay OHTTP (cross-VPS consigliato)</label>
+            <input id="openOhttp" class="input" value="https://ohttp.narrasite.com" />
+            <button class="btn btn-primary btn-block" id="btnCreateOpen">Crea Casella Pubblica</button>
+          </div>
+
+          <div class="card">
+            <h3>🏢 Invito Aziendale (Org)</h3>
+            <p class="muted">Attiva una casella aziendale con il codice monouso ricevuto dall'admin. Le chiavi nascono solo qui.</p>
+            <label>Codice / URI Invito</label>
+            <textarea id="inviteUri" class="textarea" rows="4" placeholder="fsmp1://invite/..."></textarea>
+            <button class="btn btn-primary btn-block" id="btnActivateInvite">Attiva Casella Aziendale</button>
+          </div>
+
+          <div class="card">
+            <h3>🔒 Solo Chiave / QR (Zero-DNS)</h3>
+            <p class="muted">Identità sovrana 128-bit <code>.key.fsmp.alt</code> senza directory.</p>
+            <label>Nome locale</label>
+            <input id="scLocal" class="input" placeholder="roberto" />
+            <label>Hint (opzionale)</label>
+            <input id="scHint" class="input" placeholder="privato" />
+            <label>Dropbox HTTPS</label>
+            <input id="scDbx" class="input" value="https://dbx.fsmpmail.me" />
+            <label>OHTTP HTTPS</label>
+            <input id="scOhttp" class="input" value="https://ohttp.narrasite.com" />
+            <button class="btn btn-primary btn-block" id="btnCreateSelfCert">Genera Identità QR</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Account configurati su questo dispositivo</h3>
+          <div id="accountsList"></div>
+        </div>
+      </section>
+
+      <!-- Thunderbird Bridge Info -->
+      <section id="view-bridge" class="view hidden">
+        <div class="card">
+          <h3>Configurazione Thunderbird / K-9 Mail</h3>
+          <p class="muted">Usa il bridge loopback integrato (l'account principale selezionabile è il primo in lista).</p>
+          <div id="bridgeInfo" class="kv-list"></div>
+        </div>
+      </section>
+
+      <!-- Desktop-Only Org Admin Console -->
+      <section id="view-admin" class="view hidden">
+        <div class="card">
+          <h3>1. Connetti un Dominio Esistente (es. <code>narrasite.com</code>)</h3>
+          <div class="grid-2">
+            <div><label>Dominio FQDN</label><input id="admConnFqdn" class="input" placeholder="narrasite.com" /></div>
+            <div><label>Admin Token</label><input id="admConnTok" class="input" type="password" placeholder="FSMP_ADMIN_TOKEN" /></div>
+          </div>
+          <button class="btn btn-primary" id="btnConnectOrg">Connetti Dominio</button>
+        </div>
+
+        <div class="card">
+          <h3>2. Gestione Utenti e Inviti QR</h3>
+          <label>Dominio gestito</label>
+          <select id="admOrgSelect" class="select"></select>
+          <div class="row-gap">
+            <button class="btn btn-ghost" id="btnAdmHealth">Verifica Salute VPS</button>
+            <button class="btn btn-ghost" id="btnAdmList">Aggiorna Lista</button>
+          </div>
+          <div id="admHealthOut" class="code-box hidden"></div>
+
+          <div class="divider"></div>
+          <div class="grid-2">
+            <div><label>Nuovo indirizzo dipendente</label><input id="admInvAddr" class="input" placeholder="mario@narrasite.com.fsmp.alt" /></div>
+            <div><label>Scadenza (ore)</label><input id="admInvTtl" class="input" type="number" value="24" min="1" max="168" /></div>
+          </div>
+          <button class="btn btn-primary" id="btnCreateInvite">Genera Invito Monouso + QR</button>
+          <div id="admInviteOut" class="hidden invite-box">
+            <div id="admInviteQr"></div>
+            <div class="grow">
+              <label>URI Invito da consegnare al dipendente</label>
+              <textarea id="admInviteUri" class="textarea" rows="4" readonly></textarea>
+              <button class="btn btn-ghost" id="btnCopyInvite">Copia URI</button>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+          <h4>Utenti attivi / revocati</h4>
+          <div id="admUsersList"></div>
+          <h4>Inviti creati</h4>
+          <div id="admInvitesList"></div>
+        </div>
+
+        <div class="card">
+          <h3>3. Wizard Setup Nuovo Dominio (Offline — ex <code>/setup</code>)</h3>
+          <p class="muted">Genera la chiave root <code>K_domain</code> sul tuo PC (mai su Internet) e stampa i record DNS pronti da copiare.</p>
+          <div class="grid-2">
+            <div><label>Nuovo dominio FQDN</label><input id="admNewFqdn" class="input" placeholder="robertomantega.com" /></div>
+            <div>
+              <label>Policy</label>
+              <select id="admNewPolicy" class="select">
+                <option value="org_only">org_only (aziendale con inviti)</option>
+                <option value="open_provider">open_provider (aperto al pubblico)</option>
+              </select>
+            </div>
+            <div><label>Passphrase vault offline (min 8 car.)</label><input id="admNewPass" class="input" type="password" /></div>
+            <div><label>Witness PKs esistenti (opz. CSV)</label><input id="admNewWitnesses" class="input" placeholder="vuoto = genera nuovo W1" /></div>
+          </div>
+          <button class="btn btn-primary" id="btnInitDomain">Genera Vault Offline + Record DNS</button>
+          <pre id="admInitOut" class="code-box hidden"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

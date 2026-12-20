@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use fsmp_bridge::{
     config::BridgeProfile,
     serve::{run_bridge_daemon, ServeArgs},
+    ui_server::{start_app_daemon, AppDaemonConfig},
 };
 use fsmp_crypto::{cbor_encode, random_bytes, Argon2Params, Ed25519Keypair, XWingKeypair};
 use fsmp_identity::{ContactCard, DeviceGrant, DomainPolicy, FsmpAddress, MembershipAttestation};
@@ -106,6 +107,26 @@ enum Commands {
         doh_endpoints: Vec<String>,
         #[arg(long, env = "FSMP_VAULT_PASS")]
         passphrase: String,
+    },
+    App {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7780")]
+        http_addr: SocketAddr,
+        #[arg(long, default_value = "127.0.0.1:1143")]
+        imap_addr: SocketAddr,
+        #[arg(long, default_value = "127.0.0.1:1025")]
+        smtp_addr: SocketAddr,
+        #[arg(long, default_value_t = false)]
+        strict_dnssec: bool,
+        #[arg(long, default_value_t = false)]
+        allow_local: bool,
+        #[arg(long, env = "FSMP_APP_SHELL", default_value = "cli")]
+        shell: String,
+        #[arg(long, env = "FSMP_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+        #[arg(long, env = "FSMP_VAULT_PASS")]
+        passphrase: Option<String>,
     },
 }
 
@@ -409,6 +430,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pow_bits: 10,
             })
             .await?;
+        }
+        Commands::App {
+            data_dir,
+            http_addr,
+            imap_addr,
+            smtp_addr,
+            strict_dnssec,
+            allow_local,
+            shell,
+            admin_token,
+            passphrase,
+        } => {
+            let handle = start_app_daemon(AppDaemonConfig {
+                data_dir,
+                http_addr,
+                imap_addr,
+                smtp_addr,
+                shell_kind: shell,
+                vault_pass: passphrase,
+                admin_token,
+                strict_dnssec,
+                allow_local,
+            })
+            .await?;
+            tracing::info!(url = %format!("http://{}/", handle.http_addr), "app UI listening");
+            std::future::pending::<()>().await;
         }
     }
     Ok(())

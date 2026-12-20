@@ -1,0 +1,401 @@
+// FSMP Mail 0.10.0 local WebUI — ZERO cryptography in JavaScript.
+// All crypto, DNS, OHTTP, KT, and Vault operations run strictly in Rust.
+(function () {
+  const token =
+    window.__FSMP_DESKTOP_TOKEN__ ||
+    (window.FsmpBridgeCtl && window.FsmpBridgeCtl.getAdminToken
+      ? window.FsmpBridgeCtl.getAdminToken()
+      : "");
+  const shell =
+    window.__FSMP_APP_SHELL__ ||
+    (window.FsmpBridgeCtl && window.FsmpBridgeCtl.getShell
+      ? window.FsmpBridgeCtl.getShell()
+      : "cli");
+
+  let state = { accounts: [], imap_addr: "127.0.0.1:1143", smtp_addr: "127.0.0.1:1025" };
+  let activeAccount = "";
+  let activeFolder = "INBOX";
+  let currentView = "inbox";
+
+  if (shell === "android") {
+    document.querySelectorAll(".desktop-only").forEach((el) => el.classList.add("hidden"));
+  }
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) =>
+    String(s ?? "").replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
+    );
+
+  function toast(msg, isErr = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.className = "toast" + (isErr ? " err" : "");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.add("hidden"), 5000);
+  }
+
+  async function api(path, method = "GET", body = null) {
+    const opts = {
+      method,
+      headers: { Authorization: "Bearer " + token },
+    };
+    if (body !== null) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    return data;
+  }
+
+  function trustBadge(header) {
+    const h = String(header || "");
+    if (h.includes("verified-org-dnssec") || h.includes("verified-open-provider;") || h.includes("verified-self-certifying")) {
+      return `<span class="trust-pill trust-gold">✓ ${esc(h.split(";")[0])}</span>`;
+    }
+    if (h.includes("tofu-no-dnssec")) {
+      return `<span class="trust-pill trust-tofu">⚠ TOFU (No DNSSEC)</span>`;
+    }
+    if (h.includes("local-sent")) {
+      return `<span class="trust-pill trust-gold">✓ Inviata PQ</span>`;
+    }
+    return `<span class="trust-pill trust-bad">${esc(h || "unverified")}</span>`;
+  }
+
+  function switchView(v) {
+    currentView = v;
+    document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
+    document.querySelectorAll(".view").forEach((s) => s.classList.add("hidden"));
+    const titles = {
+      inbox: "Posta in arrivo",
+      sent: "Inviati",
+      compose: "Nuovo messaggio cifrato",
+      contacts: "Contatti QR & Domini Ancorati",
+      accounts: "Account & Onboarding",
+      bridge: "Bridge Thunderbird / K-9",
+      admin: "Admin Dominio (Org)",
+    };
+    $("viewTitle").textContent = titles[v] || "FSMP Mail";
+    if (v === "inbox" || v === "sent") {
+      activeFolder = v === "inbox" ? "INBOX" : "Sent";
+      $("view-messages").classList.remove("hidden");
+      $("msgReader").classList.add("hidden");
+      $("msgList").classList.remove("hidden");
+      loadMessages();
+    } else if (v === "compose") {
+      $("cmpFrom").value = activeAccount || "(nessun account)";
+      $("view-compose").classList.remove("hidden");
+    } else if (v === "contacts") {
+      $("view-contacts").classList.remove("hidden");
+      loadContacts();
+    } else if (v === "accounts") {
+      $("view-accounts").classList.remove("hidden");
+      renderAccounts();
+    } else if (v === "bridge") {
+      $("view-bridge").classList.remove("hidden");
+      renderBridgeInfo();
+    } else if (v === "admin") {
+      $("view-admin").classList.remove("hidden");
+      loadAdminOrgs();
+    }
+  }
+
+  async function refreshStatus() {
+    try {
+      state = await api("/api/status");
+      $("verLabel").textContent = `v${state.version} • ${state.shell}`;
+      const sel = $("accountSelect");
+      const prev = activeAccount;
+      sel.innerHTML = "";
+      if (state.accounts.length === 0) {
+        const o = document.createElement("option");
+        o.value = "";
+        o.textContent = "(crea un account)";
+        sel.appendChild(o);
+        activeAccount = "";
+      } else {
+        state.accounts.forEach((a) => {
+          const o = document.createElement("option");
+          o.value = a.address;
+          o.textContent = `${a.address} (${a.policy})`;
+          sel.appendChild(o);
+        });
+        activeAccount = state.accounts.some((a) => a.address === prev)
+          ? prev
+          : state.accounts[0].address;
+        sel.value = activeAccount;
+      }
+      const cur = state.accounts.find((a) => a.address === activeAccount);
+      $("unreadBadge").textContent = cur ? cur.unread_count : 0;
+      if (currentView === "inbox" || currentView === "sent") loadMessages();
+      if (currentView === "accounts") renderAccounts();
+      if (currentView === "bridge") renderBridgeInfo();
+    } catch (e) {
+      toast("Errore stato: " + e.message, true);
+    }
+  }
+
+  async function loadMessages() {
+    const list = $("msgList");
+    if (!activeAccount) {
+      list.innerHTML = `<div class="card"><p class="muted">Nessun account configurato. Vai su <strong>Account &amp; Setup</strong> per crearne uno su <code>fsmpmail.me</code>, attivare un invito <code>narrasite.com</code> o generare una chiave QR.</p></div>`;
+      return;
+    }
+    try {
+      const data = await api(`/api/messages?account=${encodeURIComponent(activeAccount)}&folder=${activeFolder}`);
+      if (!data.messages.length) {
+        list.innerHTML = `<div class="card"><p class="muted">Nessun messaggio in ${activeFolder}.</p></div>`;
+        return;
+      }
+      list.innerHTML = data.messages
+        .map(
+          (m) => `
+          <div class="msg-row ${m.read ? "" : "unread"}" data-uid="${m.imap_uid}">
+            <div class="msg-top"><span>${esc(m.subject || "(senza oggetto)")}</span><span class="muted">${new Date(m.sent_at_s * 1000).toLocaleString()}</span></div>
+            <div class="msg-sub"><span>${esc(activeFolder === "INBOX" ? m.from : m.to.join(", "))}</span>${trustBadge(m.trust_header)}</div>
+          </div>`
+        )
+        .join("");
+      list.querySelectorAll(".msg-row").forEach((row) => {
+        row.onclick = async () => {
+          const uid = Number(row.dataset.uid);
+          const msg = data.messages.find((x) => x.imap_uid === uid);
+          if (!msg) return;
+          $("rdSubject").textContent = msg.subject || "(senza oggetto)";
+          $("rdFrom").textContent = msg.from;
+          $("rdTo").textContent = msg.to.join(", ") + (msg.cc.length ? " | CC: " + msg.cc.join(", ") : "");
+          $("rdTrustWrap").innerHTML = trustBadge(msg.trust_header) + ` <span class="muted">${esc(msg.trust_header)}</span>`;
+          $("rdBody").textContent = msg.body_text;
+          $("msgList").classList.add("hidden");
+          $("msgReader").classList.remove("hidden");
+          if (!msg.read && activeFolder === "INBOX") {
+            await api("/api/messages/read", "POST", { account: activeAccount, uid, read: true }).catch(() => {});
+            refreshStatus();
+          }
+        };
+      });
+    } catch (e) {
+      toast("Errore messaggi: " + e.message, true);
+    }
+  }
+
+  function renderAccounts() {
+    const box = $("accountsList");
+    if (!state.accounts.length) {
+      box.innerHTML = `<p class="muted">Nessun account ancora creato.</p>`;
+      return;
+    }
+    box.innerHTML = state.accounts
+      .map((a) => {
+        const exp = a.attestation_expires_at_s
+          ? ` • Attestazione valida fino a ${new Date(a.attestation_expires_at_s * 1000).toLocaleString()}`
+          : "";
+        const qr = a.self_card_qr_svg
+          ? `<div style="margin-top:8px">${a.self_card_qr_svg}<div class="code-box">${esc(a.self_card_uri)}</div></div>`
+          : "";
+        return `<div class="kv-row" style="flex-direction:column;align-items:stretch">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <div><strong>${esc(a.address)}</strong><div class="muted">${esc(a.policy)} • Dropbox: ${esc(a.dropbox_url)} • OHTTP: ${esc(a.ohttp_relay_url)}${esc(exp)}</div></div>
+            <button class="btn btn-danger" data-del="${esc(a.address)}">Rimuovi</button>
+          </div>${qr}
+        </div>`;
+      })
+      .join("");
+    box.querySelectorAll("[data-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        await api("/api/accounts/delete", "POST", { address: btn.dataset.del });
+        toast("Account rimosso");
+        refreshStatus();
+      };
+    });
+  }
+
+  function renderBridgeInfo() {
+    const p = state.accounts[0];
+    const box = $("bridgeInfo");
+    if (!p) {
+      box.innerHTML = `<p class="muted">Crea prima un account per vedere le credenziali loopback Thunderbird / K-9.</p>`;
+      return;
+    }
+    box.innerHTML = `
+      <div class="kv-row"><span>Username / Email</span><code>${esc(p.address)}</code></div>
+      <div class="kv-row"><span>Password locale</span><code>${esc(p.local_password)}</code></div>
+      <div class="kv-row"><span>IMAP (Sicurezza: Nessuna)</span><code>${esc(state.imap_addr)}</code></div>
+      <div class="kv-row"><span>SMTP (Sicurezza: Nessuna)</span><code>${esc(state.smtp_addr)}</code></div>`;
+  }
+
+  async function loadContacts() {
+    if (!activeAccount) return;
+    const data = await api(`/api/contacts?account=${encodeURIComponent(activeAccount)}`);
+    $("contactsList").innerHTML = data.contacts.length
+      ? data.contacts.map((c) => `<div class="kv-row"><code>${esc(c.address)}</code><span class="muted">scade ${new Date(c.expires_at_s * 1000).toLocaleDateString()}</span></div>`).join("")
+      : `<p class="muted">Nessun contatto QR importato.</p>`;
+    $("pinsList").innerHTML = data.pinned_domains.length
+      ? data.pinned_domains.map((p) => `<div class="kv-row"><code>${esc(p.fqdn)}</code>${p.dnssec_verified ? `<span class="trust-pill trust-gold">DNSSEC AD=1</span>` : `<span class="trust-pill trust-tofu">Multi-DoH TOFU</span>`}</div>`).join("")
+      : `<p class="muted">Nessun dominio ancorato ancora (verrà pinnato al primo invio/ricezione).</p>`;
+  }
+
+  async function loadAdminOrgs() {
+    const data = await api("/api/admin/orgs");
+    const sel = $("admOrgSelect");
+    sel.innerHTML = "";
+    data.orgs.forEach((o) => {
+      const opt = document.createElement("option");
+      opt.value = o.fqdn;
+      opt.textContent = `${o.fqdn} (${o.dir_url})`;
+      sel.appendChild(opt);
+    });
+    if (data.orgs.length) loadAdminUsers();
+  }
+
+  async function loadAdminUsers() {
+    const fqdn = $("admOrgSelect").value;
+    if (!fqdn) return;
+    try {
+      const data = await api("/api/admin/invites/list", "POST", { fqdn });
+      $("admUsersList").innerHTML = data.users.length
+        ? data.users
+            .map(
+              (u) => `<div class="kv-row">
+                <div><code>${esc(u.address)}</code> <span class="muted">(${u.active_devices} device)</span></div>
+                ${u.revoked ? `<span class="trust-pill trust-bad">Revocato</span>` : `<button class="btn btn-danger" data-rev="${esc(u.address)}">Revoca</button>`}
+              </div>`
+            )
+            .join("")
+        : `<p class="muted">Nessun utente registrato su ${esc(fqdn)}.</p>`;
+      $("admUsersList").querySelectorAll("[data-rev]").forEach((b) => {
+        b.onclick = async () => {
+          await api("/api/admin/users/revoke", "POST", { fqdn, address: b.dataset.rev });
+          toast("Utente revocato (attestazione bloccata)");
+          loadAdminUsers();
+        };
+      });
+      $("admInvitesList").innerHTML = data.invites.length
+        ? data.invites
+            .map(
+              (i) => `<div class="kv-row"><code>${esc(i.address)}</code><span class="muted">${i.used_at_s ? "Usato" : "Attivo fino a " + new Date(i.expires_at_s * 1000).toLocaleString()}</span></div>`
+            )
+            .join("")
+        : `<p class="muted">Nessun invito generato.</p>`;
+    } catch (e) {
+      toast("Errore admin: " + e.message, true);
+    }
+  }
+
+  document.querySelectorAll(".nav-item").forEach((b) => (b.onclick = () => switchView(b.dataset.view)));
+  $("accountSelect").onchange = (e) => { activeAccount = e.target.value; refreshStatus(); };
+  $("btnCompose").onclick = () => switchView("compose");
+  $("btnCloseReader").onclick = () => { $("msgReader").classList.add("hidden"); $("msgList").classList.remove("hidden"); };
+  $("btnRefresh").onclick = async () => { await api("/api/messages/poll", "POST").catch(() => {}); toast("Sincronizzazione avviata..."); setTimeout(refreshStatus, 1800); };
+
+  $("btnSendMail").onclick = async () => {
+    try {
+      await api("/api/messages/send", "POST", {
+        account: activeAccount, to: $("cmpTo").value, cc: $("cmpCc").value, subject: $("cmpSubject").value, body: $("cmpBody").value,
+      });
+      toast("Messaggio cifrato e inviato via OHTTP!");
+      $("cmpTo").value = ""; $("cmpCc").value = ""; $("cmpSubject").value = ""; $("cmpBody").value = "";
+      switchView("sent");
+    } catch (e) { toast("Invio fallito: " + e.message, true); }
+  };
+
+  $("btnCreateOpen").onclick = async () => {
+    try {
+      const r = await api("/api/accounts/open", "POST", {
+        local: $("openLocal").value, domain: $("openDomain").value, ohttp_url: $("openOhttp").value,
+      });
+      activeAccount = r.address; toast("Account creato: " + r.address); await refreshStatus(); switchView("inbox");
+    } catch (e) { toast("Errore: " + e.message, true); }
+  };
+
+  $("btnActivateInvite").onclick = async () => {
+    try {
+      const r = await api("/api/accounts/invite", "POST", { invite_uri: $("inviteUri").value });
+      activeAccount = r.address; $("inviteUri").value = ""; toast("Casella aziendale attivata: " + r.address); await refreshStatus(); switchView("inbox");
+    } catch (e) { toast("Errore invito: " + e.message, true); }
+  };
+
+  $("btnCreateSelfCert").onclick = async () => {
+    try {
+      const r = await api("/api/accounts/self-cert", "POST", {
+        local: $("scLocal").value, hint: $("scHint").value, dropbox_url: $("scDbx").value, ohttp_url: $("scOhttp").value,
+      });
+      activeAccount = r.address; toast("Identità QR generata: " + r.address); await refreshStatus();
+    } catch (e) { toast("Errore: " + e.message, true); }
+  };
+
+  $("btnImportCard").onclick = async () => {
+    try {
+      const r = await api("/api/contacts/import", "POST", { account: activeAccount, uri: $("impCardUri").value });
+      $("impCardUri").value = ""; toast("Contatto verificato: " + r.address); loadContacts();
+    } catch (e) { toast("Errore import: " + e.message, true); }
+  };
+
+  $("btnConnectOrg").onclick = async () => {
+    try {
+      await api("/api/admin/orgs/connect", "POST", { fqdn: $("admConnFqdn").value, admin_token: $("admConnTok").value });
+      $("admConnTok").value = ""; toast("Dominio collegato"); loadAdminOrgs();
+    } catch (e) { toast("Errore: " + e.message, true); }
+  };
+
+  $("admOrgSelect").onchange = loadAdminUsers;
+  $("btnAdmList").onclick = loadAdminUsers;
+  $("btnAdmHealth").onclick = async () => {
+    try {
+      const fqdn = $("admOrgSelect").value;
+      const h = await api("/api/admin/health", "POST", { fqdn });
+      $("admHealthOut").classList.remove("hidden");
+      $("admHealthOut").textContent = JSON.stringify(h, null, 2);
+    } catch (e) { toast("Errore health: " + e.message, true); }
+  };
+
+  $("btnCreateInvite").onclick = async () => {
+    try {
+      const r = await api("/api/admin/invites/create", "POST", {
+        fqdn: $("admOrgSelect").value, address: $("admInvAddr").value, ttl_hours: Number($("admInvTtl").value || 24),
+      });
+      $("admInviteOut").classList.remove("hidden");
+      $("admInviteQr").innerHTML = r.qr_svg || "";
+      $("admInviteUri").value = r.invite_uri;
+      toast("Invito monouso creato per " + r.address); loadAdminUsers();
+    } catch (e) { toast("Errore invito: " + e.message, true); }
+  };
+
+  $("btnCopyInvite").onclick = () => {
+    navigator.clipboard?.writeText($("admInviteUri").value);
+    toast("URI invito copiato");
+  };
+
+  $("btnInitDomain").onclick = async () => {
+    try {
+      const r = await api("/api/admin/init-domain", "POST", {
+        fqdn: $("admNewFqdn").value, policy: $("admNewPolicy").value,
+        passphrase: $("admNewPass").value, witness_pks_csv: $("admNewWitnesses").value,
+      });
+      $("admInitOut").classList.remove("hidden");
+      $("admInitOut").textContent = [
+        "Vault salvato in: " + r.vault_path,
+        r.witness_env_path ? "Witness env: " + r.witness_env_path : "",
+        "",
+        "Record A da creare:",
+        ...r.dns_a_hosts.map((h) => "  " + h + " -> <IP_TUO_VPS>"),
+        "",
+        "Record TXT (" + r.txt_name + "):",
+        r.txt_value,
+        "",
+        "Versione split <= 255 byte:",
+        r.txt_split_255,
+        "",
+        "Admin Token: " + r.admin_token,
+        "",
+        "Snippet directory.env:",
+        r.directory_env_snippet,
+      ].filter(Boolean).join("\n");
+      toast("Vault offline generato!");
+    } catch (e) { toast("Errore setup dominio: " + e.message, true); }
+  };
+
+  refreshStatus();
+})();

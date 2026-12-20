@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
 ciborium.workspace = true
 fsmp-admin = { path = "../fsmp-admin" }
 fsmp-crypto = { path = "../../crates/fsmp-crypto" }

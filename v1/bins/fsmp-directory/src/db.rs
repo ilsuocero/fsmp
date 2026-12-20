@@ -20,6 +20,17 @@ pub struct UserDirectoryRecord {
     pub kt_entry: KtEntry,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteRecord {
+    pub code_hash: [u8; 32],
+    pub address: String,
+    pub dbx_url: String,
+    pub ohttp_url: String,
+    pub created_at_s: u64,
+    pub expires_at_s: u64,
+    pub used_at_s: Option<u64>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DirDbError {
     #[error("io: {0}")]
@@ -68,6 +79,15 @@ impl DirectoryDb {
                 witness_pk BLOB NOT NULL,
                 cosig_cbor BLOB NOT NULL,
                 PRIMARY KEY (tree_size, witness_pk)
+            );
+            CREATE TABLE IF NOT EXISTS invites (
+                code_hash BLOB PRIMARY KEY,
+                address TEXT NOT NULL,
+                dbx_url TEXT NOT NULL,
+                ohttp_url TEXT NOT NULL,
+                created_at_s INTEGER NOT NULL,
+                expires_at_s INTEGER NOT NULL,
+                used_at_s INTEGER
             );",
         )?;
 
@@ -163,5 +183,123 @@ impl DirectoryDb {
 
     pub fn consistency_proof(&self, old_size: u64) -> Result<ConsistencyProof, DirDbError> {
         Ok(self.kt_log.consistency_proof(old_size)?)
+    }
+
+    pub fn insert_invite(&mut self, inv: &InviteRecord) -> Result<(), DirDbError> {
+        self.conn.execute(
+            "INSERT INTO invites (code_hash, address, dbx_url, ohttp_url, created_at_s, expires_at_s, used_at_s)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                inv.code_hash.as_slice(),
+                inv.address,
+                inv.dbx_url,
+                inv.ohttp_url,
+                inv.created_at_s as i64,
+                inv.expires_at_s as i64,
+                inv.used_at_s.map(|v| v as i64),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_invite(&self, code_hash: &[u8; 32]) -> Result<Option<InviteRecord>, DirDbError> {
+        type InvRow = (Vec<u8>, String, String, String, i64, i64, Option<i64>);
+        let row: Option<InvRow> = self
+            .conn
+            .query_row(
+                "SELECT code_hash, address, dbx_url, ohttp_url, created_at_s, expires_at_s, used_at_s
+                 FROM invites WHERE code_hash = ?1",
+                params![code_hash.as_slice()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((hash_v, address, dbx_url, ohttp_url, created, expires, used)) => {
+                let code_hash: [u8; 32] = hash_v
+                    .try_into()
+                    .map_err(|_| DirDbError::Encoding("invalid code_hash len".to_string()))?;
+                Ok(Some(InviteRecord {
+                    code_hash,
+                    address,
+                    dbx_url,
+                    ohttp_url,
+                    created_at_s: created as u64,
+                    expires_at_s: expires as u64,
+                    used_at_s: used.map(|v| v as u64),
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn mark_invite_used(
+        &mut self,
+        code_hash: &[u8; 32],
+        used_at_s: u64,
+    ) -> Result<bool, DirDbError> {
+        let changed = self.conn.execute(
+            "UPDATE invites SET used_at_s = ?1 WHERE code_hash = ?2 AND used_at_s IS NULL",
+            params![used_at_s as i64, code_hash.as_slice()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_invites(&self) -> Result<Vec<InviteRecord>, DirDbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT code_hash, address, dbx_url, ohttp_url, created_at_s, expires_at_s, used_at_s
+             FROM invites ORDER BY created_at_s DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (hash_v, address, dbx_url, ohttp_url, created, expires, used) = row?;
+            let code_hash: [u8; 32] = hash_v
+                .try_into()
+                .map_err(|_| DirDbError::Encoding("invalid code_hash len".to_string()))?;
+            out.push(InviteRecord {
+                code_hash,
+                address,
+                dbx_url,
+                ohttp_url,
+                created_at_s: created as u64,
+                expires_at_s: expires as u64,
+                used_at_s: used.map(|v| v as u64),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_users_admin(&self) -> Result<Vec<UserDirectoryRecord>, DirDbError> {
+        let mut stmt = self.conn.prepare("SELECT record_cbor FROM users")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let bytes = row?;
+            let rec: UserDirectoryRecord = ciborium::from_reader(bytes.as_slice())
+                .map_err(|e| DirDbError::Encoding(e.to_string()))?;
+            out.push(rec);
+        }
+        out.sort_by(|a, b| a.address.cmp(&b.address));
+        Ok(out)
     }
 }

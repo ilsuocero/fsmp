@@ -121,4 +121,50 @@ impl MailboxDb {
         )?;
         Ok(changed > 0)
     }
+
+    pub fn list_contact_cards(&self) -> Result<Vec<ContactCard>, VaultError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key_id, nonce, ciphertext FROM contact_cards ORDER BY key_id ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key_id, nonce, ct) = row?;
+            let pt = self.decrypt_row(key_id.as_bytes(), &nonce, &ct)?;
+            let card: ContactCard = ciborium::from_reader(pt.as_slice())
+                .map_err(|e| VaultError::Encoding(e.to_string()))?;
+            out.push(card);
+        }
+        Ok(out)
+    }
+
+    pub fn list_pinned_anchors(
+        &self,
+    ) -> Result<Vec<fsmp_identity::PinnedDomainAnchor>, VaultError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT fqdn, nonce, ciphertext FROM pinned_anchors ORDER BY fqdn ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (fqdn, nonce, ct) = row?;
+            let pt = self.decrypt_row(fqdn.as_bytes(), &nonce, &ct)?;
+            let anchor: fsmp_identity::PinnedDomainAnchor = ciborium::from_reader(pt.as_slice())
+                .map_err(|e| VaultError::Encoding(e.to_string()))?;
+            out.push(anchor);
+        }
+        Ok(out)
+    }
 }

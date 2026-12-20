@@ -4,6 +4,7 @@
 
 pub mod cosigner;
 pub mod db;
+pub mod handlers_invites;
 pub mod handlers_kt;
 pub mod handlers_users;
 
@@ -34,8 +35,18 @@ pub fn build_router(state: DirectoryState) -> Router {
         .route("/v1/manifest", get(handlers_kt::get_manifest))
         .route("/v1/lookup", post(handlers_users::lookup))
         .route("/v1/register", post(handlers_users::register_user))
+        .route(
+            "/v1/register-invited",
+            post(handlers_invites::register_invited),
+        )
+        .route("/v1/invites/create", post(handlers_invites::create_invite))
+        .route("/v1/invites/list", get(handlers_invites::list_invites))
         .route("/v1/devices/update", post(handlers_users::update_devices))
         .route("/v1/attest/renew", post(handlers_users::renew_attestation))
+        .route(
+            "/v1/attest/self-renew",
+            post(handlers_invites::self_renew_attestation),
+        )
         .route("/v1/revoke", post(handlers_users::revoke_user))
         .route("/v1/kt/sth", get(handlers_kt::get_sth))
         .route("/v1/kt/consistency", get(handlers_kt::get_consistency))
