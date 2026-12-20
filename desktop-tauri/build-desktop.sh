@@ -46,11 +46,20 @@ rm -rf "${DEB_STAGE}"
 mkdir -p \
   "${DEB_STAGE}/DEBIAN" \
   "${DEB_STAGE}/usr/bin" \
+  "${DEB_STAGE}/usr/lib/fsmp-mail" \
   "${DEB_STAGE}/usr/share/applications" \
   "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps"
 
 cp "${DIST_DIR}/fsmp-mail-desktop" "${DEB_STAGE}/usr/bin/fsmp-mail"
 chmod 0755 "${DEB_STAGE}/usr/bin/fsmp-mail"
+
+# Bundle static x86_64-unknown-linux-musl fsmp-bridge 0.10.0 binary
+BRIDGE_BIN="${HOME}/.fsmp-deploy/bin/fsmp-bridge"
+if [[ ! -x "${BRIDGE_BIN}" ]]; then
+  BRIDGE_BIN="${ROOT_DIR}/v1/target/x86_64-unknown-linux-musl/release/fsmp-bridge"
+fi
+cp "${BRIDGE_BIN}" "${DEB_STAGE}/usr/lib/fsmp-mail/fsmp-bridge"
+chmod 0755 "${DEB_STAGE}/usr/lib/fsmp-mail/fsmp-bridge"
 cp "${ROOT_DIR}/desktop-tauri/src-tauri/icons/icon.png" "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps/fsmp-mail.png"
 
 cat > "${DEB_STAGE}/usr/share/applications/fsmp-mail.desktop" <<'EOF'
@@ -67,7 +76,7 @@ EOF
 
 cat > "${DEB_STAGE}/DEBIAN/control" <<'EOF'
 Package: fsmp-mail
-Version: 0.9.2
+Version: 0.10.0
 Section: mail
 Priority: optional
 Architecture: amd64
@@ -79,8 +88,8 @@ Description: FSMP Mail - Free Sovereign Mail Protocol Desktop Client & Bridge
  concurrent loopback IMAP/SMTP bridge (127.0.0.1:1143 / :1025).
 EOF
 
-dpkg-deb --build --root-owner-group "${DEB_STAGE}" "${DIST_DIR}/fsmp-mail_0.9.2_amd64.deb"
-cp -f "${DIST_DIR}/fsmp-mail_0.9.2_amd64.deb" "${DIST_DIR}/fsmp-mail-latest_amd64.deb"
+dpkg-deb --build --root-owner-group "${DEB_STAGE}" "${DIST_DIR}/fsmp-mail_0.10.0_amd64.deb"
+cp -f "${DIST_DIR}/fsmp-mail_0.10.0_amd64.deb" "${DIST_DIR}/fsmp-mail-latest_amd64.deb"
 rm -rf "${DEB_STAGE}"
 rm -f "${ROOT_DIR}/desktop-tauri/src-tauri/Cargo.lock"
-ls -lh "${DIST_DIR}/fsmp-mail-desktop" "${DIST_DIR}/fsmp-mail_0.9.2_amd64.deb" "${DIST_DIR}/fsmp-mail-latest_amd64.deb"
+ls -lh "${DIST_DIR}/fsmp-mail-desktop" "${DIST_DIR}/fsmp-mail_0.10.0_amd64.deb" "${DIST_DIR}/fsmp-mail-latest_amd64.deb"

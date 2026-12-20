@@ -10,16 +10,15 @@ KEYSTORE_DIR="${APP_DIR}/keystore"
 SDK_CACHE="${FSMP_ANDROID_SDK_CACHE:-${HOME}/.cache/fsmp-android-sdk}"
 NDK_CACHE="${FSMP_ANDROID_NDK_CACHE:-${HOME}/.cache/fsmp-android-ndk}"
 CARGO_CACHE="${FSMP_ANDROID_CARGO_CACHE:-${HOME}/.cache/fsmp-cargo-android}"
-APK_OUT="${DIST_DIR}/FSMP-Mail-v0.9.2.apk"
+APK_OUT="${DIST_DIR}/FSMP-Mail-v0.10.0.apk"
 APK_LATEST_OUT="${DIST_DIR}/FSMP-Mail-latest.apk"
 
-trap 'rm -rf "${BUILD_DIR}" "${ROOT_DIR}/Cargo.lock" 2>/dev/null || true' EXIT
+trap 'rm -rf "${BUILD_DIR}" 2>/dev/null || true' EXIT
 
 mkdir -p "${BUILD_DIR}/jni/lib/arm64-v8a" "${DIST_DIR}" "${KEYSTORE_DIR}" "${SDK_CACHE}" "${NDK_CACHE}" "${CARGO_CACHE}"
 
-echo "=== 0. Syncing shared FSMP Mail web UI assets from bins/fsmpd/ui ==="
-cp "${ROOT_DIR}/bins/fsmpd/ui/index.html" "${SRC_MAIN}/assets/www/index.html"
-cp "${ROOT_DIR}/bins/fsmpd/ui/fsmp-cert.js" "${SRC_MAIN}/assets/www/fsmp-cert.js"
+echo "=== 0. FSMP 0.10.0 uses embedded Rust loopback WebUI (no legacy JS crypto sync) ==="
+rm -f "${SRC_MAIN}/assets/www/fsmp-cert.js"
 
 echo "=== 1. Resolving & Validating APK signing keystore ==="
 RELEASE_MODE="${FSMP_RELEASE_MODE:-0}"
@@ -75,7 +74,7 @@ if [[ ! -L "${NDK_CACHE}/android-ndk-r26d/toolchains/llvm/prebuilt/linux-x86_64/
   rm -f "${NDK_CACHE}/ndk.zip"
 fi
 
-echo "=== 3. Cross-Compiling Rust fsmpd for aarch64-linux-android ==="
+echo "=== 3. Cross-Compiling Rust v1 fsmp-bridge for aarch64-linux-android ==="
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 docker run --rm \
@@ -86,7 +85,7 @@ docker run --rm \
   -e HOST_GID="${HOST_GID}" \
   rust:1-bookworm \
   bash -euo pipefail -c '
-    trap '\''rm -f /work/Cargo.lock; chown -R "${HOST_UID}:${HOST_GID}" /work/android-app/app/build /work/dist 2>/dev/null || true'\'' EXIT
+    trap '\''chown -R "${HOST_UID}:${HOST_GID}" /work/android-app/app/build /work/dist 2>/dev/null || true'\'' EXIT
     export CARGO_HOME=/cargo-cache/cargo-home
     export CARGO_TARGET_DIR=/cargo-cache/target
     rustup target add aarch64-linux-android
@@ -96,18 +95,18 @@ docker run --rm \
     export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android24-clang"
     export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
 
-    cd /work
-    cargo build --release --target aarch64-linux-android -p fsmpd
+    cd /work/v1
+    cargo build --release --target aarch64-linux-android --bin fsmp-bridge
 
     mkdir -p /work/android-app/app/build/jni/lib/arm64-v8a
     "${TOOLCHAIN}/llvm-strip" \
-      /cargo-cache/target/aarch64-linux-android/release/fsmpd \
-      -o /work/android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
-    chmod 0755 /work/android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
-    ls -lh /work/android-app/app/build/jni/lib/arm64-v8a/libfsmpd.so
+      /cargo-cache/target/aarch64-linux-android/release/fsmp-bridge \
+      -o /work/android-app/app/build/jni/lib/arm64-v8a/libfsmp_bridge.so
+    chmod 0755 /work/android-app/app/build/jni/lib/arm64-v8a/libfsmp_bridge.so
+    ls -lh /work/android-app/app/build/jni/lib/arm64-v8a/libfsmp_bridge.so
   '
 
-echo "=== 4. Building & Signing FSMP-Mail-v0.9.2.apk ==="
+echo "=== 4. Building & Signing FSMP-Mail-v0.10.0.apk ==="
 docker run --rm \
   -v "${ROOT_DIR}:/work" \
   -v "${SDK_CACHE}:/sdk" \
@@ -164,7 +163,7 @@ docker run --rm \
 
     cp "${BLD}/unaligned.apk" "${BLD}/with_bins.apk"
     (cd "${BLD}/dex" && zip -q "${BLD}/with_bins.apk" classes.dex)
-    (cd "${BLD}/jni" && zip -q -0 "${BLD}/with_bins.apk" lib/arm64-v8a/libfsmpd.so)
+    (cd "${BLD}/jni" && zip -q -0 "${BLD}/with_bins.apk" lib/arm64-v8a/libfsmp_bridge.so)
 
     "${BT}/zipalign" -f -p 4 "${BLD}/with_bins.apk" "${BLD}/aligned.apk"
     "${BT}/apksigner" sign \
@@ -172,10 +171,10 @@ docker run --rm \
       --ks-pass "pass:${SIGN_KS_PASS}" \
       --key-pass "pass:${SIGN_KEY_PASS}" \
       --ks-key-alias "${SIGN_ALIAS}" \
-      --out /work/dist/FSMP-Mail-v0.9.2.apk \
+      --out /work/dist/FSMP-Mail-v0.10.0.apk \
       "${BLD}/aligned.apk"
 
-    "${BT}/apksigner" verify --verbose --print-certs /work/dist/FSMP-Mail-v0.9.2.apk
+    "${BT}/apksigner" verify --verbose --print-certs /work/dist/FSMP-Mail-v0.10.0.apk
   '
 
 cp -f "${APK_OUT}" "${APK_LATEST_OUT}"

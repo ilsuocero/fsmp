@@ -341,76 +341,39 @@ public class FsmpBridgeService extends Service {
         activeConfigSignature = cfgSig;
 
         try {
-            File binFile = new File(getApplicationInfo().nativeLibraryDir, "libfsmpd.so");
+            File binFile = new File(getApplicationInfo().nativeLibraryDir, "libfsmp_bridge.so");
             if (!binFile.exists()) {
                 appendLog("[error] Missing native binary: " + binFile.getAbsolutePath());
                 return;
             }
 
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-            String dirName = ensureDataDirName(prefs, address, seedHex);
-            File dataDir = new File(getFilesDir(), dirName);
+            File dataDir = new File(getFilesDir(), "fsmp_v1");
             if (!dataDir.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 dataDir.mkdirs();
             }
-            File accountsFile = new File(dataDir, "accounts.json");
-            boolean hasPersistedAccounts = accountsFile.exists() && accountsFile.length() > 10L;
 
-            String[] relayParts = relayUrl.split(",");
-            String primaryRelay = relayParts.length > 0 ? relayParts[0].trim() : "https://fsmp.costadelgrillo.com";
-            if (primaryRelay.isEmpty()) primaryRelay = "https://fsmp.costadelgrillo.com";
-
-            ProcessBuilder pb = new ProcessBuilder(binFile.getAbsolutePath());
+            ProcessBuilder pb = new ProcessBuilder(
+                    binFile.getAbsolutePath(),
+                    "app",
+                    "--data-dir", dataDir.getAbsolutePath(),
+                    "--http-addr", "127.0.0.1:7780",
+                    "--imap-addr", "127.0.0.1:1143",
+                    "--smtp-addr", "127.0.0.1:1025",
+                    "--shell", "android"
+            );
             pb.redirectErrorStream(true);
             Map<String, String> env = pb.environment();
-            env.put("FSMP_ALLOW_EMPTY_BOOTSTRAP", "1");
-            if (hasPersistedAccounts || address == null || address.isEmpty() || seedHex == null || seedHex.isEmpty()) {
-                // accounts.json is the single source of truth once initialized; empty startup enters onboarding UI cleanly
-                env.remove("FSMP_ADDRESS");
-                env.remove("FSMP_SELF_SYNC_SEED_HEX");
-                env.remove("FSMP_ORG_CERT");
-                env.remove("FSMP_LOCAL_PASSWORD");
-            } else {
-                env.put("FSMP_ADDRESS", address);
-                env.put("FSMP_SELF_SYNC_SEED_HEX", seedHex);
-            }
-            env.put("FSMP_RELAY_URL", primaryRelay);
-            env.put("FSMP_RELAYS", relayUrl);
-            env.put("FSMP_POW_BITS", "14");
-            env.put("FSMP_STAMP_BITS", "12");
-            env.put("FSMP_ORG_POLICY", "model-a");
-            env.put("FSMP_DATA_DIR", dataDir.getAbsolutePath());
-            env.put("FSMP_HTTP_ADDR", "127.0.0.1:7780");
-            env.put("FSMP_IMAP_ADDR", "127.0.0.1:1143");
-            env.put("FSMP_SMTP_ADDR", "127.0.0.1:1025");
-            env.put("FSMP_COVER_SECS", String.valueOf(Math.max(0, Math.min(3600, coverSecs))));
-
-            String resolveSpec = buildResolveSpec(relayUrl, lanIp);
-            if (!resolveSpec.isEmpty()) {
-                env.put("FSMP_RELAY_RESOLVE", resolveSpec);
-            } else {
-                env.remove("FSMP_RELAY_RESOLVE");
-            }
-            if (!hasPersistedAccounts && address != null && !address.isEmpty() && seedHex != null && !seedHex.isEmpty()) {
-                if (orgCert != null && !orgCert.trim().isEmpty()) {
-                    env.put("FSMP_ORG_CERT", orgCert.trim());
-                } else {
-                    env.remove("FSMP_ORG_CERT");
-                }
-                if (localPass != null && !localPass.trim().isEmpty()) {
-                    env.put("FSMP_LOCAL_PASSWORD", localPass.trim());
-                } else {
-                    env.remove("FSMP_LOCAL_PASSWORD");
-                }
-            }
+            env.put("FSMP_APP_SHELL", "android");
+            env.put("RUST_LOG", "info");
             if (adminToken != null && !adminToken.trim().isEmpty()) {
                 env.put("FSMP_ADMIN_TOKEN", adminToken.trim());
             } else {
                 env.remove("FSMP_ADMIN_TOKEN");
             }
 
-            appendLog("[bridge] Starting native ARM64 fsmpd -> " + relayUrl);
+            appendLog("[bridge] Starting native ARM64 fsmp-bridge 0.10.0");
             final Process p = pb.start();
             daemonProcess = p;
 

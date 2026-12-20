@@ -1,8 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::io::Read;
+use std::net::TcpStream;
 use std::path::PathBuf;
-use tauri::{WebviewUrl, WebviewWindowBuilder};
-use tracing::Level;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tauri::{RunEvent, WebviewUrl, WebviewWindowBuilder};
 
 fn default_desktop_data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("FSMP_DATA_DIR") {
@@ -43,54 +48,100 @@ fn default_desktop_data_dir() -> PathBuf {
     PathBuf::from("./fsmp-mail-data")
 }
 
-fn main() {
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(Level::INFO)
-        .try_init();
+fn generate_local_token() -> String {
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        buf[..16].copy_from_slice(&nanos.to_le_bytes());
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
 
+fn resolve_bridge_binary() -> PathBuf {
+    if let Ok(p) = std::env::var("FSMP_BRIDGE_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return pb;
+        }
+    }
+    let candidates = [
+        PathBuf::from("/usr/lib/fsmp-mail/fsmp-bridge"),
+        PathBuf::from("/usr/bin/fsmp-bridge"),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return c;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("fsmp-bridge");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("fsmp-bridge")
+}
+
+fn wait_for_health(addr: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if TcpStream::connect(addr).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    false
+}
+
+fn main() {
     let data_dir = default_desktop_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
 
-    std::env::set_var("FSMP_DATA_DIR", &data_dir);
-    std::env::set_var("FSMP_ALLOW_EMPTY_BOOTSTRAP", "1");
-    std::env::set_var("FSMP_DESKTOP_APP", "1");
-    if std::env::var("FSMP_RELAYS").unwrap_or_default().trim().is_empty()
-        && std::env::var("FSMP_RELAY_URL")
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-    {
-        std::env::set_var("FSMP_RELAYS", fsmpd::state::DEFAULT_BOOTSTRAP_RELAYS_CSV);
+    let admin_token = std::env::var("FSMP_ADMIN_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(generate_local_token);
+
+    let bridge_bin = resolve_bridge_binary();
+    let mut cmd = Command::new(&bridge_bin);
+    cmd.args([
+        "app",
+        "--data-dir",
+        &data_dir.to_string_lossy(),
+        "--http-addr",
+        "127.0.0.1:7780",
+        "--imap-addr",
+        "127.0.0.1:1143",
+        "--smtp-addr",
+        "127.0.0.1:1025",
+        "--shell",
+        "tauri-desktop",
+    ])
+    .env("FSMP_ADMIN_TOKEN", &admin_token)
+    .env("FSMP_APP_SHELL", "tauri-desktop")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    if std::env::var("FSMP_STRICT_DNSSEC").as_deref() == Ok("1") {
+        cmd.arg("--strict-dnssec");
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("Failed creating Tokio runtime");
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("Failed starting {}: {e}", bridge_bin.display()));
+    let child_arc: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(Some(child)));
 
-    // Keep runtime alive in a background thread so axum/IMAP/SMTP tasks continue running cleanly.
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(String, String), String>>();
-    std::thread::spawn(move || {
-        rt.block_on(async move {
-            match fsmpd::start_daemon_services().await {
-                Ok((registry, local_addr)) => {
-                    let url = format!("http://{local_addr}/");
-                    let tok = registry.admin_token.clone();
-                    let _ = tx.send(Ok((url, tok)));
-                    std::future::pending::<()>().await;
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e.to_string()));
-                }
-            }
-        });
-    });
+    let _ = wait_for_health("127.0.0.1:7780", Duration::from_secs(10));
 
-    let (http_url, admin_token) = rx
-        .recv()
-        .expect("Daemon startup channel closed")
-        .expect("Failed starting FSMP Mail engine");
-
+    let http_url = "http://127.0.0.1:7780/";
     let init_script = format!(
         "window.__FSMP_DESKTOP_TOKEN__ = {}; window.__FSMP_APP_SHELL__ = 'tauri-desktop';",
         serde_json::to_string(&admin_token).unwrap_or_else(|_| "\"\"".to_string())
@@ -99,20 +150,32 @@ fn main() {
     let parsed_url: tauri::Url = http_url.parse().expect("Invalid local FSMP URL");
     let allowed_url = parsed_url.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(move |app| {
             let nav_base = allowed_url.clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url.clone()))
-                .title("FSMP Mail")
-                .inner_size(1180.0, 820.0)
+                .title("FSMP Mail 0.10.0")
+                .inner_size(1200.0, 820.0)
                 .min_inner_size(380.0, 600.0)
                 .initialization_script(&init_script)
                 .on_navigation(move |nav_url| is_allowed_webview_navigation(nav_url, &nav_base))
                 .build()?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("Failed running FSMP Mail Desktop");
+        .build(tauri::generate_context!())
+        .expect("Failed building FSMP Mail Desktop");
+
+    let exit_child = Arc::clone(&child_arc);
+    app.run(move |_app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Ok(mut guard) = exit_child.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+    });
 }
 
 fn is_allowed_webview_navigation(nav_url: &tauri::Url, allowed_url: &tauri::Url) -> bool {
