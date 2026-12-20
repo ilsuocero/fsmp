@@ -1,5 +1,7 @@
 //! Authenticated loopback REST API for messages, outbound send, polling, and contacts.
 
+use std::collections::HashSet;
+
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -12,7 +14,7 @@ use serde::Deserialize;
 
 use crate::{
     app_state::AppRuntime,
-    attachments::{save_cached_blob, OVERFLOW_MANIFEST_MIME},
+    attachments::{delete_cached_blob, save_cached_blob, OVERFLOW_MANIFEST_MIME},
     imap::trust_status_header,
     outbound::{send_mail, OutboundMailRequest},
     serve::DEFAULT_DOH_ENDPOINTS,
@@ -259,6 +261,57 @@ pub async fn mark_read(
         .set_read_flag(req.uid, req.read)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": changed })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteMessageReq {
+    pub account: String,
+    pub uid: i64,
+}
+
+pub async fn delete_message(
+    State(rt): State<AppRuntime>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteMessageReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    require_auth(&headers, &rt.admin_token)?;
+    let prof = rt
+        .find_account(&req.account)
+        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "account not found"))?;
+    let db = rt
+        .open_account_db(&prof)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let candidate_blobs: Vec<[u8; 32]> = db
+        .get_message_by_uid(req.uid)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .map(|(m, _)| m.attachments.into_iter().map(|a| a.blob_id).collect())
+        .unwrap_or_default();
+    let deleted = db
+        .delete_by_uid(req.uid)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    if !deleted {
+        return Err(err_json(StatusCode::NOT_FOUND, "message not found"));
+    }
+    if !candidate_blobs.is_empty() {
+        let mut still_referenced: HashSet<[u8; 32]> = HashSet::new();
+        for folder in ["INBOX", "Sent"] {
+            if let Ok(items) = db.list_folder(folder) {
+                for (_, m) in items {
+                    for a in m.attachments {
+                        still_referenced.insert(a.blob_id);
+                    }
+                }
+            }
+        }
+        for bid in candidate_blobs {
+            if !still_referenced.contains(&bid) {
+                delete_cached_blob(&rt.data_dir, &bid);
+            }
+        }
+    }
+    Ok(Json(
+        serde_json::json!({ "ok": true, "deleted": true, "uid": req.uid }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]

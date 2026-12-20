@@ -118,12 +118,24 @@ fn is_v6_link_local(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xffc0) == 0xfe80
 }
 
+pub fn format_reqwest_err(e: &reqwest::Error) -> String {
+    let mut parts = vec![e.to_string()];
+    let mut src = std::error::Error::source(e);
+    while let Some(cause) = src {
+        parts.push(cause.to_string());
+        src = cause.source();
+    }
+    parts.join(": ")
+}
+
 pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, TransportError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout_secs))
+        .pool_idle_timeout(Some(Duration::from_secs(2)))
+        .tcp_keepalive(Some(Duration::from_secs(15)))
         .build()
-        .map_err(|e| TransportError::Http(e.to_string()))
+        .map_err(|e| TransportError::Http(format_reqwest_err(&e)))
 }
 
 #[derive(Debug, Clone)]

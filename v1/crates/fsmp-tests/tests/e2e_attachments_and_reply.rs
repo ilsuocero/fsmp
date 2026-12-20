@@ -365,6 +365,48 @@ async fn e2e_parallel_pow_overflow_body_and_padme_attachments() {
         binary_payload.len() as u64
     );
 
+    // 8. Delete Bob's received message via REST API and verify orphan cached blob cleanup.
+    let cached_blob = d2.join("blobs").join(format!("{blob_id_hex}.enc"));
+    assert!(cached_blob.exists(), "expected cached attachment blob");
+    let del_ok = client
+        .post(format!("{bob_ui}/api/messages/delete"))
+        .bearer_auth(&bob_tok)
+        .json(&serde_json::json!({
+            "account": bob.address,
+            "uid": bob_uid,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), 200);
+    let del_json: serde_json::Value = del_ok.json().await.unwrap();
+    assert_eq!(del_json["deleted"], true);
+
+    let list_after: serde_json::Value = client
+        .get(format!("{bob_ui}/api/messages"))
+        .bearer_auth(&bob_tok)
+        .query(&[("account", bob.address.as_str()), ("folder", "INBOX")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list_after["messages"].as_array().unwrap().is_empty());
+    assert!(!cached_blob.exists(), "expected orphan blob cache removed");
+
+    let del_again = client
+        .post(format!("{bob_ui}/api/messages/delete"))
+        .bearer_auth(&bob_tok)
+        .json(&serde_json::json!({
+            "account": bob.address,
+            "uid": bob_uid,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_again.status(), 404);
+
     for d in [d1, d2] {
         let _ = std::fs::remove_dir_all(d);
     }

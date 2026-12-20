@@ -263,6 +263,24 @@
     });
   }
 
+  async function deleteMessage(uid, fromReader) {
+    if (uid == null || !App.getActiveAccount()) return;
+    try {
+      await api("/api/messages/delete", "POST", {
+        account: App.getActiveAccount(),
+        uid: Number(uid),
+      });
+      if (fromReader) {
+        $("msgReader").classList.add("hidden");
+        $("msgList").classList.remove("hidden");
+      }
+      toast("Message deleted");
+      await App.refreshStatus();
+    } catch (e) {
+      toast("Delete failed: " + e.message, true);
+    }
+  }
+
   const fileInput = $("cmpAttFiles");
   if (fileInput) {
     fileInput.onchange = async (e) => {
@@ -275,6 +293,7 @@
   window.FsmpCompose = {
     replyToMessage,
     forwardMessage,
+    deleteMessage,
     sendCurrentMessage,
     renderReaderAttachments,
     resetComposeState,

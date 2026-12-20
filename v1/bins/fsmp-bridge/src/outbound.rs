@@ -374,7 +374,9 @@ pub async fn send_mail(
                 .post_json(&format!("{dbx_base}/v1/frames"), &dep_body)
                 .await
                 .map_err(|e| format!("dropbox deposit failed: {e}"))?;
-            if dep_resp.status != 200 {
+            let is_retry_dup = dep_resp.status == 409
+                && String::from_utf8_lossy(&dep_resp.body).contains("duplicate frame");
+            if dep_resp.status != 200 && !is_retry_dup {
                 return Err(format!(
                     "dropbox deposit rejected with HTTP {}: {}",
                     dep_resp.status,

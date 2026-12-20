@@ -241,3 +241,8 @@ pub fn load_cached_blob(
         .map(Some)
         .map_err(|_| "cached blob decryption failed".to_string())
 }
+
+/// Best-effort removal of a locally cached encrypted attachment blob.
+pub fn delete_cached_blob(data_dir: &Path, blob_id: &[u8; 32]) {
+    let _ = std::fs::remove_file(cache_path(data_dir, blob_id));
+}

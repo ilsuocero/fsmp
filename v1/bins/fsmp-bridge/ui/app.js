@@ -182,10 +182,16 @@
           (m) => `
           <div class="msg-row ${m.read ? "" : "unread"}" data-uid="${m.imap_uid}">
             <div class="msg-top"><span>${esc(m.subject || "(no subject)")}</span><span class="muted">${new Date(m.sent_at_s * 1000).toLocaleString()}</span></div>
-            <div class="msg-sub"><span>${esc(activeFolder === "INBOX" ? m.from : m.to.join(", "))}</span>${trustBadge(m.trust_header)}</div>
+            <div class="msg-sub"><span>${esc(activeFolder === "INBOX" ? m.from : m.to.join(", "))}</span>${trustBadge(m.trust_header)}<button type="button" class="btn btn-danger msg-del-btn" data-del-uid="${m.imap_uid}" title="Delete message">🗑</button></div>
           </div>`
         )
         .join("");
+      list.querySelectorAll("[data-del-uid]").forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          window.FsmpCompose?.deleteMessage(Number(btn.dataset.delUid), false);
+        };
+      });
       list.querySelectorAll(".msg-row").forEach((row) => {
         row.onclick = async () => {
           const uid = Number(row.dataset.uid);
@@ -348,6 +354,9 @@
   $("btnReplyMsg").onclick = () => window.FsmpCompose?.replyToMessage(currentMessage, false);
   $("btnReplyAllMsg").onclick = () => window.FsmpCompose?.replyToMessage(currentMessage, true);
   $("btnForwardMsg").onclick = () => window.FsmpCompose?.forwardMessage(currentMessage);
+  $("btnDeleteMsg").onclick = () => {
+    if (currentMessage) window.FsmpCompose?.deleteMessage(currentMessage.imap_uid, true);
+  };
   $("btnCloseReader").onclick = () => { $("msgReader").classList.add("hidden"); $("msgList").classList.remove("hidden"); };
   $("btnRefresh").onclick = async () => { await api("/api/messages/poll", "POST").catch(() => {}); toast("Sync started..."); setTimeout(refreshStatus, 1800); };
 

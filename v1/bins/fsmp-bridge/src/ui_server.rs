@@ -101,6 +101,7 @@ pub fn build_app_router(rt: AppRuntime) -> Router {
         .route("/api/messages/send", post(ui_api_mail::send_message_api))
         .route("/api/messages/poll", post(ui_api_mail::trigger_poll))
         .route("/api/messages/read", post(ui_api_mail::mark_read))
+        .route("/api/messages/delete", post(ui_api_mail::delete_message))
         .route(
             "/api/messages/attachments/stage",
             post(ui_api_attachments::stage_attachment),
