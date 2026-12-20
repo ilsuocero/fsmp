@@ -8,7 +8,7 @@ use fsmp_bridge::{
     serve::{run_bridge_daemon, ServeArgs},
 };
 use fsmp_crypto::{cbor_encode, random_bytes, Argon2Params, Ed25519Keypair, XWingKeypair};
-use fsmp_identity::{ContactCard, DeviceGrant, DomainPolicy, FsmpAddress};
+use fsmp_identity::{ContactCard, DeviceGrant, DomainPolicy, FsmpAddress, MembershipAttestation};
 use fsmp_vault::{write_encrypted_file, MailboxDb};
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -54,6 +54,26 @@ enum Commands {
         dropbox_url: String,
         #[arg(long)]
         ohttp_url: String,
+        #[arg(long)]
+        local_password: String,
+        #[arg(long, env = "FSMP_VAULT_PASS")]
+        passphrase: String,
+    },
+    InitOrgUser {
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long)]
+        root_vault: PathBuf,
+        #[arg(long)]
+        address: String,
+        #[arg(long)]
+        directory_url: String,
+        #[arg(long)]
+        dropbox_url: String,
+        #[arg(long)]
+        ohttp_url: String,
+        #[arg(long, env = "FSMP_ADMIN_TOKEN")]
+        admin_token: String,
         #[arg(long)]
         local_password: String,
         #[arg(long, env = "FSMP_VAULT_PASS")]
@@ -254,6 +274,97 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             prof.save_encrypted(&profile, passphrase.as_bytes(), Argon2Params::production())?;
             println!("Registered and initialized open-provider profile: {canonical}");
+            println!("Store offline root vault safely: {}", root_vault.display());
+        }
+        Commands::InitOrgUser {
+            profile,
+            root_vault,
+            address,
+            directory_url,
+            dropbox_url,
+            ohttp_url,
+            admin_token,
+            local_password,
+            passphrase,
+        } => {
+            let parsed = FsmpAddress::parse(&address)?;
+            let _fqdn = parsed
+                .fqdn()
+                .ok_or("init-org-user requires a domain-anchored .fsmp.alt address")?;
+            let canonical = parsed.canonical();
+            let now = now_s();
+            let user_root = Ed25519Keypair::generate();
+            let dev_sign = Ed25519Keypair::generate();
+            let dev_spk = XWingKeypair::generate()?;
+            let dev_id = random_bytes::<16>();
+            let grant = DeviceGrant::issue(
+                &user_root,
+                dev_id,
+                dev_sign.public_key(),
+                dev_spk.public_key(),
+                dropbox_url.clone(),
+                now,
+                now + 365 * 86_400,
+            )?;
+            let dir_base = directory_url.trim_end_matches('/');
+            let client = fsmp_transport::build_http_client(15)?;
+            let reg_resp = client
+                .post(format!("{dir_base}/v1/register"))
+                .bearer_auth(&admin_token)
+                .json(&serde_json::json!({
+                    "address": canonical,
+                    "user_root_pk": user_root.public_key(),
+                    "devices": [grant],
+                    "logical_time_s": now
+                }))
+                .send()
+                .await?;
+            if !reg_resp.status().is_success() {
+                return Err(format!("org registration failed: HTTP {}", reg_resp.status()).into());
+            }
+            let att_resp = client
+                .post(format!("{dir_base}/v1/attest/renew"))
+                .bearer_auth(&admin_token)
+                .json(&serde_json::json!({
+                    "address": canonical,
+                    "ttl_s": 259_200u64
+                }))
+                .send()
+                .await?;
+            if !att_resp.status().is_success() {
+                return Err(
+                    format!("org attestation renewal failed: HTTP {}", att_resp.status()).into(),
+                );
+            }
+            let att: MembershipAttestation = att_resp.json().await?;
+            let root_json = Zeroizing::new(serde_json::to_vec(&serde_json::json!({
+                "address": canonical,
+                "user_root_seed_hex": hex::encode(user_root.seed_bytes()),
+            }))?);
+            write_encrypted_file(
+                &root_vault,
+                passphrase.as_bytes(),
+                Argon2Params::production(),
+                &root_json,
+            )?;
+            let prof = BridgeProfile {
+                address: canonical.clone(),
+                device_id: dev_id,
+                user_root_pk: user_root.public_key(),
+                device_sign_seed_hex: hex::encode(dev_sign.seed_bytes()),
+                device_spk_sk_hex: hex::encode(&*dev_spk.to_secret_bytes()),
+                device_grant: grant,
+                membership_attestation: Some(att),
+                dropbox_url,
+                ohttp_relay_url: ohttp_url,
+                directory_url: Some(directory_url),
+                domain_policy: Some(DomainPolicy::OrgOnly),
+                local_password,
+                vault_master_key_hex: hex::encode(random_bytes::<32>()),
+                next_otk_id: 1,
+            };
+            prof.save_encrypted(&profile, passphrase.as_bytes(), Argon2Params::production())?;
+            println!("Registered and initialized org-only profile: {canonical}");
             println!("Store offline root vault safely: {}", root_vault.display());
         }
         Commands::ImportCard {

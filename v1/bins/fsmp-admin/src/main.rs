@@ -61,6 +61,10 @@ enum Commands {
         #[arg(long, env = "FSMP_VAULT_PASS")]
         passphrase: String,
     },
+    GenWitness {
+        #[arg(long)]
+        out_env: PathBuf,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -143,6 +147,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 serial,
             )?;
             println!("{}", serde_json::to_string_pretty(&att)?);
+        }
+        Commands::GenWitness { out_env } => {
+            let pk = commands::gen_witness_env(&out_env)?;
+            println!("witness_pk={pk}");
         }
     }
     Ok(())

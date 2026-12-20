@@ -125,6 +125,7 @@ pub async fn spawn_directory(
         db: Arc::new(Mutex::new(
             DirectoryDb::open_in_memory(fqdn).expect("dir db"),
         )),
+        witness_notify: Arc::new(tokio::sync::Notify::new()),
     };
     let url = spawn_router(fsmp_directory::build_router(state)).await;
     (url, kp, admin)

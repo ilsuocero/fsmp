@@ -2,6 +2,7 @@
 //!
 //! Deliberately omits `/export`, `/presence`, and any prefix/wildcard listing.
 
+pub mod cosigner;
 pub mod db;
 pub mod handlers_kt;
 pub mod handlers_users;
@@ -24,6 +25,7 @@ pub struct DirectoryState {
     pub manifest: DomainManifest,
     pub admin_token: String,
     pub db: Arc<Mutex<DirectoryDb>>,
+    pub witness_notify: Arc<tokio::sync::Notify>,
 }
 
 pub fn build_router(state: DirectoryState) -> Router {

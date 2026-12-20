@@ -184,3 +184,37 @@ pub fn sign_member_attestation(
         serial,
     )?)
 }
+
+/// Generates a fresh Ed25519 witness keypair and writes `FSMP_WITNESS_SEED_HEX`
+/// to `out_env` with mode `0600` (refusing to overwrite an existing file).
+pub fn gen_witness_env(out_env: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    if out_env.exists() {
+        return Err(format!(
+            "refusing to overwrite existing witness env file: {}",
+            out_env.display()
+        )
+        .into());
+    }
+    if let Some(parent) = out_env.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let kp = Ed25519Keypair::generate();
+    let content = Zeroizing::new(format!(
+        "FSMP_WITNESS_SEED_HEX={}\n",
+        hex::encode(kp.seed_bytes())
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(out_env)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    Ok(kp.public_key().to_hex())
+}

@@ -11,8 +11,10 @@ fsmp-admin = { path = "../fsmp-admin" }
 fsmp-crypto = { path = "../../crates/fsmp-crypto" }
 fsmp-identity = { path = "../../crates/fsmp-identity" }
 fsmp-kt = { path = "../../crates/fsmp-kt" }
+fsmp-transport = { path = "../../crates/fsmp-transport" }
 fsmp-vault = { path = "../../crates/fsmp-vault" }
 hex.workspace = true
+reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

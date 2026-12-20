@@ -231,6 +231,8 @@ pub async fn register_user(
         t,
     )
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    drop(db);
+    st.witness_notify.notify_one();
     Ok(Json(serde_json::json!({
         "ok": true,
         "subject_hash_hex": hex::encode(subject_hash),
@@ -342,6 +344,8 @@ pub async fn update_devices(
         req.logical_time_s,
     )
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    drop(db);
+    st.witness_notify.notify_one();
     Ok(Json(serde_json::json!({
         "ok": true,
         "active_devices": rec.devices.len(),
@@ -447,6 +451,8 @@ pub async fn revoke_user(
         revoked_at,
     )
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    drop(db);
+    st.witness_notify.notify_one();
     Ok(Json(
         serde_json::json!({ "ok": true, "kt_leaf_index": idx, "sth": sth }),
     ))

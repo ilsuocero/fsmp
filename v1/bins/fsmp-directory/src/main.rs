@@ -7,6 +7,7 @@ use fsmp_admin::commands::DomainVault;
 use fsmp_crypto::{Ed25519Keypair, Ed25519PublicKey, XWingKeypair};
 use fsmp_directory::{build_router, db::DirectoryDb, DirectoryState};
 use fsmp_identity::{ComplianceMode, DomainManifest, DomainPolicy};
+use fsmp_transport::SsrfPolicy;
 use fsmp_vault::read_encrypted_file;
 use zeroize::Zeroizing;
 
@@ -117,7 +118,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         manifest,
         admin_token,
         db: Arc::new(Mutex::new(db)),
+        witness_notify: Arc::new(tokio::sync::Notify::new()),
     };
+
+    let allow_local = std::env::var("FSMP_ALLOW_LOCAL_WITNESS").as_deref() == Ok("1");
+    let ssrf_policy = if allow_local {
+        SsrfPolicy::for_local_tests()
+    } else {
+        SsrfPolicy::default()
+    };
+    let mut witness_urls = Vec::new();
+    for raw in std::env::var("FSMP_WITNESS_URLS")
+        .unwrap_or_default()
+        .split(',')
+    {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        ssrf_policy.validate_url(trimmed)?;
+        witness_urls.push(trimmed.trim_end_matches('/').to_string());
+    }
+    fsmp_directory::cosigner::spawn_witness_cosigner(state.clone(), witness_urls);
+
     tracing::info!(domain = %fqdn, %bind, ?policy, "starting fsmp-directory");
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, build_router(state)).await?;
