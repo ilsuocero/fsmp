@@ -1,14 +1,16 @@
 //! Complete outbound send pipeline: DNSSEC DoH -> OHTTP Directory Lookup ->
 //! KT + Witness Quorum Verification -> Atomic OTK Claim -> FSM1 (+ ArchiveProof) -> Deposit.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use fsmp_crypto::{derive_mailbox_id, solve_pow, BlindPassToken, Ed25519PublicKey};
+use fsmp_crypto::{
+    derive_mailbox_id, solve_pow, BlindPassToken, Ed25519PublicKey, MAX_ATTACHMENT_BYTES,
+};
 use fsmp_envelope::{
-    build_archive_proof, seal_frame, AuthMode, DeviceKeyState, EnvelopeKind, InnerEnvelope,
-    MailBody, MailHeaders, PublicOtk,
+    build_archive_proof, seal_frame, AttachmentRef, AuthMode, DeviceKeyState, EnvelopeKind,
+    InnerEnvelope, MailBody, MailHeaders, PublicOtk,
 };
 use fsmp_identity::{
     derive_subject_hash, ComplianceMode, DeviceGrant, DnsResolver, DomainPolicy, FsmpAddress,
@@ -19,10 +21,16 @@ use fsmp_kt::{
     SignedTreeHead, WitnessCosignature,
 };
 use fsmp_transport::TransportAdapter;
-use fsmp_vault::{MailboxDb, StoredMessage};
+use fsmp_vault::{MailboxDb, StoredAttachment, StoredMessage};
 use serde::Deserialize;
 
-use crate::config::BridgeProfile;
+use crate::{
+    attachments::{
+        upload_attachment_chunks, OutboundAttachment, OverflowManifest, INLINE_BODY_SOFT_LIMIT,
+        OVERFLOW_MANIFEST_FILENAME, OVERFLOW_MANIFEST_MIME,
+    },
+    config::BridgeProfile,
+};
 
 #[derive(Debug, Clone)]
 pub struct OutboundMailRequest {
@@ -34,6 +42,7 @@ pub struct OutboundMailRequest {
     pub references: Vec<String>,
     pub text_plain: String,
     pub text_html: Option<String>,
+    pub attachments: Vec<OutboundAttachment>,
     pub blind_pass: Option<BlindPassToken>,
     pub pow_m_kib: u32,
     pub pow_t_cost: u32,
@@ -205,8 +214,24 @@ pub async fn send_mail(
         return Err("no valid .fsmp.alt recipients".to_string());
     }
 
+    let total_att_bytes: usize = req.attachments.iter().map(|a| a.bytes.len()).sum();
+    if total_att_bytes > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "total attachment size ({total_att_bytes} B) exceeds 25 MiB limit"
+        ));
+    }
+
+    let use_manifest = !req.attachments.is_empty() || req.text_plain.len() > INLINE_BODY_SOFT_LIMIT;
+    let inline_body = if use_manifest {
+        String::new()
+    } else {
+        req.text_plain.clone()
+    };
+
     let msg_id = fsmp_crypto::random_bytes::<16>();
     let mut deposited_frames = 0usize;
+    let mut sent_attachments: Vec<StoredAttachment> = Vec::new();
+    let mut uploaded_by_dbx: HashMap<String, Vec<AttachmentRef>> = HashMap::new();
 
     for rcpt in &envelope_rcpts {
         let (devices, archive_pk_opt) = match rcpt {
@@ -233,6 +258,43 @@ pub async fn send_mail(
 
         for grant in &devices {
             let dbx_base = grant.dropbox_url.trim_end_matches('/');
+            let env_atts = if !use_manifest {
+                Vec::new()
+            } else if let Some(cached) = uploaded_by_dbx.get(dbx_base) {
+                cached.clone()
+            } else {
+                let mut user_refs = Vec::with_capacity(req.attachments.len());
+                for att in &req.attachments {
+                    let r = upload_attachment_chunks(transport, dbx_base, msg_id, att).await?;
+                    if sent_attachments.len() < req.attachments.len() {
+                        sent_attachments.push(StoredAttachment {
+                            blob_id: r.blob_id,
+                            filename: r.filename.clone(),
+                            mime_type: r.mime_type.clone(),
+                            plain_size: r.plain_size,
+                            total_chunks: r.total_chunks,
+                            content_key: r.content_key,
+                            dropbox_url: dbx_base.to_string(),
+                        });
+                    }
+                    user_refs.push(r);
+                }
+                let manifest = OverflowManifest {
+                    body_text: req.text_plain.clone(),
+                    attachments: user_refs,
+                };
+                let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+                let manifest_att = OutboundAttachment {
+                    filename: OVERFLOW_MANIFEST_FILENAME.to_string(),
+                    mime_type: OVERFLOW_MANIFEST_MIME.to_string(),
+                    bytes: manifest_bytes,
+                };
+                let mref =
+                    upload_attachment_chunks(transport, dbx_base, msg_id, &manifest_att).await?;
+                let refs = vec![mref];
+                uploaded_by_dbx.insert(dbx_base.to_string(), refs.clone());
+                refs
+            };
             let mailbox_id = derive_mailbox_id(&grant.device_xwing_pk);
             let claim_body = serde_json::to_vec(&serde_json::json!({
                 "mailbox_id_hex": hex::encode(mailbox_id)
@@ -269,10 +331,10 @@ pub async fn send_mail(
                     sent_at_s: now,
                 },
                 body: MailBody {
-                    text_plain: req.text_plain.clone(),
+                    text_plain: inline_body.clone(),
                     text_html: req.text_html.clone(),
                 },
-                attachments: Vec::new(),
+                attachments: env_atts,
                 receipt_requested: false,
                 reply_pass_token: None,
             };
@@ -334,6 +396,7 @@ pub async fn send_mail(
         references: req.references.clone(),
         body_text: req.text_plain.clone(),
         body_html: req.text_html.clone(),
+        attachments: sent_attachments,
         sent_at_s: now,
         trust_status: SenderTrustStatus::Unverified {
             reason: "local-sent".to_string(),

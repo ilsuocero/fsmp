@@ -17,6 +17,7 @@ import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.WindowManager;
+import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -31,7 +32,10 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import android.content.ContentValues;
 
@@ -99,6 +103,17 @@ public class MainActivity extends Activity {
             }
         });
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage cm) {
+                if (cm != null && cm.messageLevel() != ConsoleMessage.MessageLevel.LOG) {
+                    FsmpBridgeService.appendLog(
+                            "[js/" + cm.messageLevel() + "] " + cm.message()
+                                    + " (" + cm.sourceId() + ":" + cm.lineNumber() + ")"
+                    );
+                }
+                return super.onConsoleMessage(cm);
+            }
+
             @Override
             public boolean onShowFileChooser(
                     WebView view,
@@ -268,6 +283,86 @@ public class MainActivity extends Activity {
                     resp.put("ok", false);
                     resp.put("error", String.valueOf(e.getMessage()));
                 } catch (Exception ignored) {}
+            }
+            return resp.toString();
+        }
+
+        @JavascriptInterface
+        public String saveAttachmentFromUrl(String urlPath, String filename, String mimeType) {
+            JSONObject resp = new JSONObject();
+            HttpURLConnection conn = null;
+            try {
+                if (urlPath == null || !urlPath.startsWith("/api/messages/attachment/raw?")) {
+                    resp.put("ok", false);
+                    resp.put("error", "invalid local attachment URL");
+                    return resp.toString();
+                }
+                String safeName = (filename == null ? "attachment" : filename)
+                        .replaceAll("[/\\\\:*?\"<>|]", "_");
+                String mime = (mimeType == null || mimeType.trim().isEmpty())
+                        ? "application/octet-stream"
+                        : mimeType.trim();
+                SharedPreferences prefs = getSharedPreferences(FsmpBridgeService.PREFS_NAME, MODE_PRIVATE);
+                String tok = FsmpBridgeService.ensureAdminToken(prefs);
+                URL url = new URL("http://127.0.0.1:7780" + urlPath);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(60000);
+                conn.setRequestProperty("Authorization", "Bearer " + tok);
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    resp.put("ok", false);
+                    resp.put("error", "local bridge returned HTTP " + code);
+                    return resp.toString();
+                }
+                byte[] buf = new byte[8192];
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                    cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FSMP-Attachments");
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (uri == null) {
+                        resp.put("ok", false);
+                        resp.put("error", "MediaStore insert failed");
+                        return resp.toString();
+                    }
+                    try (InputStream is = conn.getInputStream();
+                         OutputStream os = getContentResolver().openOutputStream(uri)) {
+                        if (os == null) throw new IllegalStateException("output stream unavailable");
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            os.write(buf, 0, n);
+                        }
+                    }
+                    resp.put("ok", true);
+                    resp.put("path", "Downloads/FSMP-Attachments/" + safeName);
+                } else {
+                    File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir != null && !dir.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        dir.mkdirs();
+                    }
+                    File out = new File(dir != null ? dir : getFilesDir(), safeName);
+                    try (InputStream is = conn.getInputStream();
+                         FileOutputStream fos = new FileOutputStream(out)) {
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            fos.write(buf, 0, n);
+                        }
+                    }
+                    resp.put("ok", true);
+                    resp.put("path", out.getAbsolutePath());
+                }
+            } catch (Exception e) {
+                FsmpBridgeService.appendLog("[error] saveAttachmentFromUrl: " + e.getMessage());
+                try {
+                    resp.put("ok", false);
+                    resp.put("error", String.valueOf(e.getMessage()));
+                } catch (Exception ignored) {}
+            } finally {
+                if (conn != null) conn.disconnect();
             }
             return resp.toString();
         }

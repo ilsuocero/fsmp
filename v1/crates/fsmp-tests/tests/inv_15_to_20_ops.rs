@@ -171,6 +171,7 @@ fn inv_19_encrypted_vault_and_stable_imap_uids() {
         references: vec![],
         body_text: "ULTRA-SECRET-PLAINTEXT-NEEDLE".into(),
         body_html: None,
+        attachments: vec![],
         sent_at_s: now_s(),
         trust_status: SenderTrustStatus::VerifiedOpenProvider {
             fqdn: "acme.com".into(),

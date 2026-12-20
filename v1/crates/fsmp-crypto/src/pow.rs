@@ -1,5 +1,10 @@
 //! Memory-hard Argon2id PoW and single-use anonymous BlindPass tokens.
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use serde::{Deserialize, Serialize};
 
@@ -114,18 +119,88 @@ pub fn solve_pow(
     if difficulty_bits == 0 || difficulty_bits > 24 || m_cost_kib < 1024 || t_cost == 0 {
         return Err(CryptoError::InvalidPow);
     }
-    for nonce in 0..u64::MAX {
-        let h = pow_hash(challenge, nonce, m_cost_kib, t_cost)?;
-        if has_leading_zero_bits(&h, difficulty_bits) {
-            return Ok(PowProof {
-                nonce,
-                m_cost_kib,
-                t_cost,
-                difficulty_bits,
+    let max_workers = if cfg!(target_os = "android") { 4 } else { 8 };
+    let workers = if difficulty_bits < 6 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, max_workers)
+    };
+    if workers <= 1 {
+        for nonce in 0..u64::MAX {
+            let h = pow_hash(challenge, nonce, m_cost_kib, t_cost)?;
+            if has_leading_zero_bits(&h, difficulty_bits) {
+                return Ok(PowProof {
+                    nonce,
+                    m_cost_kib,
+                    t_cost,
+                    difficulty_bits,
+                });
+            }
+        }
+        return Err(CryptoError::InvalidPow);
+    }
+
+    let found = AtomicBool::new(false);
+    let winner: Mutex<Option<u64>> = Mutex::new(None);
+    let err_slot: Mutex<Option<CryptoError>> = Mutex::new(None);
+    let stride = workers as u64;
+
+    std::thread::scope(|s| {
+        for tid in 0..workers {
+            let found_ref = &found;
+            let winner_ref = &winner;
+            let err_ref = &err_slot;
+            s.spawn(move || {
+                let mut nonce = tid as u64;
+                while !found_ref.load(Ordering::Relaxed) {
+                    match pow_hash(challenge, nonce, m_cost_kib, t_cost) {
+                        Ok(h) if has_leading_zero_bits(&h, difficulty_bits) => {
+                            found_ref.store(true, Ordering::Relaxed);
+                            if let Ok(mut g) = winner_ref.lock() {
+                                if g.is_none() || g.is_some_and(|prev| nonce < prev) {
+                                    *g = Some(nonce);
+                                }
+                            }
+                            return;
+                        }
+                        Ok(_) => match nonce.checked_add(stride) {
+                            Some(next) => nonce = next,
+                            None => return,
+                        },
+                        Err(e) => {
+                            found_ref.store(true, Ordering::Relaxed);
+                            if let Ok(mut g) = err_ref.lock() {
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
             });
         }
+    });
+
+    if let Ok(mut g) = err_slot.lock() {
+        if let Some(e) = g.take() {
+            return Err(e);
+        }
     }
-    Err(CryptoError::InvalidPow)
+    let nonce = winner
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .ok_or(CryptoError::InvalidPow)?;
+    Ok(PowProof {
+        nonce,
+        m_cost_kib,
+        t_cost,
+        difficulty_bits,
+    })
 }
 
 pub fn verify_pow(

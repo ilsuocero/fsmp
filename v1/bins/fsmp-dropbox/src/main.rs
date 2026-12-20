@@ -78,12 +78,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let min_pow_bits: u8 = std::env::var("FSMP_MIN_POW_BITS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10)
+        .clamp(8, 20);
+    let max_per_min: u32 = std::env::var("FSMP_RATE_LIMIT_PER_MIN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+
     let state = DropboxState {
         config: DropboxConfig {
             pass_issuer_pk,
             min_pow_m_kib: 16_384,
             min_pow_t_cost: 2,
-            min_pow_bits: 10,
+            min_pow_bits,
             pass_lane_cap_per_mailbox: 5_000,
             pow_lane_cap_per_mailbox: 1_000,
             max_blobs_total: 8_192,
@@ -91,7 +101,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             archive_gateway,
         },
         db,
-        limiter: Arc::new(IpRateLimiter::from_env(Duration::from_secs(60), 120)),
+        limiter: Arc::new(IpRateLimiter::from_env(
+            Duration::from_secs(60),
+            max_per_min,
+        )),
     };
     tracing::info!(%bind, "starting fsmp-dropbox (blind split-plane)");
     let listener = tokio::net::TcpListener::bind(bind).await?;

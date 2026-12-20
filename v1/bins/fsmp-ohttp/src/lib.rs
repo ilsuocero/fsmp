@@ -5,6 +5,7 @@ pub mod handlers;
 use std::sync::Arc;
 
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{get, post},
     Router,
 };
@@ -24,5 +25,6 @@ pub fn build_router(state: OhttpState) -> Router {
         .route("/v1/health", get(handlers::health))
         .route("/v1/ohttp-config", get(handlers::get_config))
         .route("/v1/relay", post(handlers::relay))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .with_state(state)
 }

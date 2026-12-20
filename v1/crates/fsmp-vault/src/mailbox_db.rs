@@ -11,6 +11,18 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::VaultError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredAttachment {
+    pub blob_id: [u8; 32],
+    pub filename: String,
+    pub mime_type: String,
+    pub plain_size: u64,
+    pub total_chunks: u32,
+    pub content_key: [u8; 32],
+    #[serde(default)]
+    pub dropbox_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredMessage {
     pub msg_id: [u8; 16],
     pub folder: String,
@@ -22,6 +34,8 @@ pub struct StoredMessage {
     pub references: Vec<String>,
     pub body_text: String,
     pub body_html: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<StoredAttachment>,
     pub sent_at_s: u64,
     pub trust_status: SenderTrustStatus,
     pub read: bool,
@@ -40,6 +54,7 @@ impl MailboxDb {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")?;
         let db = Self {
             conn,
             db_key: derive_key("FSMP-V1-MAILBOX-DB-KEY", master_key),
@@ -208,6 +223,26 @@ impl MailboxDb {
             return Ok(false);
         };
         msg.read = read;
+        let pt = cbor_encode(&msg)?;
+        let (nonce, ct) = self.encrypt_row(&msg.msg_id, &pt)?;
+        let changed = self.conn.execute(
+            "UPDATE messages SET nonce = ?1, ciphertext = ?2 WHERE imap_uid = ?3",
+            params![nonce, ct, uid],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_message_content(
+        &self,
+        uid: i64,
+        body_text: String,
+        attachments: Vec<StoredAttachment>,
+    ) -> Result<bool, VaultError> {
+        let Some((mut msg, _)) = self.get_message_by_uid(uid)? else {
+            return Ok(false);
+        };
+        msg.body_text = body_text;
+        msg.attachments = attachments;
         let pt = cbor_encode(&msg)?;
         let (nonce, ct) = self.encrypt_row(&msg.msg_id, &pt)?;
         let changed = self.conn.execute(

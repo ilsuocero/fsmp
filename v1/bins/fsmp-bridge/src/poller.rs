@@ -7,11 +7,13 @@ use fsmp_crypto::XWingKeypair;
 use fsmp_envelope::{open_frame, DeviceKeyState, PublicOtk};
 use fsmp_identity::{DnsResolver, FsmpAddress};
 use fsmp_transport::TransportAdapter;
-use fsmp_vault::MailboxDb;
+use fsmp_vault::{MailboxDb, StoredAttachment};
 use serde::Deserialize;
 
 use crate::{
-    config::BridgeProfile, engine::process_inbound_frame,
+    attachments::{download_attachment_chunks, OverflowManifest, OVERFLOW_MANIFEST_MIME},
+    config::BridgeProfile,
+    engine::process_inbound_frame,
     outbound::resolve_verified_domain_recipient,
 };
 
@@ -195,7 +197,7 @@ async fn finish_frame(
     now: u64,
 ) -> Result<(), String> {
     let parsed_sender = FsmpAddress::parse(sender_addr_str).map_err(|e| e.to_string())?;
-    match parsed_sender {
+    let outcome = match parsed_sender {
         FsmpAddress::DomainAnchored { ref fqdn, .. } => {
             let (pin, view) = resolve_verified_domain_recipient(
                 &parsed_sender,
@@ -210,7 +212,7 @@ async fn finish_frame(
                 .resolve_anchor(fqdn)
                 .await
                 .map_err(|e| e.to_string())?;
-            let _ = process_inbound_frame(
+            process_inbound_frame(
                 device,
                 db,
                 frame,
@@ -219,17 +221,56 @@ async fn finish_frame(
                 Some(&view.user_root_pk),
                 now,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
         }
         FsmpAddress::SelfCertifying { ref key_id, .. } => {
             let card = db
                 .get_contact_card(key_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("unknown self-certifying contact {key_id}"))?;
-            let _ =
-                process_inbound_frame(device, db, frame, None, None, Some(&card.user_root_pk), now)
-                    .map_err(|e| e.to_string())?;
+            process_inbound_frame(device, db, frame, None, None, Some(&card.user_root_pk), now)
+                .map_err(|e| e.to_string())?
         }
+    };
+
+    let dbx_base = _profile.dropbox_url.trim_end_matches('/');
+    if !outcome.message.attachments.is_empty() {
+        let mut full_body = outcome.message.body_text.clone();
+        let mut resolved = Vec::new();
+        for mut att in outcome.message.attachments {
+            att.dropbox_url = dbx_base.to_string();
+            if att.mime_type == OVERFLOW_MANIFEST_MIME {
+                match download_attachment_chunks(transport, dbx_base, outcome.message.msg_id, &att)
+                    .await
+                {
+                    Ok(bytes) => {
+                        if let Ok(manifest) = serde_json::from_slice::<OverflowManifest>(&bytes) {
+                            full_body = manifest.body_text;
+                            for r in manifest.attachments {
+                                resolved.push(StoredAttachment {
+                                    blob_id: r.blob_id,
+                                    filename: r.filename,
+                                    mime_type: r.mime_type,
+                                    plain_size: r.plain_size,
+                                    total_chunks: r.total_chunks,
+                                    content_key: r.content_key,
+                                    dropbox_url: dbx_base.to_string(),
+                                });
+                            }
+                        } else {
+                            tracing::warn!("invalid overflow manifest json");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed fetching overflow manifest");
+                        resolved.push(att);
+                    }
+                }
+            } else {
+                resolved.push(att);
+            }
+        }
+        let _ = db.update_message_content(outcome.imap_uid, full_body, resolved);
     }
 
     if used_sel > 0 {
@@ -247,7 +288,6 @@ async fn finish_frame(
         "sig": ack_sig
     }))
     .map_err(|e| e.to_string())?;
-    let dbx_base = _profile.dropbox_url.trim_end_matches('/');
     let _ = transport
         .post_json(&format!("{dbx_base}/v1/frames/ack"), &ack_body)
         .await

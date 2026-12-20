@@ -5,16 +5,19 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
+use fsmp_crypto::MAX_ATTACHMENT_BYTES;
 use fsmp_identity::{ContactCard, DohResolver, FsmpAddress};
 use fsmp_transport::{OhttpTransport, SsrfPolicy};
 use serde::Deserialize;
 
 use crate::{
     app_state::AppRuntime,
+    attachments::{save_cached_blob, OVERFLOW_MANIFEST_MIME},
     imap::trust_status_header,
     outbound::{send_mail, OutboundMailRequest},
     serve::DEFAULT_DOH_ENDPOINTS,
     ui_api::{err_json, now_s, require_auth},
+    ui_api_attachments::{load_and_consume_staged, resolve_attachment_bytes},
 };
 
 #[derive(Debug, Deserialize)]
@@ -43,13 +46,30 @@ pub async fn list_messages(
     let out: Vec<serde_json::Value> = items
         .into_iter()
         .map(|(uid, m)| {
+            let atts: Vec<serde_json::Value> = m
+                .attachments
+                .iter()
+                .filter(|a| a.mime_type != OVERFLOW_MANIFEST_MIME)
+                .map(|a| {
+                    serde_json::json!({
+                        "blob_id_hex": hex::encode(a.blob_id),
+                        "filename": a.filename,
+                        "mime_type": a.mime_type,
+                        "plain_size": a.plain_size,
+                        "total_chunks": a.total_chunks,
+                    })
+                })
+                .collect();
             serde_json::json!({
                 "imap_uid": uid,
+                "msg_id_hex": hex::encode(m.msg_id),
                 "from": m.from,
                 "to": m.to,
                 "cc": m.cc,
                 "subject": m.subject,
+                "in_reply_to": m.in_reply_to,
                 "body_text": m.body_text,
+                "attachments": atts,
                 "sent_at_s": m.sent_at_s,
                 "trust_header": trust_status_header(&m.trust_status),
                 "read": m.read,
@@ -60,12 +80,23 @@ pub async fn list_messages(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ForwardAttRef {
+    pub account: String,
+    pub uid: i64,
+    pub blob_id_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SendMessageReq {
     pub account: String,
     pub to: String,
     pub cc: Option<String>,
     pub subject: String,
     pub body: String,
+    pub in_reply_to: Option<String>,
+    pub references: Option<Vec<String>>,
+    pub staged_attachment_ids: Option<Vec<String>>,
+    pub forward_attachments: Option<Vec<ForwardAttRef>>,
 }
 
 pub async fn send_message_api(
@@ -74,6 +105,7 @@ pub async fn send_message_api(
     Json(req): Json<SendMessageReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     require_auth(&headers, &rt.admin_token)?;
+    let req_account = req.account.clone();
     let prof = rt
         .find_account(&req.account)
         .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "account not found"))?;
@@ -90,21 +122,57 @@ pub async fn send_message_api(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+
+    let mut all_atts = load_and_consume_staged(&rt, req.staged_attachment_ids.as_deref().unwrap_or(&[]))
+        .map_err(|e| {
+            tracing::warn!(account = %req_account, error = %e, "send_message_api staged attachment error");
+            err_json(StatusCode::BAD_REQUEST, &e)
+        })?;
+    if let Some(fwd_list) = req.forward_attachments {
+        for f in fwd_list {
+            let src_prof = rt
+                .find_account(&f.account)
+                .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "source account not found"))?;
+            let (att_meta, bytes) =
+                resolve_attachment_bytes(&rt, &src_prof, f.uid, &f.blob_id_hex)
+                    .await
+                    .map_err(|e| {
+                        tracing::warn!(account = %req_account, error = %e, "send_message_api forward att error");
+                        err_json(StatusCode::BAD_GATEWAY, &e)
+                    })?;
+            all_atts.push(crate::attachments::OutboundAttachment {
+                filename: att_meta.filename,
+                mime_type: att_meta.mime_type,
+                bytes,
+            });
+        }
+    }
+    let total_bytes: usize = all_atts.iter().map(|a| a.bytes.len()).sum();
+    if total_bytes > MAX_ATTACHMENT_BYTES {
+        return Err(err_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "total attachments exceed 25 MiB limit",
+        ));
+    }
+
+    let plain_att_bytes: Vec<Vec<u8>> = all_atts.iter().map(|a| a.bytes.clone()).collect();
     let out_req = OutboundMailRequest {
         to: to_list,
         cc: cc_list,
         bcc: Vec::new(),
         subject: req.subject,
-        in_reply_to: None,
-        references: Vec::new(),
+        in_reply_to: req.in_reply_to.filter(|s| !s.trim().is_empty()),
+        references: req.references.unwrap_or_default(),
         text_plain: req.body,
         text_html: None,
+        attachments: all_atts,
         blind_pass: None,
         pow_m_kib: 16_384,
         pow_t_cost: 2,
         pow_bits: 10,
     };
     let rt_clone = rt.clone();
+    let prof_for_cache = prof.clone();
     let res = tokio::task::spawn_blocking(move || {
         let local_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -135,10 +203,27 @@ pub async fn send_message_api(
     .await
     .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     match res {
-        Ok((uid, frames)) => Ok(Json(
-            serde_json::json!({ "ok": true, "uid": uid, "frames": frames }),
-        )),
-        Err(e) => Err(err_json(StatusCode::BAD_REQUEST, &e)),
+        Ok((uid, frames)) => {
+            if !plain_att_bytes.is_empty() {
+                if let (Ok(db), Ok(mk)) = (
+                    rt.open_account_db(&prof_for_cache),
+                    prof_for_cache.vault_master_key(),
+                ) {
+                    if let Ok(Some((msg, _))) = db.get_message_by_uid(uid) {
+                        for (att, bytes) in msg.attachments.iter().zip(plain_att_bytes.iter()) {
+                            let _ = save_cached_blob(&rt.data_dir, &mk, &att.blob_id, bytes);
+                        }
+                    }
+                }
+            }
+            Ok(Json(
+                serde_json::json!({ "ok": true, "uid": uid, "frames": frames }),
+            ))
+        }
+        Err(e) => {
+            tracing::warn!(account = %req_account, error = %e, "send_message_api failed");
+            Err(err_json(StatusCode::BAD_REQUEST, &e))
+        }
     }
 }
 

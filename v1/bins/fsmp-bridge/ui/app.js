@@ -16,6 +16,7 @@
   let activeAccount = "";
   let activeFolder = "INBOX";
   let currentView = "inbox";
+  let currentMessage = null;
 
   if (shell === "android") {
     document.querySelectorAll(".desktop-only").forEach((el) => el.classList.add("hidden"));
@@ -52,8 +53,9 @@
     const el = $("toast");
     el.textContent = msg;
     el.className = "toast" + (isErr ? " err" : "");
+    el.onclick = () => el.classList.add("hidden");
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => el.classList.add("hidden"), 5000);
+    toast._t = setTimeout(() => el.classList.add("hidden"), isErr ? 12000 : 5000);
   }
 
   async function api(path, method = "GET", body = null) {
@@ -189,11 +191,13 @@
           const uid = Number(row.dataset.uid);
           const msg = data.messages.find((x) => x.imap_uid === uid);
           if (!msg) return;
+          currentMessage = msg;
           $("rdSubject").textContent = msg.subject || "(no subject)";
           $("rdFrom").textContent = msg.from;
           $("rdTo").textContent = msg.to.join(", ") + (msg.cc.length ? " | CC: " + msg.cc.join(", ") : "");
           $("rdTrustWrap").innerHTML = trustBadge(msg.trust_header) + ` <span class="muted">${esc(msg.trust_header)}</span>`;
           $("rdBody").textContent = msg.body_text;
+          window.FsmpCompose?.renderReaderAttachments(msg);
           $("msgList").classList.add("hidden");
           $("msgReader").classList.remove("hidden");
           if (!msg.read && activeFolder === "INBOX") {
@@ -340,20 +344,14 @@
 
   document.querySelectorAll(".nav-item").forEach((b) => (b.onclick = () => switchView(b.dataset.view)));
   $("accountSelect").onchange = (e) => { activeAccount = e.target.value; refreshStatus(); };
-  $("btnCompose").onclick = () => switchView("compose");
+  $("btnCompose").onclick = () => { window.FsmpCompose?.resetComposeState(); switchView("compose"); };
+  $("btnReplyMsg").onclick = () => window.FsmpCompose?.replyToMessage(currentMessage, false);
+  $("btnReplyAllMsg").onclick = () => window.FsmpCompose?.replyToMessage(currentMessage, true);
+  $("btnForwardMsg").onclick = () => window.FsmpCompose?.forwardMessage(currentMessage);
   $("btnCloseReader").onclick = () => { $("msgReader").classList.add("hidden"); $("msgList").classList.remove("hidden"); };
   $("btnRefresh").onclick = async () => { await api("/api/messages/poll", "POST").catch(() => {}); toast("Sync started..."); setTimeout(refreshStatus, 1800); };
 
-  $("btnSendMail").onclick = async () => {
-    try {
-      await api("/api/messages/send", "POST", {
-        account: activeAccount, to: $("cmpTo").value, cc: $("cmpCc").value, subject: $("cmpSubject").value, body: $("cmpBody").value,
-      });
-      toast("Message encrypted and sent via OHTTP!");
-      $("cmpTo").value = ""; $("cmpCc").value = ""; $("cmpSubject").value = ""; $("cmpBody").value = "";
-      switchView("sent");
-    } catch (e) { toast("Send failed: " + e.message, true); }
-  };
+  $("btnSendMail").onclick = () => window.FsmpCompose?.sendCurrentMessage();
 
   $("btnCreateOpen").onclick = async () => {
     try {
@@ -464,6 +462,7 @@
     bindCombo,
     readCombo,
     getState: () => state,
+    getToken: () => token,
     getActiveAccount: () => activeAccount,
     setActiveAccount: (a) => { activeAccount = a; },
     refreshStatus,

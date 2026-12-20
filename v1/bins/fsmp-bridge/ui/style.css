@@ -150,6 +150,17 @@ code { background: #0f172a; padding: 1px 4px; border-radius: 4px; font-size: 12p
   font-size: 12px; padding: 4px 10px; border-radius: 999px;
   background: rgba(56,189,248,0.16); border: 1px solid rgba(56,189,248,0.45); color: #e0f2fe;
 }
+.chip-x {
+  background: transparent; border: none; color: #fecaca; cursor: pointer;
+  margin-left: 6px; font-weight: 700; padding: 0 2px;
+}
+.att-list { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.att-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 8px 10px; background: #0f172a; border-radius: 8px; margin-bottom: 6px; flex-wrap: wrap;
+}
+.btn:disabled { opacity: 0.55; cursor: wait; }
+.toast { cursor: pointer; }
 @media (max-width: 720px) {
   .shell { flex-direction: column; }
   .sidebar { width: 100%; border-right: none; border-bottom: 1px solid var(--border); }

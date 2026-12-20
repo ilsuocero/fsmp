@@ -27,7 +27,7 @@ impl OhttpTransport {
             relay_url: relay_url.trim_end_matches('/').to_string(),
             config,
             policy,
-            client: build_http_client(15)?,
+            client: build_http_client(30)?,
         })
     }
 
@@ -38,21 +38,31 @@ impl OhttpTransport {
         let base = relay_url.trim_end_matches('/');
         let cfg_url = format!("{base}/v1/ohttp-config");
         policy.validate_url(&cfg_url)?;
-        let client = build_http_client(10)?;
-        let resp = client
-            .get(&cfg_url)
-            .send()
-            .await
-            .map_err(|e| TransportError::Http(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(TransportError::Http(format!(
-                "ohttp config status {}",
-                resp.status()
-            )));
+        let client = build_http_client(20)?;
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            match client.get(&cfg_url).send().await {
+                Ok(resp) => {
+                    if !resp.status().is_success() {
+                        return Err(TransportError::Http(format!(
+                            "ohttp config status {}",
+                            resp.status()
+                        )));
+                    }
+                    return resp
+                        .json::<OhttpConfig>()
+                        .await
+                        .map_err(|e| TransportError::Encoding(e.to_string()));
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    }
+                }
+            }
         }
-        resp.json::<OhttpConfig>()
-            .await
-            .map_err(|e| TransportError::Encoding(e.to_string()))
+        Err(TransportError::Http(last_err))
     }
 
     async fn exchange(
@@ -62,36 +72,51 @@ impl OhttpTransport {
         body: Vec<u8>,
     ) -> Result<HttpExchangeResponse, TransportError> {
         self.policy.validate_url(target_url)?;
-        let inner = OhttpInnerRequest {
-            method: method.to_string(),
-            target_url: target_url.to_string(),
-            headers: vec![("content-type".to_string(), "application/json".to_string())],
-            body,
-        };
-        let (sealed_req, resp_key, req_aad) = seal_request(&self.config, &inner)?;
-        let relay_endpoint = format!("{}/v1/relay", self.relay_url);
-        let resp = self
-            .client
-            .post(&relay_endpoint)
-            .json(&sealed_req)
-            .send()
-            .await
-            .map_err(|e| TransportError::Http(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(TransportError::Http(format!(
-                "ohttp relay HTTP {}",
-                resp.status()
-            )));
+        let idempotent = method == "GET" || target_url.ends_with("/v1/lookup");
+        let max_attempts = if idempotent { 2 } else { 1 };
+        let mut last_err = String::new();
+        for attempt in 0..max_attempts {
+            let inner = OhttpInnerRequest {
+                method: method.to_string(),
+                target_url: target_url.to_string(),
+                headers: vec![("content-type".to_string(), "application/json".to_string())],
+                body: body.clone(),
+            };
+            let (sealed_req, resp_key, req_aad) = seal_request(&self.config, &inner)?;
+            let relay_endpoint = format!("{}/v1/relay", self.relay_url);
+            match self
+                .client
+                .post(&relay_endpoint)
+                .json(&sealed_req)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    if !resp.status().is_success() {
+                        return Err(TransportError::Http(format!(
+                            "ohttp relay HTTP {}",
+                            resp.status()
+                        )));
+                    }
+                    let sealed_resp: OhttpSealedResponse = resp
+                        .json()
+                        .await
+                        .map_err(|e| TransportError::Encoding(e.to_string()))?;
+                    let inner_resp = open_response(&resp_key, &req_aad, &sealed_resp)?;
+                    return Ok(HttpExchangeResponse {
+                        status: inner_resp.status,
+                        body: inner_resp.body,
+                    });
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    }
+                }
+            }
         }
-        let sealed_resp: OhttpSealedResponse = resp
-            .json()
-            .await
-            .map_err(|e| TransportError::Encoding(e.to_string()))?;
-        let inner_resp = open_response(&resp_key, &req_aad, &sealed_resp)?;
-        Ok(HttpExchangeResponse {
-            status: inner_resp.status,
-            body: inner_resp.body,
-        })
+        Err(TransportError::Http(last_err))
     }
 }
 

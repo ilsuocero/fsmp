@@ -7,7 +7,7 @@ pub mod mailbox_db;
 use thiserror::Error;
 
 pub use cipher_store::{read_encrypted_file, write_encrypted_file, EncryptedVaultFile};
-pub use mailbox_db::{MailboxDb, StoredMessage};
+pub use mailbox_db::{MailboxDb, StoredAttachment, StoredMessage};
 
 #[derive(Debug, Error)]
 pub enum VaultError {

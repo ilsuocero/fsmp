@@ -45,7 +45,12 @@
       <section id="view-messages" class="view">
         <div id="msgList" class="msg-list"></div>
         <div id="msgReader" class="card reader hidden">
-          <button class="btn btn-ghost" id="btnCloseReader">← Back</button>
+          <div class="row-gap" style="margin-bottom:8px">
+            <button class="btn btn-ghost btn-sm" id="btnCloseReader">← Back</button>
+            <button class="btn btn-primary btn-sm" id="btnReplyMsg">↩ Reply</button>
+            <button class="btn btn-ghost btn-sm" id="btnReplyAllMsg">↩ Reply All</button>
+            <button class="btn btn-ghost btn-sm" id="btnForwardMsg">↪ Forward</button>
+          </div>
           <h2 id="rdSubject"></h2>
           <div class="rd-meta">
             <div><strong>From:</strong> <span id="rdFrom"></span></div>
@@ -53,6 +58,7 @@
             <div id="rdTrustWrap"></div>
           </div>
           <pre id="rdBody" class="rd-body"></pre>
+          <div id="rdAttachments" class="att-list hidden"></div>
         </div>
       </section>
 
@@ -69,6 +75,9 @@
           <input id="cmpSubject" class="input" placeholder="Message subject" />
           <label>Message</label>
           <textarea id="cmpBody" class="textarea" rows="9" placeholder="Write your post-quantum encrypted message..."></textarea>
+          <label>Attachments (encrypted PADMÉ chunks — <span id="cmpAttQuota">0 B / 25.00 MB max</span>)</label>
+          <input id="cmpAttFiles" class="input" type="file" multiple />
+          <div id="cmpAttList" class="share-chips" style="margin-top:8px"></div>
           <div class="row-end">
             <button class="btn btn-primary" id="btnSendMail">🔒 Encrypt &amp; Send</button>
           </div>
@@ -379,6 +388,7 @@
     </main>
   </div>
   <script src="/app.js"></script>
+  <script src="/compose.js"></script>
   <script src="/pairing.js"></script>
 </body>
 </html>

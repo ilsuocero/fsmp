@@ -4,7 +4,7 @@
 use fsmp_crypto::Ed25519PublicKey;
 use fsmp_envelope::{open_frame, AuthMode, DeviceKeyState, EnvelopeKind, InnerEnvelope};
 use fsmp_identity::{DomainPolicy, FsmpAddress, PinnedDomainAnchor, SenderTrustStatus};
-use fsmp_vault::{MailboxDb, StoredMessage};
+use fsmp_vault::{MailboxDb, StoredAttachment, StoredMessage};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeEngineError {
@@ -110,6 +110,19 @@ pub fn process_inbound_frame(
         }
     };
 
+    let stored_atts: Vec<StoredAttachment> = env
+        .attachments
+        .into_iter()
+        .map(|a| StoredAttachment {
+            blob_id: a.blob_id,
+            filename: a.filename,
+            mime_type: a.mime_type,
+            plain_size: a.plain_size,
+            total_chunks: a.total_chunks,
+            content_key: a.content_key,
+            dropbox_url: String::new(),
+        })
+        .collect();
     let stored = StoredMessage {
         msg_id: env.msg_id,
         folder: if env.kind == EnvelopeKind::Mail {
@@ -125,6 +138,7 @@ pub fn process_inbound_frame(
         references: env.headers.references,
         body_text: env.body.text_plain,
         body_html: env.body.text_html,
+        attachments: stored_atts,
         sent_at_s: env.headers.sent_at_s,
         trust_status,
         read: false,

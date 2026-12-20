@@ -203,7 +203,7 @@ impl DohResolver {
         let name = format!("_fsmp.{fqdn}");
         let mut last_err = String::new();
         let mut resp_opt = None;
-        for attempt in 0..2 {
+        for attempt in 0..3 {
             match self
                 .client
                 .get(endpoint)
@@ -218,15 +218,18 @@ impl DohResolver {
                 }
                 Err(e) => {
                     last_err = e.to_string();
-                    if attempt == 0 {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
                     }
                 }
             }
         }
-        let resp = resp_opt.ok_or(IdentityError::Dns(last_err))?;
+        let resp = resp_opt.ok_or_else(|| IdentityError::Dns(format!("{endpoint}: {last_err}")))?;
         if !resp.status().is_success() {
-            return Err(IdentityError::Dns(format!("DoH status {}", resp.status())));
+            return Err(IdentityError::Dns(format!(
+                "{endpoint}: DoH status {}",
+                resp.status()
+            )));
         }
         let json: serde_json::Value = resp
             .json()
@@ -263,10 +266,25 @@ impl DohResolver {
 #[async_trait]
 impl DnsResolver for DohResolver {
     async fn resolve_anchor(&self, fqdn: &str) -> Result<ResolvedDnsRecord, IdentityError> {
+        let mut set = tokio::task::JoinSet::new();
+        for ep in &self.endpoints {
+            let client = self.client.clone();
+            let ep_owned = ep.clone();
+            let fqdn_owned = fqdn.to_string();
+            let require_dnssec = self.require_dnssec;
+            set.spawn(async move {
+                let tmp = DohResolver {
+                    endpoints: vec![ep_owned.clone()],
+                    require_dnssec,
+                    client,
+                };
+                tmp.query_one(&ep_owned, &fqdn_owned).await
+            });
+        }
         let mut first: Option<ResolvedDnsRecord> = None;
         let mut all_dnssec = true;
-        for ep in &self.endpoints {
-            let got = self.query_one(ep, fqdn).await?;
+        while let Some(joined) = set.join_next().await {
+            let got = joined.map_err(|e| IdentityError::Dns(format!("doh task error: {e}")))??;
             all_dnssec = all_dnssec && got.dnssec_validated;
             if let Some(prev) = &first {
                 if prev.anchor != got.anchor {

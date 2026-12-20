@@ -11,6 +11,7 @@ pub mod handlers_owner;
 use std::sync::{Arc, Mutex};
 
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{get, post},
     Router,
 };
@@ -53,5 +54,6 @@ pub fn build_router(state: DropboxState) -> Router {
         .route("/v1/blobs", post(handlers_frames::upload_blob))
         .route("/v1/blobs/:id", get(handlers_frames::get_blob))
         .route("/v1/archive/log", get(handlers_frames::get_archive_log))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(state)
 }

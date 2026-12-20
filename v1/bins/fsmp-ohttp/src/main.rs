@@ -17,7 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let max_per_min: u32 = std::env::var("FSMP_RATE_LIMIT_PER_MIN")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(180);
+        .unwrap_or(600);
     let ssrf_policy = if allow_local {
         SsrfPolicy::for_local_tests()
     } else {

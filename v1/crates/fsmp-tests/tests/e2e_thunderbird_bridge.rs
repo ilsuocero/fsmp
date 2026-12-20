@@ -360,6 +360,7 @@ async fn e2e_thunderbird_smtp_ohttp_archive_poller_imap() {
             references: vec![],
             text_plain: parsed_mail.text_plain.clone(),
             text_html: None,
+            attachments: vec![],
             blind_pass: None,
             pow_m_kib: 1024,
             pow_t_cost: 1,
