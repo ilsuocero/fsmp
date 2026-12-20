@@ -10,36 +10,40 @@ trap 'rm -rf "${DEB_STAGE}" "${ROOT_DIR}/Cargo.lock" "${ROOT_DIR}/desktop-tauri/
 
 mkdir -p "${DIST_DIR}" "${CARGO_CACHE}/cargo-home" "${CARGO_CACHE}/target"
 
-echo "=== 1. Compiling FSMP Mail Desktop (Tauri v2) inside rust:1-bookworm ==="
-HOST_UID="$(id -u)"
-HOST_GID="$(id -g)"
-docker run --rm \
-  -v "${ROOT_DIR}:/work" \
-  -v "${CARGO_CACHE}:/cargo-cache" \
-  -e HOST_UID="${HOST_UID}" \
-  -e HOST_GID="${HOST_GID}" \
-  rust:1-bookworm \
-  bash -euo pipefail -c '
-    trap '\''rm -f /work/Cargo.lock /work/desktop-tauri/src-tauri/Cargo.lock; chown -R "${HOST_UID}:${HOST_GID}" /work/dist 2>/dev/null || true'\'' EXIT
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq
-    apt-get install -y -qq --no-install-recommends \
-      libwebkit2gtk-4.1-dev \
-      libgtk-3-dev \
-      libayatana-appindicator3-dev \
-      librsvg2-dev \
-      patchelf \
-      pkg-config \
-      >/dev/null
+if [[ "${SKIP_TAURI_BUILD:-0}" == "1" && -x "${DIST_DIR}/fsmp-mail-desktop" ]]; then
+  echo "=== 1. Skipping Tauri compile (SKIP_TAURI_BUILD=1, reusing dist/fsmp-mail-desktop) ==="
+else
+  echo "=== 1. Compiling FSMP Mail Desktop (Tauri v2) inside rust:1-bookworm ==="
+  HOST_UID="$(id -u)"
+  HOST_GID="$(id -g)"
+  docker run --rm \
+    -v "${ROOT_DIR}:/work" \
+    -v "${CARGO_CACHE}:/cargo-cache" \
+    -e HOST_UID="${HOST_UID}" \
+    -e HOST_GID="${HOST_GID}" \
+    rust:1-bookworm \
+    bash -euo pipefail -c '
+      trap '\''rm -f /work/Cargo.lock /work/desktop-tauri/src-tauri/Cargo.lock; chown -R "${HOST_UID}:${HOST_GID}" /work/dist 2>/dev/null || true'\'' EXIT
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y -qq --no-install-recommends \
+        libwebkit2gtk-4.1-dev \
+        libgtk-3-dev \
+        libayatana-appindicator3-dev \
+        librsvg2-dev \
+        patchelf \
+        pkg-config \
+        >/dev/null
 
-    export CARGO_HOME=/cargo-cache/cargo-home
-    export CARGO_TARGET_DIR=/cargo-cache/target
+      export CARGO_HOME=/cargo-cache/cargo-home
+      export CARGO_TARGET_DIR=/cargo-cache/target
 
-    cd /work/desktop-tauri/src-tauri
-    cargo build --release
-    strip /cargo-cache/target/release/fsmp-mail-desktop -o /work/dist/fsmp-mail-desktop
-    chmod 0755 /work/dist/fsmp-mail-desktop
-  '
+      cd /work/desktop-tauri/src-tauri
+      cargo build --release
+      strip /cargo-cache/target/release/fsmp-mail-desktop -o /work/dist/fsmp-mail-desktop
+      chmod 0755 /work/dist/fsmp-mail-desktop
+    '
+fi
 
 echo "=== 2. Building Debian Installer Package (.deb) ==="
 rm -rf "${DEB_STAGE}"

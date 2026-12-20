@@ -43,7 +43,7 @@ public class FsmpBridgeService extends Service {
     public static final String ACTION_STOP = "org.fsmp.mail.STOP";
     public static final String PREFS_NAME = "fsmp_bridge";
     public static final String DEFAULT_BOOTSTRAP_RELAYS =
-            "https://fsmp.costadelgrillo.com,https://fsmp.narrasite.com";
+            "https://dir.fsmpmail.me";
 
     private static final String LOG_TAG = "FSMPBridge";
     private static final String KEYSTORE_ALIAS = "FSMP_PREFS_AES_KEY_V1";

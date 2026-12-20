@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tauri::{RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{RunEvent, Theme, WebviewUrl, WebviewWindowBuilder};
 
 fn default_desktop_data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("FSMP_DATA_DIR") {
@@ -155,6 +155,7 @@ fn main() {
             let nav_base = allowed_url.clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url.clone()))
                 .title("FSMP Mail 0.10.0")
+                .theme(Some(Theme::Dark))
                 .inner_size(1200.0, 820.0)
                 .min_inner_size(380.0, 600.0)
                 .initialization_script(&init_script)

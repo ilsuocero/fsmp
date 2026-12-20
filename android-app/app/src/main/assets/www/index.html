@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="it">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
@@ -22,7 +22,7 @@
 <body>
   <div class="logo">F</div>
   <div><strong>FSMP Mail 0.10.0</strong></div>
-  <div class="sub" id="status">Avvio motore crittografico post-quantum locale…</div>
+  <div class="sub" id="status">Starting local post-quantum cryptographic engine…</div>
   <script>
     (function waitReady(tries) {
       fetch("http://127.0.0.1:7780/health", { mode: "no-cors", cache: "no-store" })
@@ -32,7 +32,7 @@
         .catch(function () {
           if (tries > 60) {
             document.getElementById("status").textContent =
-              "Impossibile avviare il demone locale (127.0.0.1:7780). Riavvia l'app.";
+              "Unable to start the local daemon (127.0.0.1:7780). Please restart the app.";
             return;
           }
           setTimeout(function () { waitReady(tries + 1); }, 400);

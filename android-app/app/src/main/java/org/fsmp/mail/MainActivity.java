@@ -105,7 +105,7 @@ public class MainActivity extends Activity {
                     Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
                     intent.setType("*/*");
-                    startActivityForResult(Intent.createChooser(intent, "Seleziona file"), REQ_FILE_CHOOSER);
+                    startActivityForResult(Intent.createChooser(intent, "Select file"), REQ_FILE_CHOOSER);
                     return true;
                 } catch (Exception e) {
                     filePathCallback = null;

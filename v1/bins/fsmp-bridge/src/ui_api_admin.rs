@@ -213,7 +213,7 @@ pub async fn admin_init_domain(
         format!("w.{fqdn}"),
     ];
     let dir_env = format!(
-        "FSMP_BIND_ADDR=127.0.0.1:8101\nFSMP_DATA_DIR=/home/USER/fsmp-v1/data/directory\nFSMP_DOMAIN_VAULT_PATH=/home/USER/fsmp-v1/vaults/{fqdn}.fsmp-vault\nFSMP_VAULT_PASS=<la-tua-passphrase>\nFSMP_ADMIN_TOKEN={admin_token}\nFSMP_DIR_URL={dir_url}\nFSMP_WITNESS_PKS={}\nFSMP_WITNESS_QUORUM={quorum}\nFSMP_WITNESS_URLS=https://w.{fqdn}\nRUST_LOG=info\n",
+        "FSMP_BIND_ADDR=127.0.0.1:8101\nFSMP_DATA_DIR=/home/USER/fsmp-v1/data/directory\nFSMP_DOMAIN_VAULT_PATH=/home/USER/fsmp-v1/vaults/{fqdn}.fsmp-vault\nFSMP_VAULT_PASS=<your-vault-passphrase>\nFSMP_ADMIN_TOKEN={admin_token}\nFSMP_DIR_URL={dir_url}\nFSMP_WITNESS_PKS={}\nFSMP_WITNESS_QUORUM={quorum}\nFSMP_WITNESS_URLS=https://w.{fqdn}\nRUST_LOG=info\n",
         witnesses.join(",")
     );
     Ok(Json(serde_json::json!({
