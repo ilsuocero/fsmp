@@ -51,11 +51,11 @@ pub fn process_inbound_frame(
     let trust_status = match parsed_sender {
         FsmpAddress::DomainAnchored { fqdn, .. } => {
             let anchor = pinned_domain.ok_or_else(|| {
-                BridgeEngineError::Rejected(format!("missing pinned DNSSEC anchor for {fqdn}"))
+                BridgeEngineError::Rejected(format!("missing pinned domain anchor for {fqdn}"))
             })?;
-            if anchor.fqdn != fqdn || !anchor.dnssec_verified {
+            if anchor.fqdn != fqdn {
                 return Err(BridgeEngineError::Rejected(format!(
-                    "anchor for {fqdn} is not DNSSEC-verified"
+                    "anchor domain mismatch for {fqdn}"
                 )));
             }
             let grant = &env.sender_device_grant;
@@ -74,9 +74,16 @@ pub fn process_inbound_frame(
                 }
                 grant.verify(&att.user_root_pk, now_s)?;
                 verify_envelope_auth(device, &env)?;
-                SenderTrustStatus::VerifiedOrgDnssec {
-                    fqdn,
-                    attestation_expires_at_s: att.expires_at_s,
+                if anchor.dnssec_verified {
+                    SenderTrustStatus::VerifiedOrgDnssec {
+                        fqdn,
+                        attestation_expires_at_s: att.expires_at_s,
+                    }
+                } else {
+                    SenderTrustStatus::VerifiedOrgTofu {
+                        fqdn,
+                        attestation_expires_at_s: att.expires_at_s,
+                    }
                 }
             } else {
                 let expected_root = expected_sender_root.ok_or_else(|| {
@@ -86,7 +93,11 @@ pub fn process_inbound_frame(
                 })?;
                 grant.verify(expected_root, now_s)?;
                 verify_envelope_auth(device, &env)?;
-                SenderTrustStatus::VerifiedOpenProvider { fqdn }
+                if anchor.dnssec_verified {
+                    SenderTrustStatus::VerifiedOpenProvider { fqdn }
+                } else {
+                    SenderTrustStatus::VerifiedOpenProviderTofu { fqdn }
+                }
             }
         }
         FsmpAddress::SelfCertifying { key_id, .. } => {

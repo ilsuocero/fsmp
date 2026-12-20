@@ -100,6 +100,8 @@ enum Commands {
         imap_addr: SocketAddr,
         #[arg(long, default_value_t = false)]
         allow_local: bool,
+        #[arg(long, default_value_t = false)]
+        strict_dnssec: bool,
         #[arg(long = "doh")]
         doh_endpoints: Vec<String>,
         #[arg(long, env = "FSMP_VAULT_PASS")]
@@ -389,6 +391,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             smtp_addr,
             imap_addr,
             allow_local,
+            strict_dnssec,
             doh_endpoints,
             passphrase,
         } => {
@@ -399,6 +402,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 smtp_addr,
                 imap_addr,
                 allow_local,
+                strict_dnssec,
                 doh_endpoints,
                 pow_m_kib: 16_384,
                 pow_t_cost: 2,

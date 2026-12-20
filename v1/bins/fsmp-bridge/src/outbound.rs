@@ -70,10 +70,7 @@ pub async fn resolve_verified_domain_recipient(
     let resolved = resolver
         .resolve_anchor(fqdn)
         .await
-        .map_err(|e| format!("dnssec resolution failed for {fqdn}: {e}"))?;
-    if !resolved.dnssec_validated {
-        return Err(format!("missing DNSSEC AD=1 for {fqdn}"));
-    }
+        .map_err(|e| format!("dns resolution failed for {fqdn}: {e}"))?;
 
     let anchor = match db
         .get_pinned_anchor(fqdn)
@@ -83,7 +80,15 @@ pub async fn resolve_verified_domain_recipient(
             existing
                 .check_matches_resolved(&resolved.anchor.domain_root_pk, resolved.dnssec_validated)
                 .map_err(|e| format!("pinned root mismatch for {fqdn}: {e}"))?;
-            existing
+            if !existing.dnssec_verified && resolved.dnssec_validated {
+                let mut upgraded = existing;
+                upgraded.dnssec_verified = true;
+                db.put_pinned_anchor(&upgraded)
+                    .map_err(|e| format!("vault anchor upgrade error: {e}"))?;
+                upgraded
+            } else {
+                existing
+            }
         }
         None => {
             let new_pin = PinnedDomainAnchor {
@@ -91,7 +96,7 @@ pub async fn resolve_verified_domain_recipient(
                 root_pk: resolved.anchor.domain_root_pk,
                 compliance: resolved.anchor.compliance,
                 archive_pk: resolved.anchor.archive_pk.clone(),
-                dnssec_verified: true,
+                dnssec_verified: resolved.dnssec_validated,
                 pinned_at_s: now,
             };
             db.put_pinned_anchor(&new_pin)

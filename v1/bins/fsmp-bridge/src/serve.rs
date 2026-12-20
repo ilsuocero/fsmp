@@ -23,6 +23,7 @@ use crate::{
 pub const DEFAULT_DOH_ENDPOINTS: &[&str] = &[
     "https://cloudflare-dns.com/dns-query",
     "https://dns.google/resolve",
+    "https://doh.sb/dns-query",
 ];
 
 pub struct ServeArgs {
@@ -32,6 +33,7 @@ pub struct ServeArgs {
     pub smtp_addr: SocketAddr,
     pub imap_addr: SocketAddr,
     pub allow_local: bool,
+    pub strict_dnssec: bool,
     pub doh_endpoints: Vec<String>,
     pub pow_m_kib: u32,
     pub pow_t_cost: u32,
@@ -55,7 +57,7 @@ pub async fn run_bridge_daemon(args: ServeArgs) -> Result<(), Box<dyn std::error
     } else {
         args.doh_endpoints.clone()
     };
-    let resolver = Arc::new(DohResolver::new(doh_list, !args.allow_local)?);
+    let resolver = Arc::new(DohResolver::new(doh_list, args.strict_dnssec)?);
     let ohttp_cfg = OhttpTransport::fetch_config(&profile.ohttp_relay_url, ssrf_policy).await?;
     let transport = Arc::new(OhttpTransport::new(
         profile.ohttp_relay_url.clone(),

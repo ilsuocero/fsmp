@@ -33,12 +33,13 @@ v=fsmp1; k=<domain_root_pk_hex>; dir=<https_dir_url>; policy=<org_only|open_prov
 - `w`: comma-separated Ed25519 witness public keys (hex).
 - `q`: witness quorum threshold (`1 <= q <= len(w)`).
 
-### Client-Side Verification Rules
+### Client-Side Verification Rules (Dual-Tier DNS Trust)
 
-- Clients MUST resolve `_fsmp.<fqdn>` themselves via DNS-over-HTTPS (DoH) using **at least two independent resolvers** when `require_dnssec=true`, requiring `AD=1` (DNSSEC Authenticated Data) and consistent parsed anchor values.
+- **Tier 1 — Gold (`DNSSEC AD=1`):** Clients query `_fsmp.<fqdn>` via DNS-over-HTTPS (DoH) across **at least two independent resolvers** when `--strict-dnssec` (`require_dnssec=true`) is enabled, requiring unanimous `AD=1` (DNSSEC Authenticated Data) and identical parsed anchor values.
+- **Tier 2 — Silver (`Multi-DoH TOFU`, default when DNSSEC is absent):** To remain adoptable for real-world domains whose registrars charge for or omit `DS`/DNSSEC, clients running without `--strict-dnssec` MUST query **at least three independent `https://` DoH resolvers** (default: Cloudflare, Google, `doh.sb`), require unanimous agreement on the parsed anchor, pin it in `PinnedDomainAnchor` with `dnssec_verified = false`, and surface distinct TOFU trust statuses (`verified-org-tofu-no-dnssec` / `verified-open-provider-tofu-no-dnssec`) so a TOFU domain never masquerades as DNSSEC-verified.
+- **Anti-downgrade & Anti-overwrite:** Once a domain is pinned with `dnssec_verified = true`, clients MUST reject any downgrade to `AD=0`. A TOFU pin automatically upgrades to `dnssec_verified = true` when all resolvers unanimously return `AD=1` for the same key. A previously pinned anchor MUST NOT be overwritten silently by a different key unless authorized by a valid `DomainRootRotation` signed by the old `K_domain` OR an explicit user-confirmed emergency recovery.
 - Clients MUST NEVER trust a relay-supplied `"dns-verified"` flag.
-- Domain root keys are pinned in `PinnedDomainAnchor`. A previously pinned anchor MUST NOT be overwritten silently by a different key unless authorized by a valid `DomainRootRotation` signed by the old `K_domain` OR an explicit user-confirmed emergency recovery after verifying a fresh DNSSEC TXT update across independent resolvers.
-- There is NO `pending-dns` global state: a domain claim without verified DNSSEC is never persisted globally or allowed to block the legitimate domain owner.
+- There is NO `pending-dns` global state: a domain claim without verified DNS/DoH consensus is never persisted globally or allowed to block the legitimate domain owner.
 
 ## 3. Domain Root Rotation
 

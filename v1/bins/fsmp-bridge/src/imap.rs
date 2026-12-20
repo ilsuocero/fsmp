@@ -9,8 +9,15 @@ pub fn trust_status_header(status: &SenderTrustStatus) -> String {
             fqdn,
             attestation_expires_at_s,
         } => format!("verified-org-dnssec; domain={fqdn}; exp={attestation_expires_at_s}"),
+        SenderTrustStatus::VerifiedOrgTofu {
+            fqdn,
+            attestation_expires_at_s,
+        } => format!("verified-org-tofu-no-dnssec; domain={fqdn}; exp={attestation_expires_at_s}"),
         SenderTrustStatus::VerifiedOpenProvider { fqdn } => {
             format!("verified-open-provider; domain={fqdn}")
+        }
+        SenderTrustStatus::VerifiedOpenProviderTofu { fqdn } => {
+            format!("verified-open-provider-tofu-no-dnssec; domain={fqdn}")
         }
         SenderTrustStatus::VerifiedSelfCertifying { key_id } => {
             format!("verified-self-certifying; key_id={key_id}")

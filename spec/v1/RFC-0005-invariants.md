@@ -26,7 +26,7 @@
 
 | ID | Invariant Statement | Attacker Model | Adversarial Test |
 | :--- | :--- | :--- | :--- |
-| **INV-10** | Domain anchoring requires client-side DNSSEC `AD=1` agreement across independent resolvers; relay-claimed `"dns-verified"` labels NEVER grant verified status or overwrite a pinned anchor. | Malicious relay / DNS spoofer | `inv_10_no_unverified_dns_or_pin_overwrite` |
+| **INV-10** | Domain anchoring enforces dual-tier trust: `--strict-dnssec` requires unanimous DNSSEC `AD=1` across `>= 2` DoH resolvers (Gold); default fallback requires unanimous `>= 3` independent `https://` DoH resolvers pinned as distinct TOFU status (Silver) with strict anti-downgrade; relay-claimed `"dns-verified"` labels NEVER grant verified status or overwrite a pinned anchor. | Malicious relay / DNS spoofer | `inv_10_no_unverified_dns_or_pin_overwrite`, `inv_10_dual_tier_tofu_anti_downgrade_and_distinct_status` |
 | **INV-11** | No `pending-dns` or unverified claim can be registered or gossiped to lock out a legitimate DNS domain owner. | Domain squatter | `inv_11_no_pending_dns_lockout` |
 | **INV-12** | `MembershipAttestation` validity is strictly `<= 72h`, stapled inside the envelope, and checked on every inbound message against current time (no infinite cache bypass for fired employees). | Terminated employee holding old keys | `inv_12_fired_employee_attestation_rejected` |
 | **INV-13** | Model B (`archive_required`) Org Archive Gateway fails closed on missing `ArchiveProof`, random escrow bytes, mismatched `CEK` (Salamander attack), or wrong target domain, and writes a valid hash-chained WORM record before accepting. | Malicious sender attempting to bypass archive | `inv_13_model_b_archive_gateway_fail_closed` |

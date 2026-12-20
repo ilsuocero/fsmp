@@ -173,6 +173,16 @@ impl DohResolver {
                 "require_dnssec needs >= 2 independent DoH endpoints".to_string(),
             ));
         }
+        if !require_dnssec && endpoints.len() < 3 {
+            return Err(IdentityError::Dns(
+                "multi-DoH TOFU mode needs >= 3 independent https:// DoH endpoints".to_string(),
+            ));
+        }
+        if !require_dnssec && endpoints.iter().any(|e| !e.starts_with("https://")) {
+            return Err(IdentityError::Dns(
+                "multi-DoH TOFU endpoints must use https://".to_string(),
+            ));
+        }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
@@ -238,8 +248,10 @@ impl DohResolver {
 impl DnsResolver for DohResolver {
     async fn resolve_anchor(&self, fqdn: &str) -> Result<ResolvedDnsRecord, IdentityError> {
         let mut first: Option<ResolvedDnsRecord> = None;
+        let mut all_dnssec = true;
         for ep in &self.endpoints {
             let got = self.query_one(ep, fqdn).await?;
+            all_dnssec = all_dnssec && got.dnssec_validated;
             if let Some(prev) = &first {
                 if prev.anchor != got.anchor {
                     return Err(IdentityError::ConflictingDnsAnchors(fqdn.to_string()));
@@ -248,7 +260,10 @@ impl DnsResolver for DohResolver {
                 first = Some(got);
             }
         }
-        first.ok_or_else(|| IdentityError::Dns("no DoH endpoints configured".to_string()))
+        let mut rec =
+            first.ok_or_else(|| IdentityError::Dns("no DoH endpoints configured".to_string()))?;
+        rec.dnssec_validated = all_dnssec;
+        Ok(rec)
     }
 }
 

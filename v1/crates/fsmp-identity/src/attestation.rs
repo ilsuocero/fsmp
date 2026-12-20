@@ -32,7 +32,14 @@ pub enum SenderTrustStatus {
         fqdn: String,
         attestation_expires_at_s: u64,
     },
+    VerifiedOrgTofu {
+        fqdn: String,
+        attestation_expires_at_s: u64,
+    },
     VerifiedOpenProvider {
+        fqdn: String,
+    },
+    VerifiedOpenProviderTofu {
         fqdn: String,
     },
     VerifiedSelfCertifying {
@@ -209,13 +216,13 @@ impl PinnedDomainAnchor {
         Ok(())
     }
 
-    /// Rejects unverified claims or relay-asserted upgrades trying to overwrite the pin.
+    /// Rejects silent key swaps and forbids downgrading a DNSSEC-verified pin to TOFU.
     pub fn check_matches_resolved(
         &self,
         resolved_pk: &Ed25519PublicKey,
         dnssec_validated: bool,
     ) -> Result<(), IdentityError> {
-        if !dnssec_validated {
+        if self.dnssec_verified && !dnssec_validated {
             return Err(IdentityError::MissingDnssec(self.fqdn.clone()));
         }
         if self.root_pk != *resolved_pk {
