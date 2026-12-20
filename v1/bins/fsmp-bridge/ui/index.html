@@ -84,6 +84,7 @@
               <button class="btn btn-ghost btn-sm" id="btnArchiveMsg" type="button">Archive</button>
               <button class="btn btn-ghost btn-sm" id="btnTrashMsg" type="button">Trash</button>
               <button class="btn btn-ok btn-sm hidden" id="btnRetryOutboxMsg" type="button">↻ Retry Send</button>
+              <button class="btn btn-primary btn-sm hidden" id="btnEditOutboxMsg" type="button">✎ Edit</button>
               <button class="btn btn-danger btn-sm" id="btnDeleteMsg" type="button">🗑 Delete</button>
             </div>
             <h2 id="rdSubject" class="rd-subj"></h2>
@@ -93,6 +94,7 @@
               <div class="rd-meta-sub"><span id="rdDate" class="muted"></span> <span id="rdAccount" class="pill accent"></span></div>
               <div id="rdTrustWrap"></div>
             </div>
+            <div id="rdOutboxErr" class="banner err hidden" style="border-radius:8px;margin-bottom:8px"></div>
             <pre id="rdBody" class="rd-body"></pre>
             <div id="rdAttachments" class="att-list hidden"></div>
           </div>

@@ -49,11 +49,12 @@
       Archive: filtered.reduce((s, a) => s + (a.archive_count || 0), 0),
       Trash: filtered.reduce((s, a) => s + (a.trash_count || 0), 0),
     };
+    const outboxFailed = filtered.reduce((s, a) => s + (a.outbox_failed_count || 0), 0);
     const fBox = $("folderChips");
     if (fBox) {
       fBox.innerHTML = FOLDERS.map(([id, label]) => {
         const ct = counts[id] || 0;
-        const cls = id === "Outbox" && ct > 0 ? "warn" : "";
+        const cls = id === "Outbox" && ct > 0 ? (outboxFailed > 0 ? "danger" : "warn") : "";
         return `<button class="chip ${selectedFolder === id ? "active" : ""}" data-folder="${id}" type="button">${label}${ct > 0 ? `<span class="badge-ct ${cls}">${ct}</span>` : ""}</button>`;
       }).join("");
       fBox.querySelectorAll("[data-folder]").forEach((b) => {
@@ -98,6 +99,18 @@
     $("btnArchiveMsg").textContent = isArchive || isTrash ? "Move to Inbox" : "Archive";
     $("btnTrashMsg").classList.toggle("hidden", isOutbox || isTrash);
     $("btnRetryOutboxMsg").classList.toggle("hidden", !(isOutbox && isFailed));
+    $("btnEditOutboxMsg").classList.toggle("hidden", !isOutbox);
+    const errBox = $("rdOutboxErr");
+    if (errBox) {
+      if (isOutbox && isFailed) {
+        const reason = String(msg.trust_header || "").replace(/^.*outbox-failed:\s*/i, "");
+        errBox.textContent = "Delivery failed: " + reason;
+        errBox.classList.remove("hidden");
+      } else {
+        errBox.textContent = "";
+        errBox.classList.add("hidden");
+      }
+    }
   }
 
   function renderList(messages) {
@@ -271,10 +284,11 @@
     try {
       await api("/api/messages/retry", "POST", { account: currentMsg.account, uid: currentMsg.imap_uid });
       lastDigest = "";
-      toast("Retrying delivery in background...");
+      toast("⏳ Retrying delivery in background...", false, true);
       App.refreshStatus(false);
     } catch (e) { toast("Retry failed: " + e.message, true); }
   };
+  $("btnEditOutboxMsg").onclick = () => window.FsmpCompose?.editOutboxMessage(currentMsg);
 
   window.FsmpMail = {
     refreshMessages,

@@ -15,6 +15,8 @@
   let state = { accounts: [], imap_addr: "127.0.0.1:1143", smtp_addr: "127.0.0.1:1025" };
   let activeAccount = "";
   let currentView = "mail";
+  let prevOutboxSending = 0;
+  let prevOutboxFailed = 0;
 
   if (shell === "android") {
     document.querySelectorAll(".desktop-only").forEach((el) => el.classList.add("hidden"));
@@ -46,12 +48,23 @@
     return sel.value === "__custom__" ? (custom ? custom.value.trim() : "") : sel.value;
   }
 
-  function toast(msg, isErr = false) {
+  function toast(msg, isErr = false, persist = false) {
     const el = $("toast");
     if (!el) return;
     el.textContent = msg;
     el.className = "banner" + (isErr ? " err" : "");
-    el.onclick = () => { el.className = "banner"; el.textContent = "Ready."; };
+    el.onclick = () => {
+      clearTimeout(toast._t);
+      el.className = "banner";
+      el.textContent = "Ready.";
+    };
+    clearTimeout(toast._t);
+    if (!persist) {
+      toast._t = setTimeout(() => {
+        el.className = "banner";
+        el.textContent = "Ready.";
+      }, isErr ? 15000 : 6000);
+    }
   }
 
   function copyText(label, val) {
@@ -140,10 +153,24 @@
       }
       const totalUnread = accounts.reduce((s, a) => s + (a.unread_count || 0), 0);
       const totalOutbox = accounts.reduce((s, a) => s + (a.outbox_count || 0), 0);
+      const totalSending = accounts.reduce((s, a) => s + (a.outbox_sending_count || 0), 0);
+      const totalFailed = accounts.reduce((s, a) => s + (a.outbox_failed_count || 0), 0);
       $("unreadBadge").textContent = totalUnread;
       $("unreadBadge").classList.toggle("hidden", totalUnread === 0);
       $("outboxBadge").textContent = totalOutbox;
-      $("outboxBadge").classList.toggle("hidden", totalOutbox === 0);
+      $("outboxBadge").className = "badge " + (totalFailed > 0 ? "danger" : "warn") + (totalOutbox === 0 ? " hidden" : "");
+
+      if (totalSending > 0) {
+        toast(`⏳ Sending ${totalSending} message(s) in Outbox...`, false, true);
+      } else if (prevOutboxSending > 0 && totalSending === 0) {
+        if (totalFailed > prevOutboxFailed) {
+          toast("⚠ Delivery failed — open Outbox to edit or retry", true);
+        } else {
+          toast("✓ Message delivered (moved to Sent)!");
+        }
+      }
+      prevOutboxSending = totalSending;
+      prevOutboxFailed = totalFailed;
 
       if (currentView === "mail") window.FsmpMail?.refreshMessages(silent);
       if (currentView === "accounts" && !silent) renderAccounts();

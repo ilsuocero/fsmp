@@ -89,19 +89,40 @@ pub async fn get_status(
     };
     let mut accounts_json = Vec::with_capacity(profiles.len());
     for p in &profiles {
-        let (inbox_count, unread_count, outbox_count, sent_count, archive_count, trash_count) =
-            match rt.open_account_db(p) {
-                Ok(db) => {
-                    let inbox = db.list_folder("INBOX").unwrap_or_default();
-                    let unread = inbox.iter().filter(|(_, m)| !m.read).count();
-                    let outbox = db.count_folder("Outbox").unwrap_or(0) as usize;
-                    let sent = db.count_folder("Sent").unwrap_or(0) as usize;
-                    let archive = db.count_folder("Archive").unwrap_or(0) as usize;
-                    let trash = db.count_folder("Trash").unwrap_or(0) as usize;
-                    (inbox.len(), unread, outbox, sent, archive, trash)
-                }
-                Err(_) => (0, 0, 0, 0, 0, 0),
-            };
+        let (
+            inbox_count,
+            unread_count,
+            outbox_count,
+            outbox_sending_count,
+            outbox_failed_count,
+            sent_count,
+            archive_count,
+            trash_count,
+        ) = match rt.open_account_db(p) {
+            Ok(db) => {
+                let inbox = db.list_folder("INBOX").unwrap_or_default();
+                let unread = inbox.iter().filter(|(_, m)| !m.read).count();
+                let ob = db.list_folder("Outbox").unwrap_or_default();
+                let failed = ob
+                    .iter()
+                    .filter(|(_, m)| matches!(&m.trust_status, fsmp_identity::SenderTrustStatus::Unverified { reason } if reason.starts_with("outbox-failed")))
+                    .count();
+                let sent = db.count_folder("Sent").unwrap_or(0) as usize;
+                let archive = db.count_folder("Archive").unwrap_or(0) as usize;
+                let trash = db.count_folder("Trash").unwrap_or(0) as usize;
+                (
+                    inbox.len(),
+                    unread,
+                    ob.len(),
+                    ob.len() - failed,
+                    failed,
+                    sent,
+                    archive,
+                    trash,
+                )
+            }
+            Err(_) => (0, 0, 0, 0, 0, 0, 0, 0),
+        };
         let card_uri = cards.get(&p.address).cloned();
         let card_qr = card_uri.as_deref().and_then(|u| render_qr_svg(u).ok());
         let policy = match p.domain_policy {
@@ -120,6 +141,8 @@ pub async fn get_status(
             "inbox_count": inbox_count,
             "unread_count": unread_count,
             "outbox_count": outbox_count,
+            "outbox_sending_count": outbox_sending_count,
+            "outbox_failed_count": outbox_failed_count,
             "sent_count": sent_count,
             "archive_count": archive_count,
             "trash_count": trash_count,

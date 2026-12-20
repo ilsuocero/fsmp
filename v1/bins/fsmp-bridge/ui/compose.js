@@ -13,6 +13,7 @@
   let pendingRefs = [];
   let stagedAtts = [];
   let fwdAtts = [];
+  let replacingOutbox = null; // { account, uid }
 
   function fmtSize(bytes) {
     const b = Number(bytes || 0);
@@ -63,6 +64,7 @@
     pendingRefs = [];
     stagedAtts = [];
     fwdAtts = [];
+    replacingOutbox = null;
     renderComposeAttachments();
   }
 
@@ -161,6 +163,18 @@
     $("cmpTo").focus();
   }
 
+  function editOutboxMessage(msg) {
+    if (!msg) return;
+    resetComposeState();
+    replacingOutbox = { account: msg.account, uid: msg.imap_uid };
+    openCompose(msg.account);
+    $("cmpTo").value = (msg.to || []).join(", ");
+    $("cmpCc").value = (msg.cc || []).join(", ");
+    $("cmpSubject").value = msg.subject || "";
+    $("cmpBody").value = msg.body_text || "";
+    $("cmpTo").focus();
+  }
+
   async function stageSelectedFiles(fileList) {
     const files = Array.from(fileList || []);
     const btn = $("btnSendMail");
@@ -213,16 +227,21 @@
         staged_attachment_ids: stagedAtts.map((a) => a.stage_id),
         forward_attachments: fwdAtts.map((a) => ({ account: a.account, uid: a.uid, blob_id_hex: a.blob_id_hex })),
       });
+      const oldOutbox = replacingOutbox;
       $("cmpTo").value = "";
       $("cmpCc").value = "";
       $("cmpSubject").value = "";
       $("cmpBody").value = "";
       resetComposeState();
       closeCompose();
-      toast("Queued in Outbox — encrypting & sending in background");
+      if (oldOutbox) {
+        await api("/api/messages/delete", "POST", oldOutbox).catch(() => {});
+      }
+      toast("⏳ Sending in Outbox...", false, true);
       App.refreshStatus(false);
+      setTimeout(() => App.refreshStatus(true), 600);
       setTimeout(() => App.refreshStatus(true), 1800);
-      setTimeout(() => App.refreshStatus(true), 4500);
+      setTimeout(() => App.refreshStatus(true), 4000);
     } catch (e) {
       toast("Send failed: " + e.message, true);
     } finally {
@@ -276,7 +295,7 @@
   renderComposeAttachments();
 
   window.FsmpCompose = {
-    openCompose, closeCompose, replyToMessage, forwardMessage,
+    openCompose, closeCompose, replyToMessage, forwardMessage, editOutboxMessage,
     sendCurrentMessage, renderReaderAttachments, resetComposeState,
   };
 })();

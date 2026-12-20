@@ -199,6 +199,8 @@ code { background: #050912; padding: 1px 5px; border-radius: 4px; color: #93c5fd
 .nav-item.active { color: var(--accent); border-top-color: var(--accent); background: rgba(56,189,248,0.06); }
 .badge { background: var(--accent); color: #04101f; border-radius: 999px; padding: 0 6px; font-size: 10px; font-weight: 800; }
 .badge.warn { background: var(--warn); }
+.badge.danger { background: var(--danger); color: #1a0505; }
+.badge-ct.danger { background: var(--danger); color: #1a0505; }
 
 @media (max-width: 880px) {
   .mail-layout { grid-template-columns: 1fr; }
