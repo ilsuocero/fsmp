@@ -1,0 +1,35 @@
+namespace fsmp {
+  u32 abi_version();
+  string version();
+  string validate_address(string address);
+  string totp_generate_json(string fqdn, string issuer);
+  string totp_verify_json(string secret_b32, string code, u64 now_s);
+};
+
+interface FsmpClientHandle {
+  constructor(
+    string data_dir,
+    string passphrase,
+    boolean allow_local,
+    boolean strict_dnssec
+  );
+
+  string create_self_certifying(
+    string local_part,
+    string? hint,
+    string dropbox_url,
+    string ohttp_url
+  );
+
+  string register_open_json(string req_json);
+  string list_accounts_json();
+  string import_contact_card(string account, string card_uri);
+  string send_json(string req_json);
+  string poll_json(string account);
+  string list_messages_json(string account, string folder);
+  string read_message_json(string account, i64 uid);
+  string move_message_json(string account, i64 uid, string folder);
+  string delete_message_json(string account, i64 uid);
+  string export_backup_json(string account, string password);
+  string export_shamir_json(string account);
+};

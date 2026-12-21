@@ -1,0 +1,21 @@
+[package]
+name = "fsmp-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standard C-ABI / UniFFI linkable library (libfsmp.so / libfsmp.a) for FSMP 0.10.0"
+
+[lib]
+name = "fsmp"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+base64.workspace = true
+fsmp-client = { path = "../fsmp-client" }
+fsmp-crypto = { path = "../fsmp-crypto" }
+fsmp-identity = { path = "../fsmp-identity" }
+fsmp-vault = { path = "../fsmp-vault" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

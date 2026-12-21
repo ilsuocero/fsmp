@@ -9,6 +9,7 @@ axum.workspace = true
 base64.workspace = true
 blake3.workspace = true
 clap.workspace = true
+fsmp-client = { path = "../../crates/fsmp-client" }
 fsmp-crypto = { path = "../../crates/fsmp-crypto" }
 fsmp-envelope = { path = "../../crates/fsmp-envelope" }
 fsmp-identity = { path = "../../crates/fsmp-identity" }

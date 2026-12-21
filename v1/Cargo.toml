@@ -7,6 +7,8 @@ members = [
     "crates/fsmp-envelope",
     "crates/fsmp-vault",
     "crates/fsmp-transport",
+    "crates/fsmp-client",
+    "crates/fsmp-ffi",
     "crates/fsmp-tests",
     "bins/fsmp-directory",
     "bins/fsmp-witness",

@@ -1,0 +1,24 @@
+[package]
+name = "fsmp-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-level Free Sovereign Mail Protocol (FSMP 0.10.0) Rust Client SDK"
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+fsmp-crypto = { path = "../fsmp-crypto" }
+fsmp-envelope = { path = "../fsmp-envelope" }
+fsmp-identity = { path = "../fsmp-identity" }
+fsmp-kt = { path = "../fsmp-kt" }
+fsmp-transport = { path = "../fsmp-transport" }
+fsmp-vault = { path = "../fsmp-vault" }
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

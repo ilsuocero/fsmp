@@ -26,4 +26,6 @@ zeroize.workspace = true
 [dev-dependencies]
 fsmp-admin = { path = "../../bins/fsmp-admin" }
 fsmp-bridge = { path = "../../bins/fsmp-bridge" }
+fsmp-client = { path = "../fsmp-client" }
+fsmp-ffi = { path = "../fsmp-ffi" }
 fsmp-vault = { path = "../fsmp-vault" }
