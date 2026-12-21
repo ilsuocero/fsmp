@@ -48,6 +48,7 @@ pub struct AppRuntime {
     pub accounts: Arc<Mutex<AccountsStore>>,
     pub pending_receive: Arc<Mutex<Option<PendingReceiveSession>>>,
     pub poll_notify: Arc<tokio::sync::Notify>,
+    pub mail_changed_notify: Arc<tokio::sync::Notify>,
 }
 
 impl AppRuntime {
@@ -98,6 +99,7 @@ impl AppRuntime {
             accounts: Arc::new(Mutex::new(accounts)),
             pending_receive: Arc::new(Mutex::new(None)),
             poll_notify: Arc::new(tokio::sync::Notify::new()),
+            mail_changed_notify: Arc::new(tokio::sync::Notify::new()),
         })
     }
 

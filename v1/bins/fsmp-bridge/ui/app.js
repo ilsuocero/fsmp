@@ -228,17 +228,18 @@
   }
 
   function renderBridgeInfo() {
-    const p = state.accounts[0];
     const box = $("bridgeInfo");
-    if (!p) {
+    if (!state.accounts.length) {
       box.innerHTML = `<p class="muted">Create an account first to view your loopback Thunderbird / K-9 credentials.</p>`;
       return;
     }
-    box.innerHTML = `
+    const items = state.accounts.map((p) => `
       <div class="kv-row"><span>Username / Email</span><div class="row-gap"><code>${esc(p.address)}</code><button class="btn btn-ghost btn-sm" data-cp="${esc(p.address)}" data-lbl="Email" type="button">Copy</button></div></div>
-      <div class="kv-row"><span>Local password</span><div class="row-gap"><code>${esc(p.local_password)}</code><button class="btn btn-ghost btn-sm" data-cp="${esc(p.local_password)}" data-lbl="Password" type="button">Copy</button></div></div>
-      <div class="kv-row"><span>IMAP (Security: None)</span><code>${esc(state.imap_addr)}</code></div>
-      <div class="kv-row"><span>SMTP (Security: None)</span><code>${esc(state.smtp_addr)}</code></div>`;
+      <div class="kv-row"><span>Local password</span><div class="row-gap"><code>${esc(p.local_password)}</code><button class="btn btn-ghost btn-sm" data-cp="${esc(p.local_password)}" data-lbl="Password" type="button">Copy</button></div></div>`).join(`<div class="divider"></div>`);
+    box.innerHTML = items + `
+      <div class="divider"></div>
+      <div class="kv-row"><span>IMAP (Security: None • IDLE/MOVE/MIME)</span><code>${esc(state.imap_addr)}</code></div>
+      <div class="kv-row"><span>SMTP (Security: None • PLAIN/LOGIN)</span><code>${esc(state.smtp_addr)}</code></div>`;
     box.querySelectorAll("[data-cp]").forEach((b) => (b.onclick = () => copyText(b.dataset.lbl, b.dataset.cp)));
   }
 

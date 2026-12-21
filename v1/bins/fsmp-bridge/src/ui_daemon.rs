@@ -14,11 +14,13 @@ use tokio::net::TcpListener;
 use crate::{
     app_state::AppRuntime,
     config::BridgeProfile,
-    imap_server::handle_imap_session,
-    outbound::{send_mail, OutboundMailRequest},
+    imap_cmds::ImapAccountHandle,
+    imap_server::handle_imap_session_multi,
+    outbound::OutboundMailRequest,
+    outbox::enqueue_outbox_send,
     poller::{poll_once, refill_otks_if_needed},
     serve::DEFAULT_DOH_ENDPOINTS,
-    smtp::handle_smtp_session,
+    smtp::handle_smtp_session_multi,
     ui_api,
 };
 
@@ -76,8 +78,10 @@ pub(crate) fn spawn_poller_thread(rt: AppRuntime) {
                         Err(e) => tracing::warn!(addr = %prof.address, error = %e, "otk refill failed"),
                         _ => {}
                     }
-                    if let Err(e) = poll_once(&prof, &mut dev, &db, &resolver, &transport).await {
-                        tracing::warn!(addr = %prof.address, error = %e, "poll deferred");
+                    match poll_once(&prof, &mut dev, &db, &resolver, &transport).await {
+                        Ok(n) if n > 0 => rt.mail_changed_notify.notify_waiters(),
+                        Err(e) => tracing::warn!(addr = %prof.address, error = %e, "poll deferred"),
+                        _ => {}
                     }
                 }
                 tokio::select! {
@@ -173,21 +177,25 @@ pub(crate) fn spawn_primary_imap_smtp(
             let Ok((stream, _)) = listener.accept().await else {
                 continue;
             };
-            let primary = rt_imap
-                .accounts
-                .lock()
-                .ok()
-                .and_then(|g| g.accounts.first().cloned());
-            let Some(prof) = primary else {
-                continue;
-            };
-            let Ok(db) = rt_imap.open_account_db(&prof) else {
-                continue;
-            };
-            let db_arc = Arc::new(Mutex::new(db));
-            let pw = prof.local_password.clone();
+            let rt_conn = rt_imap.clone();
+            let notify = Arc::clone(&rt_imap.mail_changed_notify);
             tokio::spawn(async move {
-                let _ = handle_imap_session(stream, db_arc, pw).await;
+                let _ = handle_imap_session_multi(
+                    stream,
+                    move |user, pass| {
+                        let prof = match_account_creds(&rt_conn, user, pass)?;
+                        let db = rt_conn.open_account_db(&prof).ok()?;
+                        let mk = prof.vault_master_key().ok().map(|z| *z);
+                        Some(ImapAccountHandle {
+                            db: Arc::new(Mutex::new(db)),
+                            data_dir: Some(rt_conn.data_dir.clone()),
+                            vault_mk: mk,
+                            address: prof.address,
+                        })
+                    },
+                    notify,
+                )
+                .await;
             });
         }
     });
@@ -203,83 +211,71 @@ pub(crate) fn spawn_primary_imap_smtp(
             };
             let rt_conn = rt.clone();
             tokio::spawn(async move {
-                let primary = rt_conn
-                    .accounts
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.accounts.first().cloned());
-                let Some(prof) = primary else {
-                    return;
-                };
-                let Ok(submitted) = handle_smtp_session(stream, Some(&prof.local_password)).await
+                let rt_auth = rt_conn.clone();
+                let Ok(submissions) = handle_smtp_session_multi(stream, move |user, pass| {
+                    if user.is_empty() && pass.is_empty() {
+                        return None;
+                    }
+                    match_account_creds(&rt_auth, user, pass).map(|p| p.address)
+                })
+                .await
                 else {
                     return;
                 };
-                for (_rcpts, parsed) in submitted {
+                for sub in submissions {
+                    let Some(acct_addr) = sub.account else {
+                        continue;
+                    };
+                    let Some(prof) = rt_conn.find_account(&acct_addr) else {
+                        continue;
+                    };
                     let req = OutboundMailRequest {
-                        to: parsed.to,
-                        cc: parsed.cc,
-                        bcc: parsed.bcc,
-                        subject: parsed.subject,
-                        in_reply_to: parsed.in_reply_to,
-                        references: parsed.references,
-                        text_plain: parsed.text_plain,
-                        text_html: parsed.text_html,
-                        attachments: Vec::new(),
+                        to: sub.parsed.to,
+                        cc: sub.parsed.cc,
+                        bcc: sub.parsed.bcc,
+                        subject: sub.parsed.subject,
+                        in_reply_to: sub.parsed.in_reply_to,
+                        references: sub.parsed.references,
+                        text_plain: sub.parsed.text_plain,
+                        text_html: sub.parsed.text_html,
+                        attachments: sub.parsed.attachments,
                         blind_pass: None,
                         pow_m_kib: fsmp_crypto::DEFAULT_POW_M_KIB,
                         pow_t_cost: fsmp_crypto::DEFAULT_POW_T_COST,
                         pow_bits: fsmp_crypto::DEFAULT_POW_BITS,
                     };
-                    let rt_send = rt_conn.clone();
-                    let prof_send = prof.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let Ok(lrt) = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                        else {
-                            return;
-                        };
-                        lrt.block_on(async move {
-                            let ssrf = if rt_send.allow_local {
-                                SsrfPolicy::for_local_tests()
-                            } else {
-                                SsrfPolicy::default()
-                            };
-                            let doh: Vec<String> = DEFAULT_DOH_ENDPOINTS
-                                .iter()
-                                .map(|s| (*s).to_string())
-                                .collect();
-                            let Ok(resolver) = DohResolver::new(doh, rt_send.strict_dnssec) else {
-                                return;
-                            };
-                            let Ok(cfg) =
-                                OhttpTransport::fetch_config(&prof_send.ohttp_relay_url, ssrf)
-                                    .await
-                            else {
-                                return;
-                            };
-                            let Ok(tr) =
-                                OhttpTransport::new(prof_send.ohttp_relay_url.clone(), cfg, ssrf)
-                            else {
-                                return;
-                            };
-                            let Ok(dev) = prof_send.device_state() else {
-                                return;
-                            };
-                            let Ok(db) = rt_send.open_account_db(&prof_send) else {
-                                return;
-                            };
-                            if let Err(e) =
-                                send_mail(&prof_send, &dev, &db, &resolver, &tr, &req).await
-                            {
-                                tracing::warn!(addr = %prof_send.address, error = %e, "smtp send failed");
-                            }
-                        });
-                    })
-                    .await;
+                    if let Err(e) = enqueue_outbox_send(rt_conn.clone(), prof, req) {
+                        tracing::warn!(account = %acct_addr, error = %e, "smtp outbox enqueue failed");
+                    } else {
+                        rt_conn.mail_changed_notify.notify_waiters();
+                    }
                 }
             });
         }
     });
+}
+
+fn match_account_creds(rt: &AppRuntime, user: &str, pass: &str) -> Option<BridgeProfile> {
+    let guard = rt.accounts.lock().ok()?;
+    let target = user.trim().to_ascii_lowercase();
+    if !target.is_empty() {
+        if let Some(p) = guard
+            .accounts
+            .iter()
+            .find(|a| a.address.eq_ignore_ascii_case(&target))
+        {
+            if fsmp_crypto::ct_eq(pass.as_bytes(), p.local_password.as_bytes()) {
+                return Some(p.clone());
+            }
+            return None;
+        }
+    }
+    // Single-account convenience fallback when Thunderbird omits domain suffix.
+    if guard.accounts.len() == 1 {
+        let p = &guard.accounts[0];
+        if fsmp_crypto::ct_eq(pass.as_bytes(), p.local_password.as_bytes()) {
+            return Some(p.clone());
+        }
+    }
+    None
 }

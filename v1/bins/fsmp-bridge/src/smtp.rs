@@ -1,11 +1,14 @@
-//! Strict fail-closed local SMTP parser & command handler (`550` on non-`.fsmp.alt`).
+//! Strict fail-closed local SMTP server (`550` on non-`.fsmp.alt`) with multi-account
+//! `AUTH PLAIN` / `AUTH LOGIN`, dot-unstuffing, `RSET`, and full MIME attachment parsing.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fsmp_identity::FsmpAddress;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::{attachments::OutboundAttachment, mime::parse_rfc5322_mime};
+
+#[derive(Debug, Clone)]
 pub struct ParsedRfc5322 {
     pub to: Vec<String>,
     pub cc: Vec<String>,
@@ -15,6 +18,14 @@ pub struct ParsedRfc5322 {
     pub references: Vec<String>,
     pub text_plain: String,
     pub text_html: Option<String>,
+    pub attachments: Vec<OutboundAttachment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmtpSubmission {
+    pub account: Option<String>,
+    pub rcpts: Vec<String>,
+    pub parsed: ParsedRfc5322,
 }
 
 /// Validates an SMTP `RCPT TO:` recipient strictly against `.fsmp.alt`.
@@ -30,92 +41,59 @@ pub fn validate_smtp_recipient(raw_rcpt: &str) -> Result<FsmpAddress, &'static s
     })
 }
 
-/// Parses RFC 5322 headers (`To`, `Cc`, `Subject`, `In-Reply-To`, `References`)
-/// and body text (basic single-part or simple HTML content).
+/// Parses RFC 5322 + MIME message (headers, text/HTML, multiparts, binary attachments).
 pub fn parse_rfc5322_message(raw: &str) -> ParsedRfc5322 {
-    let normalized = raw.replace("\r\n", "\n");
-    let (hdr_block, body_block) = normalized.split_once("\n\n").unwrap_or((&normalized, ""));
-
-    let mut to = Vec::new();
-    let mut cc = Vec::new();
-    let mut subject = String::new();
-    let mut in_reply_to = None;
-    let mut references = Vec::new();
-    let mut is_html = false;
-
-    for line in hdr_block.lines() {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        let val = v.trim();
-        match k.trim().to_ascii_lowercase().as_str() {
-            "to" => {
-                to.extend(
-                    val.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty()),
-                );
-            }
-            "cc" => {
-                cc.extend(
-                    val.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty()),
-                );
-            }
-            "subject" => subject = val.to_string(),
-            "in-reply-to" => in_reply_to = Some(val.to_string()),
-            "references" => {
-                references.extend(val.split_whitespace().map(str::to_string));
-            }
-            "content-type" if val.to_ascii_lowercase().contains("text/html") => {
-                is_html = true;
-            }
-            _ => {}
-        }
-    }
-
-    let (text_plain, text_html) = if is_html {
-        (String::new(), Some(body_block.to_string()))
-    } else {
-        (body_block.to_string(), None)
-    };
-
-    ParsedRfc5322 {
-        to,
-        cc,
-        bcc: Vec::new(),
-        subject,
-        in_reply_to,
-        references,
-        text_plain,
-        text_html,
-    }
+    parse_rfc5322_mime(raw)
 }
 
-fn verify_auth_plain(b64: &str, expected_password: &str) -> bool {
-    let Ok(bytes) = STANDARD.decode(b64.trim()) else {
-        return false;
-    };
+fn decode_auth_plain(b64: &str) -> Option<(String, String)> {
+    let bytes = STANDARD.decode(b64.trim()).ok()?;
     let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
     if parts.len() < 3 {
-        return false;
+        return None;
     }
-    fsmp_crypto::ct_eq(parts[2], expected_password.as_bytes())
+    let user = String::from_utf8(parts[1].to_vec()).ok()?;
+    let pass = String::from_utf8(parts[2].to_vec()).ok()?;
+    Some((user, pass))
 }
 
-/// Loopback SMTP session supporting optional `AUTH PLAIN` and rejecting non-`.fsmp.alt`
-/// recipients immediately with `550`. Computes `bcc` from envelope `RCPT TO:` absent from `To`/`Cc`.
+fn decode_b64_utf8(b64: &str) -> Option<String> {
+    let bytes = STANDARD.decode(b64.trim()).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Backwards-compatible single-account loopback SMTP session handler.
 pub async fn handle_smtp_session(
     stream: TcpStream,
     expected_password: Option<&str>,
 ) -> std::io::Result<Vec<(Vec<String>, ParsedRfc5322)>> {
+    let pw_owned = expected_password.map(str::to_string);
+    let subs = handle_smtp_session_multi(stream, move |_user, pass| match &pw_owned {
+        None => Some(String::new()),
+        Some(expected) if fsmp_crypto::ct_eq(pass.as_bytes(), expected.as_bytes()) => {
+            Some(String::new())
+        }
+        Some(_) => None,
+    })
+    .await?;
+    Ok(subs.into_iter().map(|s| (s.rcpts, s.parsed)).collect())
+}
+
+/// Multi-account loopback SMTP session handler supporting `AUTH PLAIN` (1-step or 2-step),
+/// `AUTH LOGIN`, `RSET`, `NOOP`, `SIZE 36700160`, dot-unstuffing, and `550` fail-closed.
+pub async fn handle_smtp_session_multi<F>(
+    stream: TcpStream,
+    auth_fn: F,
+) -> std::io::Result<Vec<SmtpSubmission>>
+where
+    F: Fn(&str, &str) -> Option<String> + Send + Sync,
+{
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     w.write_all(b"220 fsmp-bridge.local ESMTP ready (fail-closed .fsmp.alt)\r\n")
         .await?;
 
-    let mut authed = expected_password.is_none();
+    let mut authed_account: Option<String> = auth_fn("", "");
     let mut line = String::new();
     let mut rcpts = Vec::new();
     let mut submitted = Vec::new();
@@ -128,27 +106,58 @@ pub async fn handle_smtp_session(
         let cmd = line.trim_end_matches(['\r', '\n']);
         let upper = cmd.to_ascii_uppercase();
         if upper.starts_with("EHLO") || upper.starts_with("HELO") {
-            w.write_all(b"250-fsmp-bridge.local\r\n250-AUTH PLAIN\r\n250 8BITMIME\r\n")
+            w.write_all(b"250-fsmp-bridge.local\r\n250-AUTH PLAIN LOGIN\r\n250 8BITMIME\r\n")
                 .await?;
         } else if upper.starts_with("AUTH PLAIN") {
-            let token = cmd[10..].trim();
-            match expected_password {
-                Some(pw) if verify_auth_plain(token, pw) => {
-                    authed = true;
+            let mut token = cmd[10..].trim().to_string();
+            if token.is_empty() {
+                w.write_all(b"334 \r\n").await?;
+                line.clear();
+                if reader.read_line(&mut line).await? == 0 {
+                    break;
+                }
+                token = line.trim().to_string();
+            }
+            match decode_auth_plain(&token).and_then(|(u, p)| auth_fn(&u, &p)) {
+                Some(acct) => {
+                    authed_account = Some(acct);
                     w.write_all(b"235 2.7.0 Authentication successful\r\n")
                         .await?;
                 }
                 None => {
-                    authed = true;
-                    w.write_all(b"235 2.7.0 Authentication successful\r\n")
-                        .await?;
-                }
-                _ => {
                     w.write_all(b"535 5.7.8 Authentication failed\r\n").await?;
                 }
             }
+        } else if upper.starts_with("AUTH LOGIN") {
+            w.write_all(b"334 VXNlcm5hbWU6\r\n").await?;
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 {
+                break;
+            }
+            let user = decode_b64_utf8(&line).unwrap_or_default();
+            w.write_all(b"334 UGFzc3dvcmQ6\r\n").await?;
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 {
+                break;
+            }
+            let pass = decode_b64_utf8(&line).unwrap_or_default();
+            match auth_fn(&user, &pass) {
+                Some(acct) => {
+                    authed_account = Some(acct);
+                    w.write_all(b"235 2.7.0 Authentication successful\r\n")
+                        .await?;
+                }
+                None => {
+                    w.write_all(b"535 5.7.8 Authentication failed\r\n").await?;
+                }
+            }
+        } else if upper == "RSET" {
+            rcpts.clear();
+            w.write_all(b"250 2.0.0 Reset OK\r\n").await?;
+        } else if upper == "NOOP" {
+            w.write_all(b"250 2.0.0 OK\r\n").await?;
         } else if upper.starts_with("MAIL FROM:") {
-            if !authed {
+            if authed_account.is_none() {
                 w.write_all(b"530 5.7.0 Authentication required\r\n")
                     .await?;
                 continue;
@@ -156,7 +165,7 @@ pub async fn handle_smtp_session(
             rcpts.clear();
             w.write_all(b"250 2.1.0 OK\r\n").await?;
         } else if upper.starts_with("RCPT TO:") {
-            if !authed {
+            if authed_account.is_none() {
                 w.write_all(b"530 5.7.0 Authentication required\r\n")
                     .await?;
                 continue;
@@ -188,7 +197,13 @@ pub async fn handle_smtp_session(
                 if line == ".\r\n" || line == ".\n" {
                     break;
                 }
-                data.push_str(&line);
+                // RFC 5321 transparency dot-unstuffing
+                if let Some(unstuffed) = line.strip_prefix("..") {
+                    data.push('.');
+                    data.push_str(unstuffed);
+                } else {
+                    data.push_str(&line);
+                }
             }
             let mut parsed = parse_rfc5322_message(&data);
             for r_addr in &rcpts {
@@ -201,7 +216,11 @@ pub async fn handle_smtp_session(
                     parsed.bcc.push(r_addr.clone());
                 }
             }
-            submitted.push((rcpts.clone(), parsed));
+            submitted.push(SmtpSubmission {
+                account: authed_account.clone(),
+                rcpts: rcpts.clone(),
+                parsed,
+            });
             rcpts.clear();
             w.write_all(b"250 2.0.0 Queued for PQ sealing\r\n").await?;
         } else if upper == "QUIT" {

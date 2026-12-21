@@ -275,6 +275,7 @@ fn spawn_outbox_delivery(rt: AppRuntime, prof: BridgeProfile, uid: i64, job: Que
                         Some(sent_atts),
                     );
                     cleanup_outbox_job(&rt.data_dir, &prof.address, uid);
+                    rt.mail_changed_notify.notify_waiters();
                     tracing::info!(
                         account = %prof.address,
                         uid,

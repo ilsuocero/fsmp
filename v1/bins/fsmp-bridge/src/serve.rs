@@ -138,7 +138,7 @@ pub async fn run_bridge_daemon(args: ServeArgs) -> Result<(), Box<dyn std::error
                         references: parsed.references,
                         text_plain: parsed.text_plain,
                         text_html: parsed.text_html,
-                        attachments: Vec::new(),
+                        attachments: parsed.attachments,
                         blind_pass: None,
                         pow_m_kib: pow_m,
                         pow_t_cost: pow_t,
