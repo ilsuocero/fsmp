@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     db::UserDirectoryRecord,
-    handlers_kt::{check_admin, err_resp, now_s},
+    handlers_kt::{check_admin_auth, err_resp, now_s},
     DirectoryState,
 };
 
@@ -158,12 +158,7 @@ pub async fn register_user(
 
     match st.manifest.policy {
         DomainPolicy::OrgOnly => {
-            if !check_admin(&headers, &st.admin_token) {
-                return Err(err_resp(
-                    StatusCode::UNAUTHORIZED,
-                    "org_only domain requires admin bearer token",
-                ));
-            }
+            check_admin_auth(&st, &headers)?;
         }
         DomainPolicy::OpenProvider => {
             let sig = req.register_sig.as_ref().ok_or_else(|| {
@@ -211,9 +206,14 @@ pub async fn register_user(
     let leaf_index = db
         .append_kt(entry.clone())
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    // Blind public providers: NEVER store plaintext email addresses in SQLite.
+    let stored_address = match st.manifest.policy {
+        DomainPolicy::OrgOnly => canonical,
+        DomainPolicy::OpenProvider => String::new(),
+    };
     let rec = UserDirectoryRecord {
         subject_hash,
-        address: canonical,
+        address: stored_address,
         user_root_pk: req.user_root_pk,
         devices: req.devices,
         revoked: false,
@@ -365,9 +365,13 @@ pub async fn renew_attestation(
     headers: HeaderMap,
     Json(req): Json<RenewAttestRequest>,
 ) -> Result<Json<MembershipAttestation>, (StatusCode, Json<serde_json::Value>)> {
-    if !check_admin(&headers, &st.admin_token) {
-        return Err(err_resp(StatusCode::UNAUTHORIZED, "admin token required"));
+    if st.manifest.policy != DomainPolicy::OrgOnly {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "open_provider mailboxes do not use org attestations",
+        ));
     }
+    check_admin_auth(&st, &headers)?;
     let parsed = FsmpAddress::parse(&req.address)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
     let subject_hash = derive_subject_hash(&parsed);
@@ -408,9 +412,13 @@ pub async fn revoke_user(
     headers: HeaderMap,
     Json(req): Json<RevokeRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    if !check_admin(&headers, &st.admin_token) {
-        return Err(err_resp(StatusCode::UNAUTHORIZED, "admin token required"));
+    if st.manifest.policy != DomainPolicy::OrgOnly {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "open_provider mailboxes are user-sovereign and cannot be revoked by operator",
+        ));
     }
+    check_admin_auth(&st, &headers)?;
     let parsed = FsmpAddress::parse(&req.address)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
     let subject_hash = derive_subject_hash(&parsed);

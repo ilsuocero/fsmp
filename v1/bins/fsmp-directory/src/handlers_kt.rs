@@ -7,6 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
+use fsmp_identity::DomainPolicy;
 use fsmp_kt::{SignedTreeHead, WitnessCosignature};
 use serde::Deserialize;
 
@@ -28,15 +29,54 @@ pub(crate) fn check_admin(headers: &HeaderMap, expected: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn check_admin_auth(
+    st: &DirectoryState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if !check_admin(headers, &st.admin_token) {
+        return Err(err_resp(StatusCode::UNAUTHORIZED, "admin token required"));
+    }
+    if let Some(secret) = &st.admin_totp_secret {
+        let code = headers
+            .get("x-fsmp-totp")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                err_resp(StatusCode::UNAUTHORIZED, "TOTP code required (X-FSMP-TOTP)")
+            })?;
+        let now = now_s();
+        let step = fsmp_crypto::verify_totp_step(secret, code, now)
+            .map_err(|_| err_resp(StatusCode::UNAUTHORIZED, "invalid TOTP code"))?;
+        let cur_step = now / 30;
+        let mut used = st
+            .used_totp_steps
+            .lock()
+            .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))?;
+        used.retain(|(s, _)| s.saturating_add(2) >= cur_step);
+        if !used.insert((step, code.to_string())) {
+            return Err(err_resp(StatusCode::UNAUTHORIZED, "TOTP code already used"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn err_resp(code: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     (code, Json(serde_json::json!({ "error": msg })))
 }
 
-pub async fn health() -> Json<serde_json::Value> {
+pub async fn health(State(st): State<DirectoryState>) -> Json<serde_json::Value> {
+    let policy = match st.manifest.policy {
+        DomainPolicy::OrgOnly => "org_only",
+        DomainPolicy::OpenProvider => "open_provider",
+    };
     Json(serde_json::json!({
         "ok": true,
         "service": "fsmp-directory",
-        "version": env!("CARGO_PKG_VERSION")
+        "version": env!("CARGO_PKG_VERSION"),
+        "fqdn": st.fqdn,
+        "policy": policy,
+        "totp_required": st.admin_totp_secret.is_some()
     }))
 }
 

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>FSMP Domain Admin 0.10.0</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <div class="logo">A</div>
+      <div>
+        <div class="brand-name">FSMP Domain Admin <span class="pill accent">v0.10.0</span></div>
+        <div class="hdr-sub">Isolated console for <code>org_only</code> domains • Server-verified RFC 6238 TOTP 2FA</div>
+      </div>
+    </div>
+    <span class="pill ok">ORG ONLY</span>
+  </header>
+
+  <div id="toast" class="banner">Ready. Public <code>open_provider</code> nodes are user-sovereign and rejected by this console.</div>
+
+  <main class="main">
+    <section class="card">
+      <h3>1. Connect Organization Domain (<code>org_only</code>)</h3>
+      <p class="muted">Requires the secret <code>FSMP_ADMIN_TOKEN</code> from your organization VPS. Public <code>open_provider</code> nodes are refused.</p>
+      <div class="grid-2">
+        <div>
+          <label>Domain FQDN</label>
+          <input id="connFqdn" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="acme.com" />
+        </div>
+        <div>
+          <label>Admin Token (<code>FSMP_ADMIN_TOKEN</code>)</label>
+          <input id="connTok" class="input" type="password" autocomplete="off" placeholder="Secret bearer token from directory.env" />
+        </div>
+      </div>
+      <button class="btn btn-primary" id="btnConnect" type="button">Connect Organization</button>
+    </section>
+
+    <section class="card">
+      <h3>2. Users, Revocation &amp; QR Invites</h3>
+      <div class="grid-2">
+        <div>
+          <label>Managed Organization Domain</label>
+          <select id="orgSelect" class="select"></select>
+        </div>
+        <div>
+          <label>6-Digit TOTP Code (if 2FA enabled on server)</label>
+          <input id="totpCode" class="input" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="123456" />
+        </div>
+      </div>
+      <div id="totpNotice" class="muted"></div>
+      <div class="row-gap" style="margin-top:8px">
+        <button class="btn btn-ghost btn-sm" id="btnHealth" type="button">Check VPS Health</button>
+        <button class="btn btn-ghost btn-sm" id="btnRefresh" type="button">Refresh Users &amp; Invites</button>
+        <button class="btn btn-danger btn-sm" id="btnRemoveOrg" type="button">Disconnect</button>
+      </div>
+      <pre id="healthOut" class="code-box hidden"></pre>
+
+      <div class="divider"></div>
+      <div class="grid-2">
+        <div>
+          <label>New member address</label>
+          <input id="invAddr" class="input" type="email" inputmode="email" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="john.doe@acme.com.fsmp.alt" />
+        </div>
+        <div>
+          <label>Expires in (hours)</label>
+          <input id="invTtl" class="input" type="number" value="24" min="1" max="168" />
+        </div>
+      </div>
+      <button class="btn btn-primary" id="btnCreateInvite" type="button">Generate One-Time Invite + QR</button>
+      <div id="inviteOut" class="invite-box hidden">
+        <div class="qr-panel" id="inviteQr"></div>
+        <div class="grow">
+          <label>Invite URI</label>
+          <textarea id="inviteUri" class="textarea" rows="4" readonly autocapitalize="none" autocorrect="off" spellcheck="false"></textarea>
+          <button class="btn btn-ghost btn-sm" id="btnCopyInvite" type="button">Copy URI</button>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+      <h4>Active / revoked members</h4>
+      <div id="usersList"></div>
+      <h4>Issued invites</h4>
+      <div id="invitesList"></div>
+    </section>
+
+    <section class="card">
+      <h3>3. Enable / Rotate Server-Side 2FA (TOTP RFC 6238)</h3>
+      <p class="muted">Works offline with Aegis, FreeOTP, Ente Auth, KeePassXC, or Google Authenticator. Paste the generated line into <code>directory.env</code> on your VPS and restart <code>fsmp-directory</code>.</p>
+      <div class="grid-2">
+        <div>
+          <label>Organization Domain</label>
+          <input id="totpFqdn" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="acme.com" />
+        </div>
+        <div style="display:flex;align-items:flex-end">
+          <button class="btn btn-primary btn-block" id="btnGenTotp" type="button">Generate TOTP Secret + QR</button>
+        </div>
+      </div>
+      <div id="totpGenOut" class="invite-box hidden">
+        <div class="qr-panel" id="totpGenQr"></div>
+        <div class="grow">
+          <label>Add to <code>directory.env</code> on your VPS:</label>
+          <pre id="totpGenEnv" class="code-box"></pre>
+          <button class="btn btn-ghost btn-sm" id="btnCopyTotpEnv" type="button">Copy env line</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3>4. New Domain Setup Wizard (Offline)</h3>
+      <p class="muted">Generates the root <code>K_domain</code> vault locally (never online), DNS records, witness env, and (for <code>org_only</code>) a TOTP 2FA QR code.</p>
+      <div class="grid-2">
+        <div>
+          <label>New domain FQDN</label>
+          <input id="newFqdn" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="example.org" />
+        </div>
+        <div>
+          <label>Policy</label>
+          <select id="newPolicy" class="select">
+            <option value="org_only">org_only (invite-only organization)</option>
+            <option value="open_provider">open_provider (blind public node — no admin after deploy)</option>
+          </select>
+        </div>
+        <div>
+          <label>Offline vault passphrase (min 8 chars)</label>
+          <input id="newPass" class="input" type="password" autocomplete="new-password" />
+        </div>
+        <div>
+          <label>Existing Witness PKs (optional CSV)</label>
+          <input id="newWitnesses" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="empty = generate new W1" />
+        </div>
+      </div>
+      <button class="btn btn-primary" id="btnInitDomain" type="button">Generate Offline Vault + DNS Records</button>
+      <div id="initTotpWrap" class="invite-box hidden">
+        <div class="qr-panel" id="initTotpQr"></div>
+        <div class="grow">
+          <p class="muted"><strong>Scan this TOTP 2FA QR code now</strong> with your authenticator app before uploading <code>directory.env</code>.</p>
+        </div>
+      </div>
+      <pre id="initOut" class="code-box hidden"></pre>
+    </section>
+  </main>
+
+  <script src="/admin_app.js"></script>
+</body>
+</html>

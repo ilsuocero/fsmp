@@ -127,6 +127,8 @@ enum Commands {
         admin_token: Option<String>,
         #[arg(long, env = "FSMP_VAULT_PASS")]
         passphrase: Option<String>,
+        #[arg(long, default_value_t = false)]
+        open_browser: bool,
     },
 }
 
@@ -441,6 +443,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             shell,
             admin_token,
             passphrase,
+            open_browser,
         } => {
             let handle = start_app_daemon(AppDaemonConfig {
                 data_dir,
@@ -454,7 +457,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 allow_local,
             })
             .await?;
-            tracing::info!(url = %format!("http://{}/", handle.http_addr), "app UI listening");
+            let url = format!("http://{}/", handle.http_addr);
+            tracing::info!(%url, "app UI listening");
+            if open_browser {
+                let launch = format!("{url}#token={}", handle.admin_token);
+                #[cfg(target_os = "macos")]
+                let _ = std::process::Command::new("open").arg(&launch).spawn();
+                #[cfg(target_os = "windows")]
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &launch])
+                    .spawn();
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let _ = std::process::Command::new("xdg-open").arg(&launch).spawn();
+            }
             std::future::pending::<()>().await;
         }
     }

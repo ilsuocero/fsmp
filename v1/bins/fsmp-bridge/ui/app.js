@@ -1,11 +1,18 @@
 // FSMP Mail 0.10.0 local WebUI core — ZERO cryptography in JavaScript.
 // All crypto, DNS, OHTTP, KT, Outbox, and Vault operations run strictly in Rust.
 (function () {
-  const token =
+  let token =
     window.__FSMP_DESKTOP_TOKEN__ ||
     (window.FsmpBridgeCtl && window.FsmpBridgeCtl.getAdminToken
       ? window.FsmpBridgeCtl.getAdminToken()
       : "");
+  if (!token && window.location.hash) {
+    const m = window.location.hash.match(/[#&]token=([^&]+)/);
+    if (m) {
+      token = decodeURIComponent(m[1]);
+      try { window.history.replaceState(null, "", window.location.pathname); } catch (_) {}
+    }
+  }
   const shell =
     window.__FSMP_APP_SHELL__ ||
     (window.FsmpBridgeCtl && window.FsmpBridgeCtl.getShell
@@ -128,7 +135,6 @@
     else if (v === "backup") window.FsmpPairing?.refreshBackupView();
     else if (v === "contacts") loadContacts();
     else if (v === "bridge") renderBridgeInfo();
-    else if (v === "admin") window.FsmpAdmin?.loadAdminOrgs();
   }
 
   async function refreshStatus(silent = false) {
@@ -191,8 +197,8 @@
     }
     box.innerHTML = state.accounts
       .map((a) => {
-        const exp = a.attestation_expires_at_s
-          ? ` • Attestation until ${new Date(a.attestation_expires_at_s * 1000).toLocaleDateString()}`
+        const exp = a.policy === "org_only" && a.attestation_expires_at_s
+          ? ` • Org membership auto-renews (valid until ${new Date(a.attestation_expires_at_s * 1000).toLocaleDateString()})`
           : "";
         const qr = a.self_card_qr_svg
           ? `<div style="margin-top:8px">${a.self_card_qr_svg}<div class="code-box">${esc(a.self_card_uri)}</div></div>`

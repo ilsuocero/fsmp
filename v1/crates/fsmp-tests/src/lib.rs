@@ -99,6 +99,17 @@ pub async fn spawn_directory(
     witness_pks: Vec<fsmp_crypto::Ed25519PublicKey>,
     archive_pk: Option<fsmp_crypto::XWingPublicKey>,
 ) -> (String, Ed25519Keypair, String) {
+    spawn_directory_with_totp(fqdn, policy, compliance, witness_pks, archive_pk, None).await
+}
+
+pub async fn spawn_directory_with_totp(
+    fqdn: &str,
+    policy: DomainPolicy,
+    compliance: ComplianceMode,
+    witness_pks: Vec<fsmp_crypto::Ed25519PublicKey>,
+    archive_pk: Option<fsmp_crypto::XWingPublicKey>,
+    totp_secret: Option<String>,
+) -> (String, Ed25519Keypair, String) {
     let kp = Ed25519Keypair::generate();
     let admin = "test-admin-token-0123456789".to_string();
     let quorum = witness_pks.len() as u8;
@@ -122,6 +133,8 @@ pub async fn spawn_directory(
         domain_kp: kp.clone(),
         manifest,
         admin_token: admin.clone(),
+        admin_totp_secret: totp_secret.map(zeroize::Zeroizing::new),
+        used_totp_steps: Arc::new(Mutex::new(std::collections::HashSet::new())),
         db: Arc::new(Mutex::new(
             DirectoryDb::open_in_memory(fqdn).expect("dir db"),
         )),

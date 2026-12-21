@@ -14,7 +14,6 @@ pub mod poller;
 pub mod serve;
 pub mod smtp;
 pub mod ui_api;
-pub mod ui_api_admin;
 pub mod ui_api_attachments;
 pub mod ui_api_mail;
 pub mod ui_api_pairing;

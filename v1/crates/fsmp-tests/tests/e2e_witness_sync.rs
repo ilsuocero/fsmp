@@ -37,6 +37,8 @@ async fn directory_auto_syncs_two_witnesses_across_tree_growth() {
         domain_kp: dir_kp,
         manifest,
         admin_token: admin.clone(),
+        admin_totp_secret: None,
+        used_totp_steps: Arc::new(Mutex::new(std::collections::HashSet::new())),
         db: Arc::new(Mutex::new(
             DirectoryDb::open_in_memory(fqdn).expect("dir db"),
         )),

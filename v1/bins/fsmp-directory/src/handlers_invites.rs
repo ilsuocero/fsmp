@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     db::{InviteRecord, UserDirectoryRecord},
-    handlers_kt::{check_admin, err_resp, now_s},
+    handlers_kt::{check_admin_auth, err_resp, now_s},
     handlers_users::open_register_signing_bytes,
     DirectoryState,
 };
@@ -55,15 +55,13 @@ pub async fn create_invite(
     headers: HeaderMap,
     Json(req): Json<CreateInviteRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    if !check_admin(&headers, &st.admin_token) {
-        return Err(err_resp(StatusCode::UNAUTHORIZED, "admin token required"));
-    }
     if st.manifest.policy != DomainPolicy::OrgOnly {
         return Err(err_resp(
-            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
             "invites apply only to org_only domains",
         ));
     }
+    check_admin_auth(&st, &headers)?;
     let parsed = FsmpAddress::parse(&req.address)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, &e.to_string()))?;
     if parsed.fqdn() != Some(st.fqdn.as_str()) {
@@ -130,9 +128,13 @@ pub async fn list_invites(
     State(st): State<DirectoryState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    if !check_admin(&headers, &st.admin_token) {
-        return Err(err_resp(StatusCode::UNAUTHORIZED, "admin token required"));
+    if st.manifest.policy != DomainPolicy::OrgOnly {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "open_provider directories do not expose user lists or invites",
+        ));
     }
+    check_admin_auth(&st, &headers)?;
     let db = st
         .db
         .lock()
@@ -316,6 +318,12 @@ pub async fn self_renew_attestation(
     State(st): State<DirectoryState>,
     Json(req): Json<SelfRenewRequest>,
 ) -> Result<Json<MembershipAttestation>, (StatusCode, Json<serde_json::Value>)> {
+    if st.manifest.policy != DomainPolicy::OrgOnly {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "open_provider mailboxes do not use org attestations",
+        ));
+    }
     let now = now_s();
     let skew = now.abs_diff(req.timestamp_s);
     if skew > MAX_RENEW_SKEW_S {

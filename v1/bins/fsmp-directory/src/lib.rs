@@ -8,6 +8,7 @@ pub mod handlers_invites;
 pub mod handlers_kt;
 pub mod handlers_users;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -16,6 +17,7 @@ use axum::{
 };
 use fsmp_crypto::Ed25519Keypair;
 use fsmp_identity::DomainManifest;
+use zeroize::Zeroizing;
 
 use crate::db::DirectoryDb;
 
@@ -25,6 +27,8 @@ pub struct DirectoryState {
     pub domain_kp: Ed25519Keypair,
     pub manifest: DomainManifest,
     pub admin_token: String,
+    pub admin_totp_secret: Option<Zeroizing<String>>,
+    pub used_totp_steps: Arc<Mutex<HashSet<(u64, String)>>>,
     pub db: Arc<Mutex<DirectoryDb>>,
     pub witness_notify: Arc<tokio::sync::Notify>,
 }

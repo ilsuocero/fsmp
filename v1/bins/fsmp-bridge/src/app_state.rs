@@ -20,20 +20,6 @@ pub struct AccountsStore {
     pub self_card_uris: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ManagedOrg {
-    pub fqdn: String,
-    pub dir_url: String,
-    pub dbx_url: String,
-    pub ohttp_url: String,
-    pub admin_token: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct AdminOrgsStore {
-    pub orgs: Vec<ManagedOrg>,
-}
-
 /// Active Desktop pairing session waiting for the Phone to scan Desktop's QR code.
 pub struct PendingReceiveSession {
     pub created_at_s: u64,
@@ -60,7 +46,6 @@ pub struct AppRuntime {
     pub strict_dnssec: bool,
     pub allow_local: bool,
     pub accounts: Arc<Mutex<AccountsStore>>,
-    pub admin_orgs: Arc<Mutex<AdminOrgsStore>>,
     pub pending_receive: Arc<Mutex<Option<PendingReceiveSession>>>,
     pub poll_notify: Arc<tokio::sync::Notify>,
 }
@@ -101,14 +86,6 @@ impl AppRuntime {
             AccountsStore::default()
         };
 
-        let orgs_path = data_dir.join("admin_orgs.vault");
-        let admin_orgs: AdminOrgsStore = if orgs_path.exists() {
-            let raw = Zeroizing::new(read_encrypted_file(&orgs_path, &vault_pass)?);
-            serde_json::from_slice(&raw)?
-        } else {
-            AdminOrgsStore::default()
-        };
-
         Ok(Self {
             data_dir,
             vault_pass,
@@ -119,7 +96,6 @@ impl AppRuntime {
             strict_dnssec,
             allow_local,
             accounts: Arc::new(Mutex::new(accounts)),
-            admin_orgs: Arc::new(Mutex::new(admin_orgs)),
             pending_receive: Arc::new(Mutex::new(None)),
             poll_notify: Arc::new(tokio::sync::Notify::new()),
         })
@@ -127,13 +103,6 @@ impl AppRuntime {
 
     pub fn save_accounts(&self, store: &AccountsStore) -> Result<(), String> {
         let path = self.data_dir.join("accounts.vault");
-        let json = Zeroizing::new(serde_json::to_vec(store).map_err(|e| e.to_string())?);
-        write_encrypted_file(&path, &self.vault_pass, Argon2Params::production(), &json)
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn save_admin_orgs(&self, store: &AdminOrgsStore) -> Result<(), String> {
-        let path = self.data_dir.join("admin_orgs.vault");
         let json = Zeroizing::new(serde_json::to_vec(store).map_err(|e| e.to_string())?);
         write_encrypted_file(&path, &self.vault_pass, Argon2Params::production(), &json)
             .map_err(|e| e.to_string())

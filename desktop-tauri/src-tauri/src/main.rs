@@ -80,7 +80,12 @@ fn resolve_bridge_binary() -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("fsmp-bridge");
+            let name = if cfg!(target_os = "windows") {
+                "fsmp-bridge.exe"
+            } else {
+                "fsmp-bridge"
+            };
+            let sibling = dir.join(name);
             if sibling.exists() {
                 return sibling;
             }

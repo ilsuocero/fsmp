@@ -11,6 +11,7 @@ pub mod ohttp;
 pub mod padme;
 pub mod pow;
 pub mod sign;
+pub mod totp;
 pub mod vss;
 pub mod xwing;
 
@@ -36,6 +37,7 @@ pub use pow::{
     DEFAULT_POW_BITS, DEFAULT_POW_M_KIB, DEFAULT_POW_T_COST, MIN_POW_BITS,
 };
 pub use sign::{Ed25519Keypair, Ed25519PublicKey, Ed25519Signature, SIG_SIZE};
+pub use totp::{build_totp_otpauth_uri, generate_totp_secret_b32, totp_code_at, verify_totp_step};
 pub use vss::{reconstruct_secret_32, split_secret_32, verify_share, GuardianShare, VssCommitment};
 pub use xwing::{
     derive_mailbox_id, x25519_dh, XWingCiphertext, XWingKeypair, XWingPublicKey, XWING_CT_SIZE,

@@ -329,65 +329,6 @@
         <div id="bridgeInfo" class="kv-list"></div>
       </div>
     </section>
-
-    <!-- TAB 6: DESKTOP-ONLY ORG ADMIN -->
-    <section id="view-admin" class="view hidden">
-      <div class="card">
-        <h3>1. Connect an Existing Domain</h3>
-        <div class="grid-2">
-          <div><label>Domain FQDN</label><input id="admConnFqdn" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="acme.com" /></div>
-          <div><label>Admin Token</label><input id="admConnTok" class="input" type="password" autocomplete="off" placeholder="FSMP_ADMIN_TOKEN" /></div>
-        </div>
-        <button class="btn btn-primary" id="btnConnectOrg" type="button">Connect Domain</button>
-      </div>
-
-      <div class="card">
-        <h3>2. Users &amp; QR Invites</h3>
-        <label>Managed domain</label>
-        <select id="admOrgSelect" class="select"></select>
-        <div class="row-gap">
-          <button class="btn btn-ghost btn-sm" id="btnAdmHealth" type="button">Check VPS Health</button>
-          <button class="btn btn-ghost btn-sm" id="btnAdmList" type="button">Refresh List</button>
-        </div>
-        <div id="admHealthOut" class="code-box hidden"></div>
-        <div class="divider"></div>
-        <div class="grid-2">
-          <div><label>New member address</label><input id="admInvAddr" class="input" type="email" inputmode="email" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="john.doe@acme.com.fsmp.alt" /></div>
-          <div><label>Expires in (hours)</label><input id="admInvTtl" class="input" type="number" value="24" min="1" max="168" /></div>
-        </div>
-        <button class="btn btn-primary" id="btnCreateInvite" type="button">Generate One-Time Invite + QR</button>
-        <div id="admInviteOut" class="hidden invite-box">
-          <div class="qr-panel" id="admInviteQr"></div>
-          <div class="grow">
-            <label>Invite URI</label>
-            <textarea id="admInviteUri" class="textarea" rows="4" readonly autocapitalize="none" autocorrect="off" spellcheck="false"></textarea>
-            <button class="btn btn-ghost btn-sm" id="btnCopyInvite" type="button">Copy URI</button>
-          </div>
-        </div>
-        <div class="divider"></div>
-        <h4>Active / revoked users</h4><div id="admUsersList"></div>
-        <h4>Issued invites</h4><div id="admInvitesList"></div>
-      </div>
-
-      <div class="card">
-        <h3>3. New Domain Setup Wizard (Offline)</h3>
-        <p class="muted">Generates the root <code>K_domain</code> key locally and prints ready-to-paste DNS records.</p>
-        <div class="grid-2">
-          <div><label>New domain FQDN</label><input id="admNewFqdn" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="example.org" /></div>
-          <div>
-            <label>Policy</label>
-            <select id="admNewPolicy" class="select">
-              <option value="org_only">org_only (invite-only organization)</option>
-              <option value="open_provider">open_provider (open public provider)</option>
-            </select>
-          </div>
-          <div><label>Offline vault passphrase (min 8 chars)</label><input id="admNewPass" class="input" type="password" autocomplete="new-password" /></div>
-          <div><label>Existing Witness PKs (optional CSV)</label><input id="admNewWitnesses" class="input" type="text" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="empty = generate new W1" /></div>
-        </div>
-        <button class="btn btn-primary" id="btnInitDomain" type="button">Generate Offline Vault + DNS Records</button>
-        <pre id="admInitOut" class="code-box hidden"></pre>
-      </div>
-    </section>
   </main>
 
   <nav class="bottom-nav">
@@ -396,13 +337,11 @@
     <button class="nav-item" data-view="backup" type="button">🛟 Backup</button>
     <button class="nav-item" data-view="contacts" type="button">🔑 Contacts</button>
     <button class="nav-item" data-view="bridge" type="button">🔌 Bridge</button>
-    <button class="nav-item desktop-only" data-view="admin" type="button">🏢 Admin</button>
   </nav>
 
   <script src="/app.js"></script>
   <script src="/mail.js"></script>
   <script src="/compose.js"></script>
   <script src="/pairing.js"></script>
-  <script src="/admin.js"></script>
 </body>
 </html>

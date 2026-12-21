@@ -111,12 +111,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     .sign(&domain_kp)?;
 
+    let admin_totp_secret = match std::env::var("FSMP_ADMIN_TOTP_SECRET") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim().to_string();
+            let _ = fsmp_crypto::totp_code_at(&trimmed, 0)
+                .map_err(|e| format!("invalid FSMP_ADMIN_TOTP_SECRET: {e}"))?;
+            Some(Zeroizing::new(trimmed))
+        }
+        _ => None,
+    };
+
     let db = DirectoryDb::open(&data_dir.join("directory.sqlite"), &fqdn)?;
     let state = DirectoryState {
         fqdn: fqdn.clone(),
         domain_kp,
         manifest,
         admin_token,
+        admin_totp_secret,
+        used_totp_steps: Arc::new(Mutex::new(std::collections::HashSet::new())),
         db: Arc::new(Mutex::new(db)),
         witness_notify: Arc::new(tokio::sync::Notify::new()),
     };

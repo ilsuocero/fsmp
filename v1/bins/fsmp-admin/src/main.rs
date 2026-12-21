@@ -1,14 +1,15 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use fsmp_admin::commands;
-use fsmp_crypto::Argon2Params;
+use fsmp_admin::{commands, ui_server, ui_state};
+use fsmp_crypto::{build_totp_otpauth_uri, generate_totp_secret_b32, Argon2Params};
 use fsmp_identity::{ComplianceMode, DomainPolicy};
 
 #[derive(Parser)]
 #[command(
     name = "fsmp-admin",
-    about = "Offline air-gapped FSMP v1.0 domain custody CLI"
+    about = "Dedicated FSMP v0.10.0 organization domain admin CLI & isolated loopback UI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -17,6 +18,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Launch the isolated local FSMP Domain Admin web console (org_only domains).
+    Ui {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, default_value = "127.0.0.1:7785")]
+        http_addr: SocketAddr,
+        #[arg(long)]
+        open_browser: bool,
+        #[arg(long)]
+        allow_local: bool,
+    },
+    /// Generate a fresh RFC 6238 TOTP secret + otpauth URI for server-verified 2FA.
+    GenTotp {
+        #[arg(long)]
+        fqdn: String,
+        #[arg(long, default_value = "FSMP Domain Admin")]
+        issuer: String,
+    },
     InitDomain {
         #[arg(long)]
         vault: PathBuf,
@@ -71,6 +90,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let params = Argon2Params::production();
     match cli.cmd {
+        Commands::Ui {
+            data_dir,
+            http_addr,
+            open_browser,
+            allow_local,
+        } => {
+            tracing_subscriber::fmt::init();
+            let dir = data_dir.unwrap_or_else(ui_state::default_admin_data_dir);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(ui_server::start_admin_ui(
+                dir,
+                http_addr,
+                open_browser,
+                allow_local,
+            ))?;
+        }
+        Commands::GenTotp { fqdn, issuer } => {
+            let secret = generate_totp_secret_b32();
+            let uri = build_totp_otpauth_uri(&issuer, &fqdn, &secret);
+            println!("FSMP_ADMIN_TOTP_SECRET={}", secret.as_str());
+            println!("otpauth_uri={uri}");
+        }
         Commands::InitDomain {
             vault,
             fqdn,

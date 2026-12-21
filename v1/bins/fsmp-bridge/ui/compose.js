@@ -263,18 +263,34 @@
       ).join("");
     box.querySelectorAll("[data-dl-blob]").forEach((btn) => {
       btn.onclick = async () => {
+        if (btn.disabled) return;
+        const origLabel = btn.textContent;
         btn.disabled = true;
+        btn.textContent = "⏳ Downloading...";
+        toast("⏳ Downloading " + btn.dataset.dlName + "...", false, true);
+        let saved = false;
         try {
           if (shell === "android" && window.FsmpBridgeCtl?.saveAttachmentFromUrl) {
+            await new Promise((res) => setTimeout(res, 30));
             const urlPath = `/api/messages/attachment/raw?account=${encodeURIComponent(account)}&uid=${encodeURIComponent(msg.imap_uid)}&blob_id=${encodeURIComponent(btn.dataset.dlBlob)}`;
             const r = JSON.parse(window.FsmpBridgeCtl.saveAttachmentFromUrl(urlPath, btn.dataset.dlName, btn.dataset.dlMime));
+            saved = Boolean(r.ok);
             toast(r.ok ? "Saved: " + (r.path || btn.dataset.dlName) : "Download error: " + (r.error || "failed"), !r.ok);
           } else {
             const r = await api("/api/messages/attachment/save", "POST", { account, uid: msg.imap_uid, blob_id_hex: btn.dataset.dlBlob });
+            saved = true;
             toast("Saved: " + (r.saved_path || r.filename));
           }
         } catch (e) { toast("Download error: " + e.message, true); }
-        finally { btn.disabled = false; }
+        finally {
+          if (saved) {
+            btn.textContent = "✓ Saved";
+            setTimeout(() => { btn.textContent = origLabel; btn.disabled = false; }, 2500);
+          } else {
+            btn.textContent = origLabel;
+            btn.disabled = false;
+          }
+        }
       };
     });
   }
