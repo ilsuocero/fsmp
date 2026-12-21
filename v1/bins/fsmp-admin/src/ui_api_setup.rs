@@ -91,10 +91,19 @@ pub async fn admin_init_domain(
         .filter(|s| !s.is_empty())
         .collect();
     let mut generated_witness_env = None;
+    let mut witness_seed_line = String::new();
     if witnesses.is_empty() {
         let w_env = out_dir.join("witness.env");
         let w_pk = gen_witness_env(&w_env)
             .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+        if let Ok(raw_seed) = std::fs::read_to_string(&w_env) {
+            if let Some(line) = raw_seed
+                .lines()
+                .find(|l| l.starts_with("FSMP_WITNESS_SEED_HEX="))
+            {
+                witness_seed_line = format!("{line}\n");
+            }
+        }
         generated_witness_env = Some(w_env.display().to_string());
         witnesses.push(w_pk);
     }
@@ -141,13 +150,18 @@ pub async fn admin_init_domain(
         "FSMP_BIND_ADDR=127.0.0.1:8104\nFSMP_ADMIN_TOKEN={admin_token}\n{totp_env}FSMP_RATE_LIMIT_PER_MIN=600\nRUST_LOG=info\n"
     );
     let wit_env = format!(
-        "FSMP_BIND_ADDR=127.0.0.1:8102\nFSMP_DATA_DIR=/home/USER/fsmp-v1/data/witness\nFSMP_ADMIN_TOKEN={admin_token}\n{totp_env}RUST_LOG=info\n"
+        "{witness_seed_line}FSMP_BIND_ADDR=127.0.0.1:8102\nFSMP_DATA_DIR=/home/USER/fsmp-v1/data/witness\nFSMP_ADMIN_TOKEN={admin_token}\n{totp_env}RUST_LOG=info\n"
     );
+    write_env_0600(&out_dir.join("directory.env"), &dir_env);
+    write_env_0600(&out_dir.join("dropbox.env"), &dbx_env);
+    write_env_0600(&out_dir.join("ohttp.env"), &ohttp_env);
+    write_env_0600(&out_dir.join("witness.env"), &wit_env);
     Ok(Json(serde_json::json!({
         "ok": true,
         "fqdn": fqdn,
         "policy": if policy == DomainPolicy::OpenProvider { "open_provider" } else { "org_only" },
         "vault_path": vault_path.display().to_string(),
+        "env_dir": out_dir.display().to_string(),
         "witness_env_path": generated_witness_env,
         "dns_a_hosts": [format!("dir.{fqdn}"), format!("dbx.{fqdn}"), format!("ohttp.{fqdn}"), format!("w.{fqdn}")],
         "txt_name": format!("_fsmp.{fqdn}"),
@@ -162,4 +176,19 @@ pub async fn admin_init_domain(
         "ohttp_env_snippet": ohttp_env,
         "witness_env_snippet": wit_env,
     })))
+}
+
+fn write_env_0600(path: &std::path::Path, content: &str) {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(path) {
+        let _ = f.write_all(content.as_bytes());
+        let _ = f.sync_all();
+    }
 }

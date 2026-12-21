@@ -1,164 +1,249 @@
-# FSMP `v0.9.0` Installation Guide
+# FSMP `v0.11.0` Installation Guide
 
-Choose the section that matches what you want to set up:
+A complete, stranger-proof guide to installing FSMP clients, setting up Thunderbird/K-9/Apple Mail, and deploying a **Public Community Node (`open_provider`)** or an **Organization Server (`org_only`)** on a Linux VPS from scratch.
 
-1. [Android App](#1-android-app)
-2. [Desktop App & Mail Clients](#2-desktop-app--mail-clients)
-3. [Public Community Relay or Home-Lab LAN Server](#3-public-community-relay-or-home-lab-lan-server)
-4. [Organizational / Company Server (`mode = "org"`)](#4-organizational--company-server-mode--org)
-
-> **⚠️ Experimental Alpha Notice:** FSMP `v0.9.0` has not yet undergone an independent cryptographic security audit. Do not use it for high-risk, legal, medical, or life-safety communications.
-
-> **ℹ️ Reference Client UI vs. Local Bridge Requirement:**  
-> The mail UI included in the FSMP **Android** and **Desktop** apps is strictly a **demonstration / reference client** — it is **not** meant to replace established email clients (`Thunderbird`, `K-9 Mail`, `Apple Mail`, `Outlook`, `Gmail App`, etc.). We **eagerly welcome native FSMP integration directly inside email clients worldwide** (the protocol spec is `CC0-1.0` Public Domain).  
-> Until your email app speaks FSMP natively, reading and sending `.fsmp` mail inside a traditional client via local IMAP/SMTP (`127.0.0.1:1143` / `127.0.0.1:1025`) **still requires installing and running the FSMP App / Local Bridge (`fsmpd`) on that same desktop, smartphone, or tablet** — even if you never use the built-in FSMP client UI. *(An **iOS / iPadOS app & local bridge** is tracked on our [To-Do / Roadmap](../ROADMAP.md).)*
+> **Experimental Alpha (`v0.11.0`):** FSMP has not yet undergone an independent cryptographic audit. Do not use it for high-risk, legal, medical, or life-safety communications.
 
 ---
 
-## 1. Android App
+# Part 1 — Client Installation (Users & Administrators)
 
-### Download & Verify (`FSMP-Mail-latest.apk`)
+## 1.1 Desktop Linux
 
-Download from your phone browser on [GitHub Releases (Latest)](https://github.com/ilsuocero/fsmp/releases/latest), or download and verify from a Linux/macOS terminal before transferring:
-
+### Option A — Debian / Ubuntu (`.deb`)
 ```bash
-curl -fLO https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk
-curl -fLO https://github.com/ilsuocero/fsmp/releases/latest/download/SHA256SUMS.txt
-sha256sum --ignore-missing -c SHA256SUMS.txt
+sudo apt install -y \
+  ./dist/fsmp-mail_0.11.0_amd64.deb \
+  ./dist/fsmp-admin_0.11.0_amd64.deb
+```
+- Launch **FSMP Mail** from your application menu (or run `fsmp-mail`).
+- Launch **FSMP Domain Admin** (only needed by domain/server operators) from your menu or `fsmp-admin ui --open-browser`.
+
+### Option B — Any Linux Distribution (Self-Compiling, No Root Required)
+Works on Ubuntu, Debian, Fedora, Arch, openSUSE, Void, Alpine, etc. Requires either `cargo` (Rust) or `docker`:
+```bash
+bash scripts/install-linux.sh --all      # installs fsmp-bridge + fsmp-admin into ~/.local/bin
+# Or individually:
+bash scripts/install-linux.sh --mail
+bash scripts/install-linux.sh --admin
 ```
 
-*(With `wget`: `wget https://github.com/ilsuocero/fsmp/releases/latest/download/FSMP-Mail-latest.apk https://github.com/ilsuocero/fsmp/releases/latest/download/SHA256SUMS.txt`.)*
-
-Verify the signing certificate (`apksigner` from Android SDK Build-Tools):
+## 1.2 Android APK
+Install `dist/FSMP-Mail-v0.11.0.apk` directly on your phone (sideload) or via USB:
 ```bash
-apksigner verify --verbose --print-certs FSMP-Mail-latest.apk
+adb install -r ./dist/FSMP-Mail-v0.11.0.apk
 ```
-Expected official certificate values (`CN=FSMP Mail Release, O=FSMP Open Standard, C=IT`, RSA-4096, APK Signature Scheme v2 + v3):
-- **Signer #1 certificate SHA-256 digest:** `82dbe88016d5c95a258ab038944b60027a0daa8d4a00009fdfb4f0c35bdab968`
-- **Signer #1 public key SHA-256 digest:** `e7859c0f9cc1a67f773c7593790a0d0124c8b41eb765408ade1badf6bf636f6f`
+Verify integrity against `dist/FSMP-Mail-v0.11.0.apk.sha256` before distributing.
 
-### First-Run Setup on Android
-1. Open **FSMP Mail** and **leave the preconfigured public relay list at its default** — only change the server list if you are connecting to a private LAN server (e.g. `http://fsmp.lan`) or a custom relay and know what you are doing. *(In the background, the bridge probes the bootstrap pool, selects your **3 lowest-latency nearby relays + 1 bridge per continent**, and discovers new community relays automatically via gossip.)*
-2. Pick a personal address from the live list of active open `.fsmp` domains (or tap **Pick Random Domain** — e.g. `alice@faro-k4m2.fsmp`).
-3. Download and keep your encrypted **`.fsmp-vault`** backup (passphrase >= 16 chars) and optional **`3-of-5` `.fsmp-share`** recovery kit somewhere safe outside the phone.
-
-### Optional: Connect a Favorite Android Mail App (Local Loopback Only)
-The built-in FSMP dashboard works immediately, and you can also connect installed Android mail apps directly to `127.0.0.1` on the same device:
-- **Thunderbird for Android / K-9 Mail:** export the 1-click `.k9s` profile from the **Bridge** tab (or configure manually below).
-- **Gmail App (Android) / Outlook App (Android):** use **Add account → Other (IMAP)** strictly in *local direct IMAP/SMTP* mode (see the table in Section 2). **Webmail versions** (`mail.google.com`, `outlook.live.com`) run on remote cloud servers and **cannot** reach `127.0.0.1` on your device.
-
----
-
-## 2. Desktop App & Mail Clients
-
-### Ubuntu / Debian (`.deb` Package)
-
-```bash
-curl -fLO https://github.com/ilsuocero/fsmp/releases/latest/download/fsmp-mail-latest_amd64.deb
-curl -fLO https://github.com/ilsuocero/fsmp/releases/latest/download/SHA256SUMS.txt
-sha256sum --ignore-missing -c SHA256SUMS.txt
-sudo apt install ./fsmp-mail-latest_amd64.deb
-fsmp-mail
-```
-
-*(With `wget`: `wget https://github.com/ilsuocero/fsmp/releases/latest/download/fsmp-mail-latest_amd64.deb https://github.com/ilsuocero/fsmp/releases/latest/download/SHA256SUMS.txt`.)*
-
-*(For Windows / macOS builds, download the CI-built bundles from [GitHub Releases (Latest)](https://github.com/ilsuocero/fsmp/releases/latest) or build locally from [`desktop-tauri/`](../desktop-tauri/).)*
-
-### Connect Installed Mail Apps (`127.0.0.1` Loopback)
-
-You can use the built-in FSMP Mail UI **or** connect your favorite installed mail app using these exact loopback settings:
+## 1.3 Connecting Thunderbird, Apple Mail, K-9 Mail, or Evolution
+You can use the built-in **FSMP Mail** UI **or** connect any standard IMAP/SMTP mail app to the local loopback bridge (while **FSMP Mail** is running on the same device):
 
 | Setting | Value |
 | :--- | :--- |
-| **Email / Username** | Your exact `.fsmp` address (e.g. `alice@faro-k4m2.fsmp`) |
-| **Password** | Per-account CSPRNG password from the **Bridge** tab |
-| **Incoming (`IMAP4rev1`)** | `127.0.0.1`, port `1143`, Security `None` (local loopback only), `Normal password` / `PLAIN` |
-| **Outgoing (`ESMTP`)** | `127.0.0.1`, port `1025`, Security `None` (local loopback only), `Normal password` / `PLAIN` |
+| **Username / Email** | Your full `.fsmp.alt` address (e.g., `john.doe@acme.com.fsmp.alt`) |
+| **Password** | Generated per-account password from **FSMP Mail → Settings → Thunderbird / K-9 Mail Loopback Bridge** |
+| **IMAP (Incoming)** | `127.0.0.1`, port **`1143`**, Connection security **`None`**, Auth **`Normal password` (`PLAIN`)** |
+| **SMTP (Outgoing)** | `127.0.0.1`, port **`1025`**, Connection security **`None`**, Auth **`Normal password` (`PLAIN` or `LOGIN`)** |
 
-- **Supported installed desktop/mobile apps:**
-  - **Mozilla Thunderbird (Desktop)** & **Thunderbird for Android / K-9 Mail** (recommended — native `.k9s` import supported and displays `X-FSMP-Sender-Class` headers).
-  - **Gmail App** (Android / mobile — *Add account → Other (IMAP)*) & **Outlook App** (Desktop / mobile — choose manual direct IMAP/SMTP and disable any vendor *"Cloud Sync"* option so credentials stay strictly on `127.0.0.1`).
-  - **Apple Mail** & any standard RFC 3501 / RFC 5321 mail client.
-- **Not compatible by design:** Browser-based **webmail** (`Gmail Web`, `Outlook Web`, `Yahoo Web`, etc.) because those websites run on external servers that cannot reach `127.0.0.1` on your machine.
+> Multiple FSMP accounts share ports `1143`/`1025` simultaneously and are strictly isolated by their full `.fsmp.alt` username. Non-`.fsmp.alt` recipients sent to port `1025` are rejected fail-closed with SMTP `550`.
 
 ---
 
-## 3. Public Community Relay or Home-Lab LAN Server
+# Part 2 — Deploying a Server Node from Scratch (`open_provider` or `org_only`)
 
-> **Help Grow the Open `.fsmp` Network:** If you have a VPS, cloud VM, or public server, we warmly encourage you to run a public FSMP CDS-Relay node! Under the `1-Relay-1-CDS` rule, **every new public server adds a brand-new free `<name>-<tag4>.fsmp` domain** for citizens worldwide and strengthens automatic `K = 5` encrypted mirroring across the network — while holding **zero plaintext emails and zero user private keys**.
+The deployment steps are identical for both policies; only the **Policy** choice in Step 2 differs:
 
-### Option A — Public Internet VPS (`Node.js >= 22.5.0` + PM2 + HTTPS)
+| Policy | Who Uses It | Operator Capabilities |
+| :--- | :--- | :--- |
+| **`open_provider`** | Public community mail node (`example.org`) | **Zero-PII Ops only** (service health, RAM/disk/DB, logs, GC, live PoW/rate-limit tuning). Invites, revocations, attestations & user lists return **`403 Forbidden`**. Anyone can self-register in `FSMP Mail`. |
+| **`org_only`** | Company / institution / family (`acme.com`) | Everything in Ops **plus** single-use QR invites, member listing, revocation, and auto-renewing `<= 72h` membership attestations (protected by `FSMP_ADMIN_TOKEN` + RFC 6238 TOTP 2FA). |
 
-> **Prerequisites:** Ubuntu/Debian VPS, `git`, `openssl`, a real public FQDN with DNS `A`/`AAAA` pointing to the server, and `sudo` access if setting up a new reverse proxy.
-> - **Already running Apache 2.4 or a custom reverse proxy (Caddy/Traefik/existing Nginx)?** **Do NOT run `setup-nginx-ssl.sh`** (it refuses to run when Apache or another process occupies ports `80`/`443`). Use `deploy/fsmp-relay.apache2.conf` and follow Section 5 of [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md).
+## Step 1 — Prerequisites
+- A Linux VPS (Ubuntu 22.04/24.04 or Debian 12 recommended) with a public IPv4 (and optionally IPv6) address and `sudo` access.
+- A domain you control (referred to below as `example.org`).
+- Ports `80` and `443` reachable for Certbot TLS + HTTPS traffic. *(The 4 FSMP daemons bind strictly to `127.0.0.1:8101–8104` and are never exposed directly.)*
+- Either **Nginx** or **Apache 2.4** installed (plus `certbot`).
 
-**1. Install Node.js 22 LTS + PM2** *(skip if `node -v` is already `>= v22.5.0` and `pm2 -v` works)*:
+## Step 2 — Generate Offline Vault, Witness Key, DNS & `.env` Files
+Run **FSMP Domain Admin** on your **local workstation** (the offline root key `K_domain` is generated locally, never on the VPS):
 ```bash
-ARCH="x64"   # use "arm64" on ARM64 VPS / Raspberry Pi
-NODE_VER="v22.24.0"
-mkdir -p ~/.local
-curl -fsSL "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-${ARCH}.tar.xz" -o /tmp/node.tar.xz
-curl -fsSL "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt
-grep "node-${NODE_VER}-linux-${ARCH}.tar.xz" /tmp/SHASUMS256.txt | sed "s|node-${NODE_VER}-linux-${ARCH}.tar.xz|/tmp/node.tar.xz|" | sha256sum -c -
-tar -xJf /tmp/node.tar.xz -C ~/.local && mv ~/.local/node-${NODE_VER}-linux-${ARCH} ~/.local/node-v22
-rm -f /tmp/node.tar.xz /tmp/SHASUMS256.txt
-grep -q 'node-v22/bin' ~/.bashrc || echo 'export PATH="$HOME/.local/node-v22/bin:$PATH"' >> ~/.bashrc
-export PATH="$HOME/.local/node-v22/bin:$PATH"
-npm install -g pm2
+fsmp-admin ui --open-browser
+```
+1. Open **1. New Domain Setup Wizard (Offline)**.
+2. Enter your **New domain FQDN** (e.g., `example.org`).
+3. Select **Node Policy**: `open_provider` (blind public node) or `org_only` (invite-only organization).
+4. Enter an **Offline vault passphrase** (min 8 chars — store this safely!).
+5. Leave **Existing Witness PKs** empty to auto-generate a fresh Witness keypair (`W1`).
+6. Click **Generate Offline Vault + DNS Records**.
+7. **Scan the displayed TOTP 2FA QR code** immediately into Aegis, FreeOTP, Ente Auth, KeePassXC, or Google Authenticator.
+8. Save the output note — the wizard writes these files locally under `~/.local/share/org.fsmp.admin/admin-domains/<fqdn>/`:
+   - `<fqdn>.fsmp-vault` (encrypted `K_domain` vault)
+   - `directory.env`, `witness.env` (already includes `FSMP_WITNESS_SEED_HEX`!), `dropbox.env`, `ohttp.env` (all mode `0600`)
+
+> **Keep a backup** of `<fqdn>.fsmp-vault` and your vault passphrase offline. Never commit `.env` or `.fsmp-vault` files to git!
+
+## Step 3 — Configure DNS Records
+In your DNS registrar (Cloudflare, IONOS, Register.it, Namecheap, Route53, etc.), create:
+
+1. **Four `A` records** pointing to your VPS public IP:
+   - `dir.example.org` → `<VPS_IP>`
+   - `w.example.org` → `<VPS_IP>`
+   - `dbx.example.org` → `<VPS_IP>`
+   - `ohttp.example.org` → `<VPS_IP>`
+   *(Add matching `AAAA` records if your VPS has IPv6.)*
+
+2. **One `TXT` record** at `_fsmp.example.org`:
+   - Paste the exact `txt_value` printed by the wizard.
+   - If your registrar limits individual TXT strings to **255 bytes** (common on IONOS / BIND), paste the printed **`Split <= 255-byte version`** (`"part1" "part2"`).
+   - **DNSSEC note:** Enabling DNSSEC on `example.org` upgrades senders' verification badge to **DNSSEC `AD=1`**. If your registrar charges extra or lacks DNSSEC, FSMP still works cleanly using multi-DoH TOFU pinning.
+
+Verify DNS propagation before running Certbot:
+```bash
+dig +short A dir.example.org w.example.org dbx.example.org ohttp.example.org
+dig +short TXT _fsmp.example.org
 ```
 
-**2. Clone and install `server-node`:**
+## Step 4 — Install the 4 Server Binaries & Directories on the VPS
+SSH into your VPS and create the isolated directory structure:
 ```bash
-git clone https://github.com/ilsuocero/fsmp.git ~/fsmp-src
-cp -a ~/fsmp-src/server-node ~/fsmp-relay
-cd ~/fsmp-relay
-npm ci --omit=dev && npm test
+mkdir -p ~/fsmp-v1/{bin,data/directory,data/dropbox,data/witness,env,vaults}
+chmod 700 ~/fsmp-v1/data ~/fsmp-v1/env ~/fsmp-v1/vaults
 ```
 
-**3. Configure `deploy/ecosystem.config.cjs` & start with PM2:**
-Edit `deploy/ecosystem.config.cjs` with **your exact `FSMP_SELF_URL`**, `FSMP_REGION` (`eu|na|sa|ap|af|oc`), and a fresh `openssl rand -hex 32` value for `FSMP_IP_HMAC_SECRET` (`ecosystem.config.cjs` auto-detects the active Node 22 binary via `process.execPath`), then run:
-```bash
-pm2 start deploy/ecosystem.config.cjs --update-env
-pm2 save
-pm2 startup    # run the printed sudo command once per server
-```
+Install the 4 daemons using **one** of these methods:
 
-**4. Enable HTTPS reverse proxy (choose your web server):**
-- **Clean VPS using Nginx (replace `<your-fqdn>` with your real hostname):**
+- **Method A — Self-compile on the VPS (no root needed):**
   ```bash
-  sudo bash deploy/setup-nginx-ssl.sh <your-fqdn>
+  git clone https://github.com/ilsuocero/fsmp.git ~/fsmp-src
+  cd ~/fsmp-src
+  bash scripts/install-linux.sh --server --prefix ~/fsmp-v1
   ```
-- **Apache 2.4 (`>= 2.4.41`) or existing reverse proxy:** do **not** run `setup-nginx-ssl.sh`; copy `deploy/fsmp-relay.apache2.conf` and follow the reverse-proxy checklist in [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md).
+- **Method B — Upload prebuilt static `x86_64-unknown-linux-musl` binaries from your workstation:**
+  ```bash
+  scp ~/.fsmp-deploy/bin/{fsmp-directory,fsmp-witness,fsmp-dropbox,fsmp-ohttp} \
+    USER@VPS_HOST:~/fsmp-v1/bin/
+  ```
+- **Method C — Docker Compose:** see [Section 2.9](#optional-docker-compose-deployment) below.
 
-**5. Read the single-use `setup_token`:**
+## Step 5 — Upload Vault & `.env` Files
+From your **local workstation**, edit the 4 generated `.env` files inside `~/.local/share/org.fsmp.admin/admin-domains/example.org/`:
+- Replace `/home/USER` with the actual VPS user home path (e.g., `/home/ubuntu`).
+- In `directory.env`, replace `<your-vault-passphrase>` with your vault passphrase.
+- *(Confirm `witness.env` contains `FSMP_WITNESS_SEED_HEX=...` — the wizard inserts it automatically.)*
+
+Upload them to the VPS and lock permissions:
 ```bash
-pm2 logs fsmp-relay --lines 40   # or: cat ~/fsmp-relay/data/setup_token
+scp ~/.local/share/org.fsmp.admin/admin-domains/example.org/example.org.fsmp-vault \
+  USER@VPS_HOST:~/fsmp-v1/vaults/
+scp ~/.local/share/org.fsmp.admin/admin-domains/example.org/*.env \
+  USER@VPS_HOST:~/fsmp-v1/env/
+ssh USER@VPS_HOST 'chmod 600 ~/fsmp-v1/vaults/*.fsmp-vault ~/fsmp-v1/env/*.env'
 ```
 
-Open **`https://<your-fqdn>/setup`**, check the **Server Environment Pre-Flight** panel, paste `setup_token`, click **NO — Public Community CDS-Relay**, choose a creative fantasy domain name (`4–24` chars, `[a-z]` start, e.g. `faro`, `alba`, `etere`, `postalibera`), download your offline `.cds-backup.json` backup, and confirm `GET /setup` now returns `HTTP 404`.
-
-### Option B — Home-Lab / Intranet LAN Relay (Docker Compose)
-
-For a private Raspberry Pi or LAN server (`fsmp.lan`) with **no public Internet exposure**, follow Section 4 of [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md) (leave `FSMP_PEERS` empty so it operates cleanly as a local CDS + blind frame router/parker for all devices on your LAN).
-
-### Upgrading an Existing Relay (PM2 or Docker Compose)
+## Step 6 — Create & Start the 4 `systemd` Services
+On the **VPS**, replace `USER` with your Linux username (`whoami`) and create the 4 unit files:
 ```bash
-cd ~/fsmp-relay
-bash deploy/upgrade-relay.sh --check   # exit 0=up to date, 10=update available
-bash deploy/upgrade-relay.sh           # auto-detects PM2 vs Docker Compose; preserves data/ & config
+VPS_USER="$(whoami)"
+for SVC in directory witness dropbox ohttp; do
+  sudo tee "/etc/systemd/system/fsmp-${SVC}.service" >/dev/null <<EOF
+[Unit]
+Description=FSMP 0.11.0 ${SVC} service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${VPS_USER}
+Group=${VPS_USER}
+WorkingDirectory=/home/${VPS_USER}/fsmp-v1
+EnvironmentFile=/home/${VPS_USER}/fsmp-v1/env/${SVC}.env
+ExecStart=/home/${VPS_USER}/fsmp-v1/bin/fsmp-${SVC}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+done
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now fsmp-directory fsmp-witness fsmp-dropbox fsmp-ohttp
+sleep 2   # fsmp-directory decrypts its 64 MiB Argon2id vault (~1s) before binding 8101
+sudo systemctl status fsmp-directory fsmp-witness fsmp-dropbox fsmp-ohttp --no-pager
 ```
+
+## Step 7 — Enable Zero-Log HTTPS Reverse Proxy
+Choose **either** Nginx or Apache 2.4 (do not enable both on ports `80`/`443`).
+
+### Option A — Nginx
+```bash
+sudo cp ~/fsmp-src/v1/docker/nginx-zero-log.conf /etc/nginx/sites-available/fsmp-example.org.conf
+sudo sed -i 's/example\.org/YOUR_DOMAIN/g' /etc/nginx/sites-available/fsmp-example.org.conf
+sudo ln -sf /etc/nginx/sites-available/fsmp-example.org.conf /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx \
+  -d dir.YOUR_DOMAIN -d w.YOUR_DOMAIN -d dbx.YOUR_DOMAIN -d ohttp.YOUR_DOMAIN
+```
+
+### Option B — Apache 2.4
+```bash
+sudo a2enmod proxy proxy_http headers ssl rewrite
+sudo cp ~/fsmp-src/v1/docker/apache-zero-log.conf /etc/apache2/sites-available/fsmp-example.org.conf
+sudo sed -i 's/example\.org/YOUR_DOMAIN/g' /etc/apache2/sites-available/fsmp-example.org.conf
+sudo a2ensite fsmp-example.org.conf
+sudo apache2ctl configtest && sudo systemctl reload apache2
+sudo certbot --apache \
+  -d dir.YOUR_DOMAIN -d w.YOUR_DOMAIN -d dbx.YOUR_DOMAIN -d ohttp.YOUR_DOMAIN
+```
+
+> **Note:** Both templates disable HTTP access logs (`access_log off` / `CustomLog /dev/null`), allow up to `8 MiB` request bodies on `dbx` and `ohttp`, set a `90s` proxy timeout, and overwrite `X-Real-IP` with the direct socket peer address so `fsmp-ohttp` can rate-limit via HMAC without ever writing client IPs to disk.
+
+## Step 8 — Verify All 4 Services Live
+From any machine:
+```bash
+for h in dir w dbx ohttp; do
+  echo "=== $h.YOUR_DOMAIN ==="
+  curl -fsS "https://${h}.YOUR_DOMAIN/v1/health" && echo
+done
+curl -fsS "https://dir.YOUR_DOMAIN/v1/kt/sth" && echo
+```
+Confirm:
+- `dir`: `"ok":true`, `"policy":"open_provider"` or `"org_only"`, `"totp_required":true`, `"version":"0.11.0"`.
+- `dbx`: `"ok":true`, `"pow":{"m_cost_kib":4096,"t_cost":1,"difficulty_bits":6}`.
+- `w` and `ohttp`: `"ok":true`, `"version":"0.11.0"`.
+
+> **Tip:** After restarting `fsmp-directory`, always wait `sleep 2` before running `curl` — Argon2id vault decryption takes ~1 second before port `127.0.0.1:8101` opens.
+
+## Step 9 — Connect in `FSMP Domain Admin`
+1. Open **FSMP Domain Admin** → **Setup & Connect** tab (or the initial setup view).
+2. Under **2. Connect Domain**, enter your **Domain FQDN** and the `FSMP_ADMIN_TOKEN` from `directory.env` (plus your initial 6-digit TOTP code under *Advanced* if `totp_required` is `true`).
+3. Click **Connect Domain** — the app switches automatically to **Managed Domains**.
+4. Enter a fresh 6-digit TOTP code and click **Refresh Telemetry & Logs** to confirm all 4 services show **`ONLINE`** with RAM, SQLite DB size, disk free %, and zero-PII logs.
+   - On **`open_provider`**: you can monitor telemetry, run **Dropbox GC + Vacuum**, and tune PoW / rate limits live. User listings/invites remain blocked (`403`).
+   - On **`org_only`**: scroll to **Users, Revocation & QR Invites** and click **Generate One-Time Invite + QR** for your first member (e.g., `john.doe@acme.com.fsmp.alt`).
+
+## Step 10 — Create Your First Mailbox in `FSMP Mail`
+- **`open_provider`:** Open **FSMP Mail → Accounts & Setup → Public Account**, enter your chosen handle + domain (`example.org`) + OHTTP relay (`https://ohttp.example.org`), and create the mailbox.
+- **`org_only`:** Open **FSMP Mail → Accounts & Setup → Organization Invite**, scan or paste the one-time invite URI from **FSMP Domain Admin**.
+- Export a backup immediately (password-protected file **or** 5 passwordless Shamir files where any 3 recover your account).
 
 ---
 
-## 4. Organizational / Company Server (`mode = "org"`)
+## Optional: Docker Compose Deployment
+If you prefer Docker over `systemd`, place `<fqdn>.fsmp-vault` in `v1/docker/vaults/`, export the environment variables listed in [v1/docker/compose.yml](../v1/docker/compose.yml) (e.g., in `v1/docker/.env` with `chmod 600`), and run:
+```bash
+docker compose -f v1/docker/compose.yml up -d --build
+```
+Then put Nginx or Apache 2.4 in front using Step 7 above.
 
-Organizations, public bodies, professional firms, and associations get a **cryptographically verified `<fqdn>.fsmp` domain** (e.g. `company.it.fsmp`) displaying the emerald **`Verified Org (<fqdn>)`** anti-phishing badge on every message sent.
+---
 
-1. Deploy `server-node` in your **public DMZ** (`tcp/443` inbound via TLS reverse proxy → `127.0.0.1:7700`) using the exact VPS steps in Section 3 above. Corporate `fsmpd` bridges stay inside your **private Intranet** with **zero inbound firewall ports** opened into the LAN (outbound `tcp/443` HTTPS/WSS only — see full Mermaid topology in [docs/ENTERPRISE_GUIDE.md](ENTERPRISE_GUIDE.md)).
-2. Open **`https://fsmp.company.it/setup`**, paste `setup_token`, and click **YES — Organizational CDS-Relay**.
-3. Enter your official DNS domain (e.g. `company.it`). Your root key `K_domain` is generated **100% inside your browser RAM**; download `.fsmp-org` + the `5` `.fsmp-share` USB recovery files and store them offline / inside your Intranet.
-4. Publish the printed `_fsmp.company.it` DNS `TXT` record (`v=fsmp1; domain=company.it; mode=org; pk=...; sig=...`) at your DNS registrar (`/.well-known/fsmp-domain.json` is optional).
-5. Click **Verify DNS TXT Ownership & Lock Setup** (`anchorTier: "dns-verified"`, `/setup` permanently returns `404`), then open **`/org`** to issue collaborator invites (`.fsmp-invite`) and role mailboxes (`.fsmpid`).
-
-For a real-world end-to-end DNS `TXT` walkthrough, see [docs/LIVE_DNS_TEST_GUIDE.md](LIVE_DNS_TEST_GUIDE.md) and [server-node/deploy/DEPLOY_VPS.md](../server-node/deploy/DEPLOY_VPS.md).
+## Updating Binaries Later (Zero Data Loss)
+Always upload to a temporary name and atomically `mv` so Linux never raises `ETXTBSY`:
+```bash
+scp ~/.fsmp-deploy/bin/fsmp-directory USER@VPS_HOST:~/fsmp-v1/bin/fsmp-directory.new
+ssh -t USER@VPS_HOST 'mv -f ~/fsmp-v1/bin/fsmp-directory.new ~/fsmp-v1/bin/fsmp-directory && sudo systemctl restart fsmp-directory && sleep 2 && curl -fsS https://dir.YOUR_DOMAIN/v1/health && echo'
+```
+*(Never use `pkill` to restart — `systemd` treats `SIGTERM` as a clean exit with `Restart=on-failure`.)*

@@ -7,15 +7,24 @@ services:
     command: ["fsmp-directory"]
     environment:
       FSMP_BIND_ADDR: "0.0.0.0:8101"
-      FSMP_DOMAIN: "${FSMP_DOMAIN:-fsmpmail.me}"
-      FSMP_POLICY: "${FSMP_POLICY:-open_provider}"
       FSMP_DATA_DIR: "/data"
+      FSMP_DOMAIN_VAULT_PATH: "${FSMP_DOMAIN_VAULT_PATH:-/vaults/example.org.fsmp-vault}"
+      FSMP_VAULT_PASS: "${FSMP_VAULT_PASS:?set FSMP_VAULT_PASS}"
+      FSMP_ADMIN_TOKEN: "${FSMP_ADMIN_TOKEN:?set FSMP_ADMIN_TOKEN}"
+      FSMP_ADMIN_TOTP_SECRET: "${FSMP_ADMIN_TOTP_SECRET:-}"
+      FSMP_DIR_URL: "${FSMP_DIR_URL:-https://dir.example.org}"
+      FSMP_WITNESS_PKS: "${FSMP_WITNESS_PKS:-}"
+      FSMP_WITNESS_QUORUM: "${FSMP_WITNESS_QUORUM:-1}"
+      FSMP_WITNESS_URLS: "${FSMP_WITNESS_URLS:-https://w.example.org}"
+      RUST_LOG: "${RUST_LOG:-info}"
     volumes:
       - dir_data:/data
+      - ./vaults:/vaults:ro
     ports:
       - "127.0.0.1:8101:8101"
+    restart: unless-stopped
 
-  witness-1:
+  witness:
     image: fsmp-v1:0.11.0
     depends_on:
       - directory
@@ -23,23 +32,15 @@ services:
     environment:
       FSMP_BIND_ADDR: "0.0.0.0:8102"
       FSMP_DATA_DIR: "/data"
+      FSMP_WITNESS_SEED_HEX: "${FSMP_WITNESS_SEED_HEX:?set FSMP_WITNESS_SEED_HEX}"
+      FSMP_ADMIN_TOKEN: "${FSMP_ADMIN_TOKEN:?set FSMP_ADMIN_TOKEN}"
+      FSMP_ADMIN_TOTP_SECRET: "${FSMP_ADMIN_TOTP_SECRET:-}"
+      RUST_LOG: "${RUST_LOG:-info}"
     volumes:
-      - w1_data:/data
+      - witness_data:/data
     ports:
       - "127.0.0.1:8102:8102"
-
-  witness-2:
-    image: fsmp-v1:0.11.0
-    depends_on:
-      - directory
-    command: ["fsmp-witness"]
-    environment:
-      FSMP_BIND_ADDR: "0.0.0.0:8102"
-      FSMP_DATA_DIR: "/data"
-    volumes:
-      - w2_data:/data
-    ports:
-      - "127.0.0.1:8105:8102"
+    restart: unless-stopped
 
   dropbox:
     image: fsmp-v1:0.11.0
@@ -49,11 +50,19 @@ services:
     environment:
       FSMP_BIND_ADDR: "0.0.0.0:8103"
       FSMP_DATA_DIR: "/data"
+      FSMP_ADMIN_TOKEN: "${FSMP_ADMIN_TOKEN:?set FSMP_ADMIN_TOKEN}"
+      FSMP_ADMIN_TOTP_SECRET: "${FSMP_ADMIN_TOTP_SECRET:-}"
       FSMP_IP_HMAC_SECRET: "${FSMP_IP_HMAC_SECRET:-}"
+      FSMP_MIN_POW_M_KIB: "${FSMP_MIN_POW_M_KIB:-4096}"
+      FSMP_MIN_POW_T_COST: "${FSMP_MIN_POW_T_COST:-1}"
+      FSMP_MIN_POW_BITS: "${FSMP_MIN_POW_BITS:-6}"
+      FSMP_RATE_LIMIT_PER_MIN: "${FSMP_RATE_LIMIT_PER_MIN:-600}"
+      RUST_LOG: "${RUST_LOG:-info}"
     volumes:
       - dbx_data:/data
     ports:
       - "127.0.0.1:8103:8103"
+    restart: unless-stopped
 
   ohttp:
     image: fsmp-v1:0.11.0
@@ -62,12 +71,16 @@ services:
     command: ["fsmp-ohttp"]
     environment:
       FSMP_BIND_ADDR: "0.0.0.0:8104"
+      FSMP_ADMIN_TOKEN: "${FSMP_ADMIN_TOKEN:?set FSMP_ADMIN_TOKEN}"
+      FSMP_ADMIN_TOTP_SECRET: "${FSMP_ADMIN_TOTP_SECRET:-}"
+      FSMP_RATE_LIMIT_PER_MIN: "${FSMP_RATE_LIMIT_PER_MIN:-600}"
       FSMP_OHTTP_ALLOW_LOCAL: "${FSMP_OHTTP_ALLOW_LOCAL:-0}"
+      RUST_LOG: "${RUST_LOG:-info}"
     ports:
       - "127.0.0.1:8104:8104"
+    restart: unless-stopped
 
 volumes:
   dir_data:
-  w1_data:
-  w2_data:
+  witness_data:
   dbx_data:

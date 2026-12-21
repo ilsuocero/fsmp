@@ -315,7 +315,8 @@
       $("initOut").textContent = [
         `Domain: ${r.fqdn} (${r.policy})`,
         "Vault saved to: " + r.vault_path,
-        r.witness_env_path ? "Witness env: " + r.witness_env_path : "",
+        r.env_dir ? "Ready-to-edit .env files saved to: " + r.env_dir : "",
+        "NOTE: Replace /home/USER with your VPS home directory and <your-vault-passphrase> in directory.env before uploading.",
         "", "DNS A records:", ...r.dns_a_hosts.map((h) => "  " + h + " -> <YOUR_VPS_IP>"),
         "", "DNS TXT (" + r.txt_name + "):", r.txt_value,
         "", "Split <= 255-byte version:", r.txt_split_255,

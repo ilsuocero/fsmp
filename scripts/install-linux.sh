@@ -9,12 +9,14 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${HOME}/.local"
 BUILD_MAIL=0
 BUILD_ADMIN=0
+BUILD_SERVER=0
 USE_DOCKER=0
 
 while (( $# > 0 )); do
   case "$1" in
     --mail)   BUILD_MAIL=1 ;;
     --admin)  BUILD_ADMIN=1 ;;
+    --server) BUILD_SERVER=1 ;;
     --all)    BUILD_MAIL=1; BUILD_ADMIN=1 ;;
     --docker) USE_DOCKER=1 ;;
     --prefix)
@@ -29,6 +31,7 @@ Options:
   --all           Build and install both FSMP Mail and FSMP Domain Admin (default)
   --mail          Build and install only FSMP Mail (fsmp-bridge)
   --admin         Build and install only FSMP Domain Admin (fsmp-admin)
+  --server        Build and install the 4 VPS daemons (directory, witness, dropbox, ohttp)
   --prefix DIR    Install prefix (default: $HOME/.local)
   --docker        Compile inside rust:1-bookworm container instead of host cargo
   -h, --help      Show this help
@@ -43,7 +46,7 @@ EOF
   shift
 done
 
-if (( BUILD_MAIL == 0 && BUILD_ADMIN == 0 )); then
+if (( BUILD_MAIL == 0 && BUILD_ADMIN == 0 && BUILD_SERVER == 0 )); then
   BUILD_MAIL=1
   BUILD_ADMIN=1
 fi
@@ -52,6 +55,10 @@ PKGS=()
 BINS=()
 if (( BUILD_MAIL == 1 )); then PKGS+=(-p fsmp-bridge); BINS+=(fsmp-bridge); fi
 if (( BUILD_ADMIN == 1 )); then PKGS+=(-p fsmp-admin); BINS+=(fsmp-admin); fi
+if (( BUILD_SERVER == 1 )); then
+  PKGS+=(-p fsmp-directory -p fsmp-witness -p fsmp-dropbox -p fsmp-ohttp)
+  BINS+=(fsmp-directory fsmp-witness fsmp-dropbox fsmp-ohttp)
+fi
 
 if (( USE_DOCKER == 0 )) && command -v cargo >/dev/null 2>&1; then
   echo "=== Compiling with host cargo (${BINS[*]}) ==="
@@ -114,7 +121,7 @@ if (( BUILD_ADMIN == 1 )); then
   cat > "${PREFIX}/share/applications/fsmp-admin.desktop" <<EOF
 [Desktop Entry]
 Name=FSMP Domain Admin
-Comment=Isolated Organization Admin Console (org_only + TOTP 2FA)
+Comment=Isolated Domain Admin & Zero-PII Public Node Ops Console
 Exec=${PREFIX}/bin/fsmp-admin ui --open-browser
 Icon=fsmp-admin
 Terminal=false
@@ -122,6 +129,13 @@ Type=Application
 Categories=System;Security;Network;
 EOF
   echo "Installed FSMP Domain Admin -> ${PREFIX}/bin/fsmp-admin"
+fi
+
+if (( BUILD_SERVER == 1 )); then
+  for sb in fsmp-directory fsmp-witness fsmp-dropbox fsmp-ohttp; do
+    install -m 0755 "${BIN_SRC}/${sb}" "${PREFIX}/bin/${sb}"
+  done
+  echo "Installed FSMP Server daemons -> ${PREFIX}/bin/{fsmp-directory,fsmp-witness,fsmp-dropbox,fsmp-ohttp}"
 fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -135,4 +149,7 @@ if (( BUILD_MAIL == 1 )); then
 fi
 if (( BUILD_ADMIN == 1 )); then
   echo "  Launch FSMP Domain Admin: fsmp-admin ui --open-browser"
+fi
+if (( BUILD_SERVER == 1 )); then
+  echo "  Follow docs/INSTALL.md to configure systemd, .env files, DNS records, and Nginx/Apache TLS."
 fi
