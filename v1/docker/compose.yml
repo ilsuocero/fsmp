@@ -1,6 +1,6 @@
 services:
   directory:
-    image: fsmp-v1:0.10.0
+    image: fsmp-v1:0.11.0
     build:
       context: ..
       dockerfile: docker/Dockerfile
@@ -16,7 +16,7 @@ services:
       - "127.0.0.1:8101:8101"
 
   witness-1:
-    image: fsmp-v1:0.10.0
+    image: fsmp-v1:0.11.0
     depends_on:
       - directory
     command: ["fsmp-witness"]
@@ -29,7 +29,7 @@ services:
       - "127.0.0.1:8102:8102"
 
   witness-2:
-    image: fsmp-v1:0.10.0
+    image: fsmp-v1:0.11.0
     depends_on:
       - directory
     command: ["fsmp-witness"]
@@ -42,7 +42,7 @@ services:
       - "127.0.0.1:8105:8102"
 
   dropbox:
-    image: fsmp-v1:0.10.0
+    image: fsmp-v1:0.11.0
     depends_on:
       - directory
     command: ["fsmp-dropbox"]
@@ -56,7 +56,7 @@ services:
       - "127.0.0.1:8103:8103"
 
   ohttp:
-    image: fsmp-v1:0.10.0
+    image: fsmp-v1:0.11.0
     depends_on:
       - directory
     command: ["fsmp-ohttp"]

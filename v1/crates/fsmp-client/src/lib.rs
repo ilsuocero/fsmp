@@ -1,4 +1,4 @@
-//! High-level Free Sovereign Mail Protocol (FSMP 0.10.0) Rust Client SDK.
+//! High-level Free Sovereign Mail Protocol (FSMP 0.11.0) Rust Client SDK.
 //!
 //! Reusable across desktop apps, mobile clients (Android/iOS), native mail plugins,
 //! and the C-ABI / UniFFI library (`fsmp-ffi`). Contains ZERO HTTP UI or CLI code.

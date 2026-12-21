@@ -1,4 +1,4 @@
-// FSMP Domain Admin 0.10.0 — 2-tab console for org_only & blind open_provider nodes.
+// FSMP Domain Admin 0.11.0 — 2-tab console for org_only & blind open_provider nodes.
 // ZERO cryptography in JavaScript.
 (function () {
   let token = "";

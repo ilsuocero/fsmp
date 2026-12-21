@@ -1,4 +1,4 @@
-// FSMP Domain Admin 0.10.0 — Zero-PII Node Ops, Telemetry, GC & Live Tuning helper.
+// FSMP Domain Admin 0.11.0 — Zero-PII Node Ops, Telemetry, GC & Live Tuning helper.
 // ZERO cryptography in JavaScript.
 window.FsmpOps = (function () {
   const $ = (id) => document.getElementById(id);
@@ -111,7 +111,7 @@ window.FsmpOps = (function () {
           const t = l.ts_s ? new Date(l.ts_s * 1000).toLocaleTimeString() : "--:--";
           return `<div class="log-line ${cls}">[${esc(t)}] <strong>${esc(l.svc)}</strong> ${esc(l.level.toUpperCase())}: ${esc(l.event)}</div>`;
         }).join("")
-      : `<p class="muted">No sanitized events returned yet (upgrade VPS binaries to 0.10.0+ for live Ops telemetry &amp; logs).</p>`;
+      : `<p class="muted">No sanitized events returned yet (upgrade VPS binaries to 0.11.0+ for live Ops telemetry &amp; logs).</p>`;
   }
 
   return { renderOps, setStatus, fmtBytes };

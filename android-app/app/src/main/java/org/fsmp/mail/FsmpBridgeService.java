@@ -373,7 +373,7 @@ public class FsmpBridgeService extends Service {
                 env.remove("FSMP_ADMIN_TOKEN");
             }
 
-            appendLog("[bridge] Starting native ARM64 fsmp-bridge 0.10.0");
+            appendLog("[bridge] Starting native ARM64 fsmp-bridge 0.11.0");
             final Process p = pb.start();
             daemonProcess = p;
 

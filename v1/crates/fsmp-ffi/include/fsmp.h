@@ -1,5 +1,5 @@
 /*
- * FSMP 0.10.0 — Standard C99/C++11 ABI header for libfsmp.so / libfsmp.a / fsmp.dll.
+ * FSMP 0.11.0 — Standard C99/C++11 ABI header for libfsmp.so / libfsmp.a / fsmp.dll.
  *
  * Every char* returned by an fsmp_* function is heap-allocated UTF-8 JSON
  * ({"ok":true,...} or {"ok":false,"error":"..."}) and MUST be freed with

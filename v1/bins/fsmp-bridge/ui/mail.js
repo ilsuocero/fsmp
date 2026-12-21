@@ -1,4 +1,4 @@
-// FSMP Mail 0.10.0 — Unified Mail List, Folder Navigation, Search & Split-Pane Reader.
+// FSMP Mail 0.11.0 — Unified Mail List, Folder Navigation, Search & Split-Pane Reader.
 (function () {
   const App = window.FsmpApp;
   if (!App) return;

@@ -1,4 +1,4 @@
-# FSMP 0.10.0 — SDK, C-ABI Library & Thunderbird Integration Guide
+# FSMP 0.11.0 — SDK, C-ABI Library & Thunderbird Integration Guide
 
 FSMP exposes three standard integration paths for mail clients, desktop/mobile apps, and third-party contributors.
 

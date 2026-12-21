@@ -1,4 +1,4 @@
-//! Standard C-ABI (`cdylib` / `staticlib`) bindings for the FSMP 0.10.0 Protocol SDK.
+//! Standard C-ABI (`cdylib` / `staticlib`) bindings for the FSMP 0.11.0 Protocol SDK.
 //!
 //! Every exported function returns heap-allocated UTF-8 JSON strings (`{"ok":true,...}`
 //! or `{"ok":false,"error":"..."}`) that callers MUST release with `fsmp_string_free`.

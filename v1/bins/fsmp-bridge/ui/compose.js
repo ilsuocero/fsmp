@@ -1,4 +1,4 @@
-// FSMP Mail 0.10.0 — Collapsible Compose, Outbox Queuing, Reply/Forward & 25 MiB Attachments.
+// FSMP Mail 0.11.0 — Collapsible Compose, Outbox Queuing, Reply/Forward & 25 MiB Attachments.
 // ZERO cryptography in JavaScript: files are staged as raw bytes and encrypted in Rust.
 (function () {
   const App = window.FsmpApp;

@@ -3,7 +3,7 @@ name = "fsmp-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Standard C-ABI / UniFFI linkable library (libfsmp.so / libfsmp.a) for FSMP 0.10.0"
+description = "Standard C-ABI / UniFFI linkable library (libfsmp.so / libfsmp.a) for FSMP 0.11.0"
 
 [lib]
 name = "fsmp"
