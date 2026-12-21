@@ -139,16 +139,37 @@ pub async fn spawn_directory_with_totp(
             DirectoryDb::open_in_memory(fqdn).expect("dir db"),
         )),
         witness_notify: Arc::new(tokio::sync::Notify::new()),
+        started_at_s: now_s(),
+        data_dir: None,
+        db_path: None,
+        ops_log: fsmp_transport::OpsLogRing::new(),
     };
     let url = spawn_router(fsmp_directory::build_router(state)).await;
     (url, kp, admin)
 }
 
 pub async fn spawn_witness() -> (String, Ed25519Keypair) {
+    spawn_witness_with_admin("test-admin-token-0123456789", None).await
+}
+
+pub async fn spawn_witness_with_admin(
+    admin_token: &str,
+    totp_secret: Option<String>,
+) -> (String, Ed25519Keypair) {
     let kp = Ed25519Keypair::generate();
     let state = WitnessServiceState {
         kp: kp.clone(),
         db: Arc::new(Mutex::new(WitnessDb::open_in_memory().expect("wit db"))),
+        ops_auth: fsmp_transport::OpsAuth::new(
+            admin_token.to_string(),
+            totp_secret.map(zeroize::Zeroizing::new),
+        ),
+        started_at_s: now_s(),
+        data_dir: None,
+        db_path: None,
+        ops_log: fsmp_transport::OpsLogRing::new(),
+        cosigs_issued: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        equivocations_detected: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
     let url = spawn_router(fsmp_witness::build_router(state)).await;
     (url, kp)
@@ -159,6 +180,16 @@ pub async fn spawn_dropbox(
     pass_cap: usize,
     pow_cap: usize,
     archive_gw: Option<ArchiveGatewayConfig>,
+) -> (String, String) {
+    spawn_dropbox_with_totp(pass_issuer_pk, pass_cap, pow_cap, archive_gw, None).await
+}
+
+pub async fn spawn_dropbox_with_totp(
+    pass_issuer_pk: fsmp_crypto::Ed25519PublicKey,
+    pass_cap: usize,
+    pow_cap: usize,
+    archive_gw: Option<ArchiveGatewayConfig>,
+    totp_secret: Option<String>,
 ) -> (String, String) {
     let admin = "dropbox-admin-token-0123456789".to_string();
     let state = DropboxState {
@@ -175,12 +206,36 @@ pub async fn spawn_dropbox(
         },
         db: Arc::new(Mutex::new(DropboxDb::open_in_memory().expect("dbx db"))),
         limiter: Arc::new(IpRateLimiter::new([7u8; 32], Duration::from_secs(60), 500)),
+        live_pow: Arc::new(Mutex::new(fsmp_dropbox::LivePow {
+            m_cost_kib: 1024,
+            t_cost: 1,
+            difficulty_bits: 4,
+        })),
+        ops_auth: fsmp_transport::OpsAuth::new(
+            admin.clone(),
+            totp_secret.map(zeroize::Zeroizing::new),
+        ),
+        started_at_s: now_s(),
+        data_dir: None,
+        db_path: None,
+        ops_log: fsmp_transport::OpsLogRing::new(),
+        frames_deposited: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        blobs_uploaded: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        last_gc_purged: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
     let url = spawn_router(fsmp_dropbox::build_router(state)).await;
     (url, admin)
 }
 
 pub async fn spawn_ohttp_with_limit(max_per_min: u32) -> (String, fsmp_crypto::OhttpConfig) {
+    spawn_ohttp_with_admin(max_per_min, "test-admin-token-0123456789", None).await
+}
+
+pub async fn spawn_ohttp_with_admin(
+    max_per_min: u32,
+    admin_token: &str,
+    totp_secret: Option<String>,
+) -> (String, fsmp_crypto::OhttpConfig) {
     let kp = OhttpKeypair::generate(1).expect("ohttp kp");
     let cfg = kp.config();
     let state = OhttpState {
@@ -192,6 +247,14 @@ pub async fn spawn_ohttp_with_limit(max_per_min: u32) -> (String, fsmp_crypto::O
             Duration::from_secs(60),
             max_per_min,
         )),
+        ops_auth: fsmp_transport::OpsAuth::new(
+            admin_token.to_string(),
+            totp_secret.map(zeroize::Zeroizing::new),
+        ),
+        started_at_s: now_s(),
+        ops_log: fsmp_transport::OpsLogRing::new(),
+        relayed_ok: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        upstream_errors: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
     let url = spawn_router(fsmp_ohttp::build_router(state)).await;
     (url, cfg)

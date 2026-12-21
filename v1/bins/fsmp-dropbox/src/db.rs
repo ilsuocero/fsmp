@@ -372,4 +372,53 @@ impl DropboxDb {
         )?;
         Ok((frames, blobs, passes))
     }
+
+    /// Returns aggregate zero-PII storage counters (never exposes mailbox IDs).
+    pub fn stats(&self, now_s: u64) -> Result<DropboxDbStats, DropboxDbError> {
+        let pending_frames: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM frames WHERE expires_at_s > ?1",
+            params![now_s as i64],
+            |r| r.get(0),
+        )?;
+        let expired_frames: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM frames WHERE expires_at_s <= ?1",
+            params![now_s as i64],
+            |r| r.get(0),
+        )?;
+        let (blob_count, blob_bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) FROM blobs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let otk_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM otks", [], |r| r.get(0))?;
+        let archive_records: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM archive_worm", [], |r| r.get(0))?;
+        Ok(DropboxDbStats {
+            pending_frames: pending_frames as u64,
+            expired_frames: expired_frames as u64,
+            blob_count: blob_count as u64,
+            blob_bytes: blob_bytes as u64,
+            otk_count: otk_count as u64,
+            archive_records: archive_records as u64,
+        })
+    }
+
+    pub fn vacuum(&self) -> Result<(), DropboxDbError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DropboxDbStats {
+    pub pending_frames: u64,
+    pub expired_frames: u64,
+    pub blob_count: u64,
+    pub blob_bytes: u64,
+    pub otk_count: u64,
+    pub archive_records: u64,
 }

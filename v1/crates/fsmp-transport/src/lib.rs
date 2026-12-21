@@ -3,6 +3,7 @@
 
 pub mod mixnet_stub;
 pub mod ohttp_client;
+pub mod ops;
 pub mod rate_limit;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -13,6 +14,9 @@ use thiserror::Error;
 
 pub use mixnet_stub::{SphinxMixnetConfig, SphinxMixnetTransport};
 pub use ohttp_client::OhttpTransport;
+pub use ops::{
+    collect_system_metrics, unix_now_s, OpsAuth, OpsLogEntry, OpsLogRing, SystemMetrics,
+};
 pub use rate_limit::IpRateLimiter;
 
 #[derive(Debug, Error)]

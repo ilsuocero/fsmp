@@ -59,14 +59,9 @@ pub async fn deposit_frame(
             let mut challenge = Vec::with_capacity(32 + 32);
             challenge.extend_from_slice(&mailbox_id);
             challenge.extend_from_slice(blake3::hash(&frame).as_bytes());
-            verify_pow(
-                &challenge,
-                proof,
-                st.config.min_pow_m_kib,
-                st.config.min_pow_t_cost,
-                st.config.min_pow_bits,
-            )
-            .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "invalid argon2id pow"))?;
+            let (pow_m, pow_t, pow_b) = st.current_pow();
+            verify_pow(&challenge, proof, pow_m, pow_t, pow_b)
+                .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "invalid argon2id pow"))?;
             (QuotaLane::Pow, st.config.pow_lane_cap_per_mailbox)
         }
         _ => {
@@ -135,6 +130,8 @@ pub async fn deposit_frame(
             other => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &other.to_string()),
         })?;
 
+    st.frames_deposited
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(Json(serde_json::json!({
         "ok": true,
         "frame_hash_hex": hex::encode(frame_hash),
@@ -177,6 +174,8 @@ pub async fn upload_blob(
         st.config.max_blobs_total,
     )
     .map_err(|_| err_resp(StatusCode::INSUFFICIENT_STORAGE, "blob storage full"))?;
+    st.blobs_uploaded
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 

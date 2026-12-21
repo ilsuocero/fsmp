@@ -31,7 +31,7 @@ pub(crate) fn require_auth(
     }
 }
 
-fn find_org(
+pub(crate) fn find_org(
     rt: &AdminRuntime,
     fqdn: &str,
 ) -> Result<ManagedOrg, (StatusCode, Json<serde_json::Value>)> {
@@ -44,10 +44,10 @@ fn find_org(
         .iter()
         .find(|o| o.fqdn == target)
         .cloned()
-        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "organization domain not connected"))
+        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "managed domain not connected"))
 }
 
-fn ssrf_for(rt: &AdminRuntime) -> SsrfPolicy {
+pub(crate) fn ssrf_for(rt: &AdminRuntime) -> SsrfPolicy {
     if rt.allow_local {
         SsrfPolicy::for_local_tests()
     } else {
@@ -55,12 +55,25 @@ fn ssrf_for(rt: &AdminRuntime) -> SsrfPolicy {
     }
 }
 
-fn apply_totp(req: reqwest::RequestBuilder, code: Option<&str>) -> reqwest::RequestBuilder {
+pub(crate) fn apply_totp(
+    req: reqwest::RequestBuilder,
+    code: Option<&str>,
+) -> reqwest::RequestBuilder {
     if let Some(c) = code.map(str::trim).filter(|s| !s.is_empty()) {
         req.header("x-fsmp-totp", c)
     } else {
         req
     }
+}
+
+fn require_org_only(org: &ManagedOrg) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if org.policy == "open_provider" {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "open_provider nodes are user-sovereign: user management is disabled by protocol",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn health() -> Json<serde_json::Value> {
@@ -87,6 +100,8 @@ pub async fn list_orgs(
                 "dir_url": o.dir_url,
                 "dbx_url": o.dbx_url,
                 "ohttp_url": o.ohttp_url,
+                "witness_url": o.witness_url,
+                "policy": o.policy,
                 "totp_required": o.totp_required,
             })
         })
@@ -100,7 +115,10 @@ pub struct ConnectOrgReq {
     pub dir_url: Option<String>,
     pub dbx_url: Option<String>,
     pub ohttp_url: Option<String>,
+    pub witness_url: Option<String>,
     pub admin_token: String,
+    pub dropbox_admin_token: Option<String>,
+    pub totp_code: Option<String>,
 }
 
 pub async fn connect_org(
@@ -134,6 +152,12 @@ pub async fn connect_org(
         .unwrap_or_else(|| format!("https://ohttp.{fqdn}"))
         .trim_end_matches('/')
         .to_string();
+    let witness_url = req
+        .witness_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("https://w.{fqdn}"))
+        .trim_end_matches('/')
+        .to_string();
     let ssrf = ssrf_for(&rt);
     ssrf.validate_url(&dir_url)
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
@@ -159,19 +183,49 @@ pub async fn connect_org(
         .json()
         .await
         .map_err(|e| err_json(StatusCode::BAD_GATEWAY, &e.to_string()))?;
-    if h["policy"].as_str() == Some("open_provider") {
-        return Err(err_json(
-            StatusCode::BAD_REQUEST,
-            "open_provider nodes are user-sovereign and cannot be managed as an organization",
-        ));
-    }
+    let policy = match h["policy"].as_str() {
+        Some("open_provider") => "open_provider".to_string(),
+        _ => "org_only".to_string(),
+    };
     let totp_required = h["totp_required"].as_bool().unwrap_or(false);
+
+    // Probe /v1/ops/metrics to verify token immediately when TOTP isn't required.
+    let probe = apply_totp(
+        client
+            .get(format!("{dir_url}/v1/ops/metrics"))
+            .bearer_auth(req.admin_token.trim()),
+        req.totp_code.as_deref(),
+    )
+    .send()
+    .await;
+    let ops_metrics_supported = match probe {
+        Ok(r) if r.status().is_success() => true,
+        Ok(r) if r.status() == StatusCode::UNAUTHORIZED => {
+            if !totp_required {
+                return Err(err_json(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid FSMP_ADMIN_TOKEN rejected by server",
+                ));
+            }
+            true
+        }
+        Ok(r) if r.status() == StatusCode::NOT_FOUND => false,
+        _ => false,
+    };
+
+    let dbx_tok = req
+        .dropbox_admin_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let org = ManagedOrg {
         fqdn: fqdn.clone(),
         dir_url,
         dbx_url,
         ohttp_url,
+        witness_url,
         admin_token: req.admin_token.trim().to_string(),
+        dropbox_admin_token: dbx_tok,
+        policy: policy.clone(),
         totp_required,
     };
     let mut g = rt
@@ -185,7 +239,9 @@ pub async fn connect_org(
     Ok(Json(serde_json::json!({
         "ok": true,
         "fqdn": fqdn,
-        "totp_required": totp_required
+        "policy": policy,
+        "totp_required": totp_required,
+        "ops_metrics_supported": ops_metrics_supported,
     })))
 }
 
@@ -221,11 +277,16 @@ pub async fn admin_health(
     let org = find_org(&rt, &req.fqdn)?;
     let client = build_http_client(10)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let witness_url = if org.witness_url.is_empty() {
+        format!("https://w.{}", org.fqdn)
+    } else {
+        org.witness_url.clone()
+    };
     let checks = [
         ("directory", format!("{}/v1/health", org.dir_url)),
         ("dropbox", format!("{}/v1/health", org.dbx_url)),
         ("ohttp", format!("{}/v1/health", org.ohttp_url)),
-        ("witness", format!("https://w.{}/v1/health", org.fqdn)),
+        ("witness", format!("{witness_url}/v1/health")),
     ];
     let mut services = serde_json::Map::new();
     let mut dir_info = serde_json::Value::Null;
@@ -274,6 +335,7 @@ pub async fn admin_create_invite(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     require_auth(&headers, &rt.session_token)?;
     let org = find_org(&rt, &req.fqdn)?;
+    require_org_only(&org)?;
     let client = build_http_client(15)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     let rb = client
@@ -313,6 +375,7 @@ pub async fn admin_list_invites(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     require_auth(&headers, &rt.session_token)?;
     let org = find_org(&rt, &req.fqdn)?;
+    require_org_only(&org)?;
     let client = build_http_client(15)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     let rb = client
@@ -348,6 +411,7 @@ pub async fn admin_revoke_user(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     require_auth(&headers, &rt.session_token)?;
     let org = find_org(&rt, &req.fqdn)?;
+    require_org_only(&org)?;
     let client = build_http_client(15)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     let rb = client

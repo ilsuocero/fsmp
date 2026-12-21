@@ -9,6 +9,7 @@ axum.workspace = true
 ciborium.workspace = true
 fsmp-crypto = { path = "../../crates/fsmp-crypto" }
 fsmp-kt = { path = "../../crates/fsmp-kt" }
+fsmp-transport = { path = "../../crates/fsmp-transport" }
 hex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -17,3 +18,4 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize.workspace = true

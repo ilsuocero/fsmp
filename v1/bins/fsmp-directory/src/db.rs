@@ -302,4 +302,20 @@ impl DirectoryDb {
         out.sort_by(|a, b| a.address.cmp(&b.address));
         Ok(out)
     }
+
+    /// Returns aggregate zero-PII counters: `(kt_tree_size, latest_cosig_count, active_invites)`.
+    pub fn ops_counts(&self, now_s: u64) -> Result<(u64, u64, u64), DirDbError> {
+        let tree_size = self.kt_log.len();
+        let cosigs: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM cosignatures WHERE tree_size = ?1",
+            params![tree_size as i64],
+            |r| r.get(0),
+        )?;
+        let active_invites: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM invites WHERE used_at_s IS NULL AND expires_at_s > ?1",
+            params![now_s as i64],
+            |r| r.get(0),
+        )?;
+        Ok((tree_size, cosigs as u64, active_invites as u64))
+    }
 }

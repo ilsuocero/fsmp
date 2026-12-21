@@ -121,7 +121,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
 
-    let db = DirectoryDb::open(&data_dir.join("directory.sqlite"), &fqdn)?;
+    let db_path = data_dir.join("directory.sqlite");
+    let db = DirectoryDb::open(&db_path, &fqdn)?;
+    let ops_log = fsmp_transport::OpsLogRing::new();
+    let policy_str = match policy {
+        DomainPolicy::OrgOnly => "org_only",
+        DomainPolicy::OpenProvider => "open_provider",
+    };
+    ops_log.push(
+        "info",
+        format!("fsmp-directory started (policy={policy_str})"),
+    );
     let state = DirectoryState {
         fqdn: fqdn.clone(),
         domain_kp,
@@ -131,6 +141,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         used_totp_steps: Arc::new(Mutex::new(std::collections::HashSet::new())),
         db: Arc::new(Mutex::new(db)),
         witness_notify: Arc::new(tokio::sync::Notify::new()),
+        started_at_s: now_s,
+        data_dir: Some(data_dir),
+        db_path: Some(db_path),
+        ops_log,
     };
 
     let allow_local = std::env::var("FSMP_ALLOW_LOCAL_WITNESS").as_deref() == Ok("1");

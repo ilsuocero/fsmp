@@ -9,6 +9,7 @@ pub mod handlers_kt;
 pub mod handlers_users;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -17,6 +18,7 @@ use axum::{
 };
 use fsmp_crypto::Ed25519Keypair;
 use fsmp_identity::DomainManifest;
+use fsmp_transport::OpsLogRing;
 use zeroize::Zeroizing;
 
 use crate::db::DirectoryDb;
@@ -31,12 +33,17 @@ pub struct DirectoryState {
     pub used_totp_steps: Arc<Mutex<HashSet<(u64, String)>>>,
     pub db: Arc<Mutex<DirectoryDb>>,
     pub witness_notify: Arc<tokio::sync::Notify>,
+    pub started_at_s: u64,
+    pub data_dir: Option<PathBuf>,
+    pub db_path: Option<PathBuf>,
+    pub ops_log: OpsLogRing,
 }
 
 pub fn build_router(state: DirectoryState) -> Router {
     Router::new()
         .route("/v1/health", get(handlers_kt::health))
         .route("/v1/manifest", get(handlers_kt::get_manifest))
+        .route("/v1/ops/metrics", get(handlers_kt::ops_metrics))
         .route("/v1/lookup", post(handlers_users::lookup))
         .route("/v1/register", post(handlers_users::register_user))
         .route(

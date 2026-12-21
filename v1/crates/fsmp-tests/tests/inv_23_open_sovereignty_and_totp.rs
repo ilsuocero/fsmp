@@ -224,7 +224,8 @@ async fn inv_23_open_provider_blind_sovereignty_and_org_totp_separation() {
         404
     );
 
-    // 4. Standalone FSMP Domain Admin MUST reject open_provider and accept org_only.
+    // 4. Standalone FSMP Domain Admin accepts open_provider in Ops-Only mode (200),
+    //    but MUST reject all user-management routes on open_provider with 403 Forbidden.
     let adm_dir = temp_dir("admin");
     let adm_tok = hex::encode(random_bytes::<16>());
     let adm_rt = AdminRuntime::load_or_init(
@@ -235,7 +236,7 @@ async fn inv_23_open_provider_blind_sovereignty_and_org_totp_separation() {
     )
     .unwrap();
     let adm_ui = spawn_router(build_admin_router(adm_rt)).await;
-    let reject_open = client
+    let accept_open = client
         .post(format!("{adm_ui}/api/orgs/connect"))
         .bearer_auth(&adm_tok)
         .json(&serde_json::json!({
@@ -246,7 +247,58 @@ async fn inv_23_open_provider_blind_sovereignty_and_org_totp_separation() {
         .send()
         .await
         .unwrap();
-    assert_eq!(reject_open.status(), 400);
+    assert_eq!(accept_open.status(), 200);
+    let open_conn: serde_json::Value = accept_open.json().await.unwrap();
+    assert_eq!(open_conn["policy"], "open_provider");
+
+    // User-management routes on fsmp-admin MUST be blocked with 403 for open_provider
+    assert_eq!(
+        client
+            .post(format!("{adm_ui}/api/invites/list"))
+            .bearer_auth(&adm_tok)
+            .json(&serde_json::json!({ "fqdn": open_fqdn }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .post(format!("{adm_ui}/api/invites/create"))
+            .bearer_auth(&adm_tok)
+            .json(&serde_json::json!({ "fqdn": open_fqdn, "address": addr }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .post(format!("{adm_ui}/api/users/revoke"))
+            .bearer_auth(&adm_tok)
+            .json(&serde_json::json!({ "fqdn": open_fqdn, "address": addr }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Invalid admin token when TOTP is not enabled MUST be rejected with 401
+    let bad_tok = client
+        .post(format!("{adm_ui}/api/orgs/connect"))
+        .bearer_auth(&adm_tok)
+        .json(&serde_json::json!({
+            "fqdn": open_fqdn,
+            "dir_url": open_url,
+            "admin_token": "wrong-token"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), 401);
 
     let accept_org = client
         .post(format!("{adm_ui}/api/orgs/connect"))
@@ -262,6 +314,7 @@ async fn inv_23_open_provider_blind_sovereignty_and_org_totp_separation() {
     assert_eq!(accept_org.status(), 200);
     let org_json: serde_json::Value = accept_org.json().await.unwrap();
     assert_eq!(org_json["totp_required"], true);
+    assert_eq!(org_json["policy"], "org_only");
 
     let _ = std::fs::remove_dir_all(mail_dir);
     let _ = std::fs::remove_dir_all(adm_dir);

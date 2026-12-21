@@ -43,6 +43,10 @@ async fn directory_auto_syncs_two_witnesses_across_tree_growth() {
             DirectoryDb::open_in_memory(fqdn).expect("dir db"),
         )),
         witness_notify: Arc::new(tokio::sync::Notify::new()),
+        started_at_s: now_s(),
+        data_dir: None,
+        db_path: None,
+        ops_log: fsmp_transport::OpsLogRing::new(),
     };
     fsmp_directory::cosigner::spawn_witness_cosigner(state.clone(), vec![w1_url, w2_url]);
     let dir_url = spawn_router(fsmp_directory::build_router(state)).await;

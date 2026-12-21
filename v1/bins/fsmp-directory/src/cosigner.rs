@@ -190,6 +190,8 @@ pub fn spawn_witness_cosigner(st: DirectoryState, witness_urls: Vec<String>) {
             let n = sync_witnesses_once(&st, &witness_urls, &client).await;
             if n > 0 {
                 tracing::info!(domain = %st.fqdn, stored = n, "synced witness cosignatures");
+                st.ops_log
+                    .push("info", format!("synced {n} witness cosignature(s)"));
             }
             tokio::select! {
                 _ = st.witness_notify.notified() => {},

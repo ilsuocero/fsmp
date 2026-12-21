@@ -118,15 +118,11 @@ pub async fn admin_init_domain(
     )
     .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     let admin_token = hex::encode(fsmp_crypto::random_bytes::<32>());
-    let (totp_secret, totp_uri, totp_qr_svg, totp_env) = if policy == DomainPolicy::OrgOnly {
-        let sec = generate_totp_secret_b32();
-        let uri = build_totp_otpauth_uri("FSMP Domain Admin", &fqdn, &sec);
-        let qr = render_qr_svg(&uri).ok();
-        let line = format!("FSMP_ADMIN_TOTP_SECRET={}\n", sec.as_str());
-        (Some(sec.to_string()), Some(uri), qr, line)
-    } else {
-        (None, None, None, String::new())
-    };
+    let sec = generate_totp_secret_b32();
+    let uri = build_totp_otpauth_uri("FSMP Domain Admin", &fqdn, &sec);
+    let totp_qr_svg = render_qr_svg(&uri).ok();
+    let totp_env = format!("FSMP_ADMIN_TOTP_SECRET={}\n", sec.as_str());
+    let (totp_secret, totp_uri) = (Some(sec.to_string()), Some(uri));
     let split_txt = if txt.len() <= 255 {
         txt.clone()
     } else if let Some(idx) = txt.find("w=") {
@@ -138,9 +134,19 @@ pub async fn admin_init_domain(
         "FSMP_BIND_ADDR=127.0.0.1:8101\nFSMP_DATA_DIR=/home/USER/fsmp-v1/data/directory\nFSMP_DOMAIN_VAULT_PATH=/home/USER/fsmp-v1/vaults/{fqdn}.fsmp-vault\nFSMP_VAULT_PASS=<your-vault-passphrase>\nFSMP_ADMIN_TOKEN={admin_token}\n{totp_env}FSMP_DIR_URL={dir_url}\nFSMP_WITNESS_PKS={}\nFSMP_WITNESS_QUORUM={quorum}\nFSMP_WITNESS_URLS=https://w.{fqdn}\nRUST_LOG=info\n",
         witnesses.join(",")
     );
+    let dbx_env = format!(
+        "FSMP_BIND_ADDR=127.0.0.1:8103\nFSMP_DATA_DIR=/home/USER/fsmp-v1/data/dropbox\nFSMP_ADMIN_TOKEN={admin_token}\n{totp_env}FSMP_MIN_POW_M_KIB=4096\nFSMP_MIN_POW_T_COST=1\nFSMP_MIN_POW_BITS=6\nFSMP_RATE_LIMIT_PER_MIN=600\nRUST_LOG=info\n"
+    );
+    let ohttp_env = format!(
+        "FSMP_BIND_ADDR=127.0.0.1:8104\nFSMP_ADMIN_TOKEN={admin_token}\n{totp_env}FSMP_RATE_LIMIT_PER_MIN=600\nRUST_LOG=info\n"
+    );
+    let wit_env = format!(
+        "FSMP_BIND_ADDR=127.0.0.1:8102\nFSMP_DATA_DIR=/home/USER/fsmp-v1/data/witness\nFSMP_ADMIN_TOKEN={admin_token}\n{totp_env}RUST_LOG=info\n"
+    );
     Ok(Json(serde_json::json!({
         "ok": true,
         "fqdn": fqdn,
+        "policy": if policy == DomainPolicy::OpenProvider { "open_provider" } else { "org_only" },
         "vault_path": vault_path.display().to_string(),
         "witness_env_path": generated_witness_env,
         "dns_a_hosts": [format!("dir.{fqdn}"), format!("dbx.{fqdn}"), format!("ohttp.{fqdn}"), format!("w.{fqdn}")],
@@ -152,5 +158,8 @@ pub async fn admin_init_domain(
         "totp_uri": totp_uri,
         "totp_qr_svg": totp_qr_svg,
         "directory_env_snippet": dir_env,
+        "dropbox_env_snippet": dbx_env,
+        "ohttp_env_snippet": ohttp_env,
+        "witness_env_snippet": wit_env,
     })))
 }

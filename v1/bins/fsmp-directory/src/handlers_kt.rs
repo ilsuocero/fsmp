@@ -9,6 +9,7 @@ use axum::{
 };
 use fsmp_identity::DomainPolicy;
 use fsmp_kt::{SignedTreeHead, WitnessCosignature};
+use fsmp_transport::collect_system_metrics;
 use serde::Deserialize;
 
 use crate::DirectoryState;
@@ -34,6 +35,10 @@ pub(crate) fn check_admin_auth(
     headers: &HeaderMap,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if !check_admin(headers, &st.admin_token) {
+        st.ops_log.push(
+            "warn",
+            "rejected admin request: invalid or missing bearer token",
+        );
         return Err(err_resp(StatusCode::UNAUTHORIZED, "admin token required"));
     }
     if let Some(secret) = &st.admin_totp_secret {
@@ -43,11 +48,16 @@ pub(crate) fn check_admin_auth(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
+                st.ops_log
+                    .push("warn", "rejected admin request: missing TOTP header");
                 err_resp(StatusCode::UNAUTHORIZED, "TOTP code required (X-FSMP-TOTP)")
             })?;
         let now = now_s();
-        let step = fsmp_crypto::verify_totp_step(secret, code, now)
-            .map_err(|_| err_resp(StatusCode::UNAUTHORIZED, "invalid TOTP code"))?;
+        let step = fsmp_crypto::verify_totp_step(secret, code, now).map_err(|_| {
+            st.ops_log
+                .push("warn", "rejected admin request: invalid TOTP code");
+            err_resp(StatusCode::UNAUTHORIZED, "invalid TOTP code")
+        })?;
         let cur_step = now / 30;
         let mut used = st
             .used_totp_steps
@@ -55,6 +65,8 @@ pub(crate) fn check_admin_auth(
             .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))?;
         used.retain(|(s, _)| s.saturating_add(2) >= cur_step);
         if !used.insert((step, code.to_string())) {
+            st.ops_log
+                .push("warn", "rejected admin request: replayed TOTP code");
             return Err(err_resp(StatusCode::UNAUTHORIZED, "TOTP code already used"));
         }
     }
@@ -82,6 +94,53 @@ pub async fn health(State(st): State<DirectoryState>) -> Json<serde_json::Value>
 
 pub async fn get_manifest(State(st): State<DirectoryState>) -> Json<serde_json::Value> {
     Json(serde_json::json!(st.manifest))
+}
+
+/// Authenticated zero-PII operational telemetry endpoint.
+/// Allowed on both `org_only` and `open_provider` nodes (exposes NO user identities).
+pub async fn ops_metrics(
+    State(st): State<DirectoryState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    check_admin_auth(&st, &headers)?;
+    let now = now_s();
+    let policy = match st.manifest.policy {
+        DomainPolicy::OrgOnly => "org_only",
+        DomainPolicy::OpenProvider => "open_provider",
+    };
+    let (tree_size, cosigs, active_invites) = st
+        .db
+        .lock()
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))?
+        .ops_counts(now)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let system = collect_system_metrics(
+        st.started_at_s,
+        now,
+        st.data_dir.as_deref(),
+        st.db_path.as_deref(),
+    );
+    let invites_val = if st.manifest.policy == DomainPolicy::OrgOnly {
+        serde_json::Value::Number(active_invites.into())
+    } else {
+        serde_json::Value::Null
+    };
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "service": "fsmp-directory",
+        "version": env!("CARGO_PKG_VERSION"),
+        "fqdn": st.fqdn,
+        "policy": policy,
+        "totp_required": st.admin_totp_secret.is_some(),
+        "system": system,
+        "metrics": {
+            "kt_tree_size": tree_size,
+            "witness_cosigs": cosigs,
+            "witness_quorum": st.manifest.witness_quorum,
+            "active_invites": invites_val,
+        },
+        "logs": st.ops_log.snapshot(),
+    })))
 }
 
 pub async fn get_sth(

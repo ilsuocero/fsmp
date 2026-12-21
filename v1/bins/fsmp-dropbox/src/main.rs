@@ -9,8 +9,9 @@ use fsmp_crypto::{
 };
 use fsmp_dropbox::{
     archive_gw::ArchiveGatewayConfig, build_router, db::DropboxDb, DropboxConfig, DropboxState,
+    LivePow,
 };
-use fsmp_transport::IpRateLimiter;
+use fsmp_transport::{unix_now_s, IpRateLimiter, OpsAuth, OpsLogRing};
 use fsmp_vault::read_encrypted_file;
 use zeroize::Zeroizing;
 
@@ -58,10 +59,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| hex::encode(fsmp_crypto::random_bytes::<32>()));
     let archive_gateway = load_archive_gateway()?;
 
-    let db = Arc::new(Mutex::new(DropboxDb::open(
-        &data_dir.join("dropbox.sqlite"),
-    )?));
+    let db_path = data_dir.join("dropbox.sqlite");
+    let db = Arc::new(Mutex::new(DropboxDb::open(&db_path)?));
     let gc_db = Arc::clone(&db);
+    let ops_log = OpsLogRing::new();
+    let gc_log = ops_log.clone();
+    let last_gc_purged = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let gc_counter = Arc::clone(&last_gc_purged);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(600));
         loop {
@@ -73,6 +77,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(guard) = gc_db.lock() {
                 if let Ok((f, b, p)) = guard.purge_expired(now) {
                     if f + b + p > 0 {
+                        gc_counter.store((f + b + p) as u64, std::sync::atomic::Ordering::Relaxed);
+                        gc_log.push(
+                            "info",
+                            format!("scheduled GC: frames={f} blobs={b} passes={p}"),
+                        );
                         tracing::info!(frames = f, blobs = b, passes = p, "purged expired rows");
                     }
                 }
@@ -99,6 +108,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(600);
+    let admin_totp_secret = match std::env::var("FSMP_ADMIN_TOTP_SECRET") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim().to_string();
+            let _ = fsmp_crypto::totp_code_at(&trimmed, 0)
+                .map_err(|e| format!("invalid FSMP_ADMIN_TOTP_SECRET: {e}"))?;
+            Some(Zeroizing::new(trimmed))
+        }
+        _ => None,
+    };
+    ops_log.push(
+        "info",
+        format!(
+            "fsmp-dropbox started (pow={min_pow_m_kib}/{min_pow_t_cost}/{min_pow_bits} rate_limit={max_per_min}/min)"
+        ),
+    );
 
     let state = DropboxState {
         config: DropboxConfig {
@@ -109,7 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             pass_lane_cap_per_mailbox: 5_000,
             pow_lane_cap_per_mailbox: 1_000,
             max_blobs_total: 8_192,
-            admin_token,
+            admin_token: admin_token.clone(),
             archive_gateway,
         },
         db,
@@ -117,6 +141,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Duration::from_secs(60),
             max_per_min,
         )),
+        live_pow: Arc::new(Mutex::new(LivePow {
+            m_cost_kib: min_pow_m_kib,
+            t_cost: min_pow_t_cost,
+            difficulty_bits: min_pow_bits,
+        })),
+        ops_auth: OpsAuth::new(admin_token, admin_totp_secret),
+        started_at_s: unix_now_s(),
+        data_dir: Some(data_dir),
+        db_path: Some(db_path),
+        ops_log,
+        frames_deposited: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        blobs_uploaded: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        last_gc_purged,
     };
     tracing::info!(%bind, "starting fsmp-dropbox (blind split-plane)");
     let listener = tokio::net::TcpListener::bind(bind).await?;

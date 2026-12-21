@@ -4,6 +4,7 @@
 //! 32-byte CSPRNG key in memory so raw client IPs are never stored or logged.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,9 @@ use fsmp_crypto::{derive_keyed_mac, random_bytes};
 pub struct IpRateLimiter {
     hmac_secret: [u8; 32],
     window: Duration,
-    max_requests: u32,
+    max_requests: AtomicU32,
+    total_allowed: AtomicU64,
+    total_rejected: AtomicU64,
     buckets: Mutex<HashMap<[u8; 16], (u32, Instant)>>,
 }
 
@@ -21,9 +24,31 @@ impl IpRateLimiter {
         Self {
             hmac_secret,
             window,
-            max_requests,
+            max_requests: AtomicU32::new(max_requests),
+            total_allowed: AtomicU64::new(0),
+            total_rejected: AtomicU64::new(0),
             buckets: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn max_requests(&self) -> u32 {
+        self.max_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_requests(&self, val: u32) {
+        self.max_requests
+            .store(val.clamp(10, 100_000), Ordering::Relaxed);
+    }
+
+    /// Returns `(max_per_window, total_allowed, total_rejected, active_buckets)`.
+    pub fn stats(&self) -> (u32, u64, u64, usize) {
+        let active = self.buckets.lock().map(|m| m.len()).unwrap_or(0);
+        (
+            self.max_requests.load(Ordering::Relaxed),
+            self.total_allowed.load(Ordering::Relaxed),
+            self.total_rejected.load(Ordering::Relaxed),
+            active,
+        )
     }
 
     pub fn from_env(window: Duration, max_requests: u32) -> Self {
@@ -53,21 +78,26 @@ impl IpRateLimiter {
         let key = self.bucket_key(client_ip);
         let now = Instant::now();
         let Ok(mut map) = self.buckets.lock() else {
+            self.total_rejected.fetch_add(1, Ordering::Relaxed);
             return false;
         };
         if map.len() > 10_000 {
             let win = self.window;
             map.retain(|_, (_, started)| now.duration_since(*started) < win);
         }
+        let max_req = self.max_requests.load(Ordering::Relaxed);
         let entry = map.entry(key).or_insert((0, now));
         if now.duration_since(entry.1) >= self.window {
             *entry = (1, now);
+            self.total_allowed.fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        if entry.0 >= self.max_requests {
+        if entry.0 >= max_req {
+            self.total_rejected.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         entry.0 += 1;
+        self.total_allowed.fetch_add(1, Ordering::Relaxed);
         true
     }
 }

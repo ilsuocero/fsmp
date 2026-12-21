@@ -72,4 +72,11 @@ impl WitnessDb {
         )?;
         Ok(())
     }
+
+    pub fn count_checkpoints(&self) -> Result<u64, WitnessDbError> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM checkpoints", [], |r| r.get(0))?;
+        Ok(n as u64)
+    }
 }

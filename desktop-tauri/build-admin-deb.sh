@@ -30,7 +30,7 @@ cp "${ROOT_DIR}/desktop-tauri/src-tauri/icons/icon.png" \
 cat > "${STAGE}/usr/share/applications/fsmp-admin.desktop" <<'EOF'
 [Desktop Entry]
 Name=FSMP Domain Admin
-Comment=Isolated Organization Admin Console (org_only + TOTP 2FA)
+Comment=Isolated Domain Admin & Zero-PII Public Node Ops Console
 Exec=/usr/bin/fsmp-admin ui --open-browser
 Icon=fsmp-admin
 Terminal=false
@@ -45,10 +45,11 @@ Section: admin
 Priority: optional
 Architecture: amd64
 Maintainer: FSMP Open Standard <maintainers@fsmp.example>
-Description: FSMP Domain Admin - Isolated org_only domain console with RFC 6238 TOTP 2FA
+Description: FSMP Domain Admin - Organization & Zero-PII Public Node Ops Console
  Dedicated administration tool strictly separated from the FSMP Mail client.
  Supports offline K_domain vault initialization, Witness env generation,
- single-use org invites, member revocation, and server-verified TOTP 2FA.
+ single-use org invites, member revocation, server-verified RFC 6238 TOTP 2FA,
+ and zero-PII resource/log telemetry & live tuning for open_provider nodes.
 EOF
 
 dpkg-deb --build --root-owner-group "${STAGE}" "${DIST_DIR}/fsmp-admin_0.10.0_amd64.deb"

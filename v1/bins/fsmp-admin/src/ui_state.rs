@@ -10,13 +10,23 @@ use qrcode::{render::svg, QrCode};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+fn default_policy() -> String {
+    "org_only".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedOrg {
     pub fqdn: String,
     pub dir_url: String,
     pub dbx_url: String,
     pub ohttp_url: String,
+    #[serde(default)]
+    pub witness_url: String,
     pub admin_token: String,
+    #[serde(default)]
+    pub dropbox_admin_token: Option<String>,
+    #[serde(default = "default_policy")]
+    pub policy: String,
     #[serde(default)]
     pub totp_required: bool,
 }
