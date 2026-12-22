@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 > **Experimental Alpha:** FSMP has not yet undergone an independent third-party cryptographic audit. Do not use it for high-risk, legal, medical, or life-safety communications.
 
+## [0.11.0] - 2026-12-22
+
+### Added
+- **Reusable Client SDK & C-ABI FFI Library (`fsmp-client` + `fsmp-ffi`):** Extracted pure-Rust `fsmp-client` library (`attachments`, `backup`, `client`, `config`, `engine`, `outbound`, `poller`, `types`) and published linkable `libfsmp.so` / `libfsmp.a` / `fsmp.h` / `fsmp.udl` with panic-safe C-ABI boundaries (`catch_unwind`) and host C / Python `ctypes` smoke tests.
+- **Multi-Account Thunderbird Bridge (`127.0.0.1:1143` / `:1025`):** Pure-Rust RFC 5322/MIME parser & builder with attachments, per-account `AUTH PLAIN`/`LOGIN`, async Outbox delivery, and full IMAP4rev1 support (`IDLE`, `MOVE`, `COPY`, `APPEND`, `UID EXPUNGE`, `NAMESPACE`, `ID`, `BODY.PEEK`, `HEADER.FIELDS`).
+- **2-Tab `FSMP Domain Admin` Console & Zero-PII Node Telemetry:** Added `/v1/ops/metrics`, `/v1/ops/gc`, and `/v1/ops/tune` across all 4 server daemons (supporting both `open_provider` Ops-only and `org_only` modes with TOTP 2FA verification), plus automatic generation of all 4 `0600` `.env` files including `FSMP_WITNESS_SEED_HEX`.
+- **Automated GitHub Releases & Zero-Log Apache 2.4 / Nginx Templates:** Added `v1/docker/apache-zero-log.conf`, updated `v1/docker/nginx-zero-log.conf` and `v1/docker/compose.yml`, updated CI/Release workflows to build `.deb` packages, static VPS server tarball, SDK tarball, Android APK, and desktop bundles on tag push, and rewrote all `v0.11.0` documentation.
+
+### Changed
+- **Self-Compiling Linux Installer (`scripts/install-linux.sh`):** Added `--server` mode for compiling the 4 VPS daemons and switched Docker fallback builds to static `musl` targets to avoid host glibc mismatches.
+
+## [0.10.0] - 2026-12-21
+
+### Added
+- **Pure-Rust Split-Plane `v1/` Architecture:** Rewrote the protocol stack into 4 isolated Rust daemons (`fsmp-directory`, `fsmp-witness`, `fsmp-dropbox`, `fsmp-ohttp`) using RFC 9476 `.fsmp.alt` addresses, hybrid post-quantum `X-Wing` (`X25519 + ML-KEM-768`), RFC 6962 Key Transparency with independent Witness cosigning, `4096 B` `FSM1` frames, and `256 KiB` PADMÉ attachment blobs.
+- **Isolated `FSMP Domain Admin` Application (`org.fsmp.admin`):** Separated domain administration (offline `K_domain` vault, single-use QR invites, revocation, `<= 72h` attestations, server-verified RFC 6238 TOTP 2FA) from the `FSMP Mail` client.
+- **Desktop & Android `FSMP Mail` Features:** Async encrypted Outbox, Reply/Forward, Delete, 25 MiB PADMÉ attachments, bidirectional Desktop↔Phone QR pairing, password & 3-of-5 Shamir recovery, and strict English internationalization.
+- **Engineering Gates (`v1/scripts/check-rules.sh`):** Enforced `<= 500` lines per file, zero production `.unwrap()`/`.expect()`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+
 ## [0.9.2] - 2026-12-19
 
 ### Fixed

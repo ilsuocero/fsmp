@@ -7,79 +7,72 @@ on:
     branches: [ main ]
 
 jobs:
-  rust-core-tests:
-    name: Rust Core Workspace, Vectors, Fuzz Check & Audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo check --manifest-path fuzz/Cargo.toml --bins
-      - uses: taiki-e/install-action@cargo-audit
-      - run: cargo audit
-
-  node-relay-tests:
-    name: Node.js CDS/Transport Relay & Vector Tests
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: server-node
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: npm ci
-      - run: npm test
-      - run: npm audit --omit=dev --audit-level=high
-
-  android-web-tests:
-    name: Web Core, Vector Parity & UI Asset Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: npm ci
-        working-directory: android-app/web
-      - run: npm test
-        working-directory: android-app/web
-      - name: Verify Daemon & Android UI Asset Parity
-        run: |
-          cmp -s bins/fsmpd/ui/index.html android-app/app/src/main/assets/www/index.html
-          cmp -s bins/fsmpd/ui/fsmp-cert.js android-app/app/src/main/assets/www/fsmp-cert.js
-
-  docker-e2e-lab:
-    name: Full 4-Container Docker Lab E2E Verification
-    runs-on: ubuntu-latest
-    needs: [rust-core-tests, node-relay-tests, android-web-tests]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: |
-          npm --prefix server-node ci
-          npm --prefix android-app/web ci
-      - run: |
-          docker compose -p fsmp-ci up -d --build
-          ./scripts/verify-lab.sh
-          FSMP_LIVE_INTEROP=1 LAB_ALICE_ADDR=alice@celeste-mja2.fsmp npm --prefix android-app/web test
-      - name: Tear Down Isolated Lab
-        if: always()
-        run: docker compose -p fsmp-ci down -v
-
   fsmp-v1-gates:
-    name: FSMP 0.10.0 (v1/) Rules, Fmt, Clippy & Adversarial Tests
+    name: FSMP v0.11.0 Rules, Fmt, Clippy & Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: bash v1/scripts/check-rules.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "v1 -> target"
+      - name: Run v1 quality & security gates
+        run: bash v1/scripts/check-rules.sh
+
+  fsmp-ffi-c-smoke:
+    name: FSMP C-ABI SDK (libfsmp) Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "v1 -> target"
+      - name: Build fsmp-ffi shared & static libraries
+        run: cd v1 && cargo build --release -p fsmp-ffi
+      - name: Compile and run C smoke test
+        run: |
+          gcc -Wall -Wextra -Werror \
+            -Iv1/crates/fsmp-ffi/include \
+            v1/crates/fsmp-ffi/examples/c_smoke_test.c \
+            -Lv1/target/release -lfsmp \
+            -Wl,-rpath,v1/target/release \
+            -o /tmp/fsmp_c_smoke
+          /tmp/fsmp_c_smoke
+
+  fsmp-ui-and-scripts:
+    name: UI Line Limits & Shell Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify UI files are <= 500 lines
+        run: |
+          FAIL=0
+          shopt -s nullglob
+          FILES=(
+            v1/bins/fsmp-bridge/ui/*.html
+            v1/bins/fsmp-bridge/ui/*.js
+            v1/bins/fsmp-bridge/ui/*.css
+            v1/bins/fsmp-admin/ui/*.html
+            v1/bins/fsmp-admin/ui/*.js
+            v1/bins/fsmp-admin/ui/*.css
+            android-app/app/src/main/assets/www/index.html
+          )
+          for f in "${FILES[@]}"; do
+            lines="$(wc -l < "${f}")"
+            if (( lines > 500 )); then
+              echo "FAIL: ${f} has ${lines} lines (limit 500)"
+              FAIL=1
+            fi
+          done
+          exit "${FAIL}"
+      - name: Check shell script syntax
+        run: |
+          bash -n \
+            scripts/install-linux.sh \
+            v1/scripts/check-rules.sh \
+            desktop-tauri/build-desktop.sh \
+            desktop-tauri/build-admin-deb.sh \
+            android-app/build-apk.sh

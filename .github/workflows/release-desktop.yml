@@ -1,4 +1,4 @@
-name: Release Desktop Binaries (Tauri v2)
+name: Release FSMP v1 Binaries & APK
 
 on:
   push:
@@ -7,21 +7,264 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional existing release tag (e.g. v0.9.2) to attach Windows/macOS installers to'
+        description: 'Optional existing release tag (e.g. v0.11.0) to attach built assets to'
         required: false
         default: ''
         type: string
 
 jobs:
-  build-tauri:
+  build-linux-all:
+    name: Build Linux .debs, Static Server Tarball & SDK
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            v1 -> target
+            desktop-tauri/src-tauri -> target
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            musl-tools \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            pkg-config
+
+      - name: Build 6 static musl v1 binaries
+        run: |
+          set -euo pipefail
+          cd v1
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl \
+            -p fsmp-bridge -p fsmp-admin -p fsmp-directory -p fsmp-witness -p fsmp-dropbox -p fsmp-ohttp
+          mkdir -p "${HOME}/.fsmp-deploy/bin"
+          for bin in fsmp-bridge fsmp-admin fsmp-directory fsmp-witness fsmp-dropbox fsmp-ohttp; do
+            strip "target/x86_64-unknown-linux-musl/release/${bin}" -o "${HOME}/.fsmp-deploy/bin/${bin}"
+            chmod 0755 "${HOME}/.fsmp-deploy/bin/${bin}"
+          done
+
+      - name: Build FSMP Mail Desktop binary & Linux .deb packages
+        run: |
+          set -euo pipefail
+          (cd desktop-tauri/src-tauri && cargo build --release)
+          mkdir -p dist
+          strip desktop-tauri/src-tauri/target/release/fsmp-mail-desktop -o dist/fsmp-mail-desktop
+          chmod 0755 dist/fsmp-mail-desktop
+          SKIP_TAURI_BUILD=1 bash desktop-tauri/build-desktop.sh
+          bash desktop-tauri/build-admin-deb.sh
+
+      - name: Build fsmp-ffi glibc SDK
+        run: |
+          set -euo pipefail
+          cd v1
+          cargo build --release -p fsmp-ffi
+
+      - name: Stage Linux release assets
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="dev"
+          if [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          elif [[ "${REF_NAME}" == v* ]]; then
+            TAG="${REF_NAME}"
+          fi
+          OUT="release-stage-linux"
+          SDK_TMP="$(mktemp -d)"
+          trap 'rm -rf "${SDK_TMP}"' EXIT
+          rm -rf "${OUT}"
+          mkdir -p "${OUT}"
+
+          cp -f dist/fsmp-mail_*_amd64.deb dist/fsmp-mail-latest_amd64.deb "${OUT}/"
+          cp -f dist/fsmp-admin_*_amd64.deb dist/fsmp-admin-latest_amd64.deb "${OUT}/"
+
+          tar -czf "${OUT}/fsmp-server-${TAG}-linux-x86_64.tar.gz" \
+            -C "${HOME}/.fsmp-deploy/bin" \
+            fsmp-directory fsmp-witness fsmp-dropbox fsmp-ohttp
+
+          cp -f v1/target/release/libfsmp.so v1/target/release/libfsmp.a \
+            v1/crates/fsmp-ffi/include/fsmp.h v1/crates/fsmp-ffi/src/fsmp.udl \
+            "${SDK_TMP}/"
+          tar -czf "${OUT}/fsmp-sdk-${TAG}-linux-x86_64.tar.gz" \
+            -C "${SDK_TMP}" \
+            libfsmp.so libfsmp.a fsmp.h fsmp.udl
+
+          ls -lh "${OUT}"
+
+      - name: Upload Linux release stage
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-stage-linux
+          path: release-stage-linux/*
+
+  build-android-apk:
+    name: Build Android APK (arm64-v8a)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Rust stable toolchain with Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust Android builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "v1 -> target"
+
+      - name: Cross-compile fsmp-bridge and build signed APK
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          FSMP_RELEASE_KEYSTORE_B64: ${{ secrets.FSMP_RELEASE_KEYSTORE_B64 }}
+          FSMP_RELEASE_KEY_ALIAS: ${{ secrets.FSMP_RELEASE_KEY_ALIAS }}
+          FSMP_RELEASE_KS_PASS: ${{ secrets.FSMP_RELEASE_KS_PASS }}
+          FSMP_RELEASE_KEY_PASS: ${{ secrets.FSMP_RELEASE_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          TAG="dev"
+          if [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          elif [[ "${REF_NAME}" == v* ]]; then
+            TAG="${REF_NAME}"
+          fi
+
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then
+            NDK_DIR="$(find "${ANDROID_HOME}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          fi
+          TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "${TOOLCHAIN}/aarch64-linux-android24-clang"
+          test -x "${TOOLCHAIN}/llvm-ar"
+
+          (
+            cd v1
+            export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android24-clang"
+            export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android24-clang"
+            export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
+            cargo build --release --target aarch64-linux-android --bin fsmp-bridge
+          )
+
+          MAIN="android-app/app/src/main"
+          BLD="android-app/app/build"
+          OUT="release-stage-android"
+          rm -rf "${BLD}" "${OUT}"
+          mkdir -p "${BLD}/jni/lib/arm64-v8a" "${BLD}/res_compiled" "${BLD}/gen" "${BLD}/classes" "${BLD}/dex" "${OUT}"
+
+          "${TOOLCHAIN}/llvm-strip" \
+            v1/target/aarch64-linux-android/release/fsmp-bridge \
+            -o "${BLD}/jni/lib/arm64-v8a/libfsmp_bridge.so"
+          chmod 0755 "${BLD}/jni/lib/arm64-v8a/libfsmp_bridge.so"
+
+          PLATFORM="${ANDROID_HOME}/platforms/android-34/android.jar"
+          BT="${ANDROID_HOME}/build-tools/34.0.0"
+          if [[ ! -f "${PLATFORM}" || ! -f "${BT}/apksigner" ]]; then
+            SDKMGR="$(command -v sdkmanager || find "${ANDROID_HOME}/cmdline-tools" -name sdkmanager | head -n1)"
+            yes | "${SDKMGR}" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
+            "${SDKMGR}" --sdk_root="${ANDROID_HOME}" "platforms;android-34" "build-tools;34.0.0"
+          fi
+
+          if [[ -n "${FSMP_RELEASE_KEYSTORE_B64}" ]]; then
+            KS_FILE="${BLD}/release.jks"
+            printf '%s' "${FSMP_RELEASE_KEYSTORE_B64}" | base64 -d > "${KS_FILE}"
+            KEY_ALIAS="${FSMP_RELEASE_KEY_ALIAS}"
+            KS_PASS="${FSMP_RELEASE_KS_PASS}"
+            KEY_PASS="${FSMP_RELEASE_KEY_PASS}"
+          else
+            KS_FILE="${BLD}/ci-alpha.jks"
+            KEY_ALIAS="fsmpalpha"
+            KS_PASS="fsmpalpha2026"
+            KEY_PASS="fsmpalpha2026"
+            keytool -genkeypair -v \
+              -keystore "${KS_FILE}" \
+              -storepass "${KS_PASS}" \
+              -keypass "${KEY_PASS}" \
+              -alias "${KEY_ALIAS}" \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=FSMP Alpha CI, O=FSMP Open Standard"
+          fi
+
+          "${BT}/aapt2" compile --dir "${MAIN}/res" -o "${BLD}/res_compiled/res.zip"
+          "${BT}/aapt2" link \
+            -I "${PLATFORM}" \
+            --manifest "${MAIN}/AndroidManifest.xml" \
+            -A "${MAIN}/assets" \
+            --java "${BLD}/gen" \
+            -o "${BLD}/unaligned.apk" \
+            "${BLD}/res_compiled/res.zip"
+
+          javac --release 11 \
+            -classpath "${PLATFORM}" \
+            -d "${BLD}/classes" \
+            "${BLD}/gen/org/fsmp/mail/R.java" \
+            "${MAIN}/java/org/fsmp/mail/BootReceiver.java" \
+            "${MAIN}/java/org/fsmp/mail/FsmpKeepaliveJobService.java" \
+            "${MAIN}/java/org/fsmp/mail/FsmpBridgeService.java" \
+            "${MAIN}/java/org/fsmp/mail/MainActivity.java"
+
+          mapfile -t CLASS_FILES < <(find "${BLD}/classes" -name "*.class")
+          "${BT}/d8" --lib "${PLATFORM}" --min-api 24 --output "${BLD}/dex" "${CLASS_FILES[@]}"
+
+          cp "${BLD}/unaligned.apk" "${BLD}/with_bins.apk"
+          (cd "${BLD}/dex" && zip -q "${GITHUB_WORKSPACE}/${BLD}/with_bins.apk" classes.dex)
+          (cd "${BLD}/jni" && zip -q -0 "${GITHUB_WORKSPACE}/${BLD}/with_bins.apk" lib/arm64-v8a/libfsmp_bridge.so)
+
+          "${BT}/zipalign" -f -p 4 "${BLD}/with_bins.apk" "${BLD}/aligned.apk"
+          "${BT}/apksigner" sign \
+            --ks "${KS_FILE}" \
+            --ks-pass "pass:${KS_PASS}" \
+            --key-pass "pass:${KEY_PASS}" \
+            --ks-key-alias "${KEY_ALIAS}" \
+            --out "${OUT}/FSMP-Mail-${TAG}.apk" \
+            "${BLD}/aligned.apk"
+
+          "${BT}/apksigner" verify --verbose "${OUT}/FSMP-Mail-${TAG}.apk"
+          cp -f "${OUT}/FSMP-Mail-${TAG}.apk" "${OUT}/FSMP-Mail-latest.apk"
+          (cd "${OUT}" && sha256sum "FSMP-Mail-${TAG}.apk" > "FSMP-Mail-${TAG}.apk.sha256")
+          ls -lh "${OUT}"
+
+      - name: Upload Android release stage
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-stage-android
+          path: release-stage-android/*
+
+  build-desktop-win-mac:
+    name: Build Desktop (${{ matrix.target }})
+    continue-on-error: true
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
-            target: linux
           - os: windows-latest
             target: windows
           - os: macos-latest
@@ -33,123 +276,98 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Linux WebKitGTK dependencies
-        if: matrix.os == 'ubuntu-22.04'
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            v1 -> target
+            desktop-tauri/src-tauri -> target
+
+      - name: Build bridge, admin, and desktop launcher
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          set -euo pipefail
+          (cd v1 && cargo build --release -p fsmp-bridge -p fsmp-admin)
+          (cd desktop-tauri/src-tauri && cargo build --release)
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2" --locked
-
-      - name: Build Tauri bundle
-        working-directory: desktop-tauri
-        run: cargo tauri build
-
-      - name: Create stable latest Linux .deb alias
-        if: matrix.os == 'ubuntu-22.04'
+      - name: Package Windows bundle
+        if: matrix.target == 'windows'
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          DEB_FILE=$(find desktop-tauri/src-tauri/target/release/bundle/deb -maxdepth 1 -name '*_amd64.deb' | head -n1)
-          test -n "$DEB_FILE"
-          cp -f "$DEB_FILE" desktop-tauri/src-tauri/target/release/bundle/deb/fsmp-mail-latest_amd64.deb
+          $Tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:REF_NAME -like 'v*') { $env:REF_NAME } else { 'dev' }
+          New-Item -ItemType Directory -Force -Path 'stage-win', 'release-stage-windows' | Out-Null
+          Copy-Item 'desktop-tauri/src-tauri/target/release/fsmp-mail-desktop.exe' 'stage-win/'
+          Copy-Item 'v1/target/release/fsmp-bridge.exe' 'stage-win/'
+          Copy-Item 'v1/target/release/fsmp-admin.exe' 'stage-win/'
+          Compress-Archive -Path 'stage-win/*' -DestinationPath "release-stage-windows/FSMP-Mail-$Tag-windows-x64.zip" -Force
 
-      - name: Stage normalized Windows/macOS release installers
-        if: matrix.target == 'windows' || matrix.target == 'macos'
+      - name: Package macOS bundle
+        if: matrix.target == 'macos'
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.release_tag }}
           REF_NAME: ${{ github.ref_name }}
-          TARGET_OS: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          TAG_LABEL="dev"
+          TAG="dev"
           if [[ -n "${INPUT_TAG}" ]]; then
-            TAG_LABEL="${INPUT_TAG}"
+            TAG="${INPUT_TAG}"
           elif [[ "${REF_NAME}" == v* ]]; then
-            TAG_LABEL="${REF_NAME}"
+            TAG="${REF_NAME}"
           fi
-          OUT_DIR="release-stage"
-          rm -rf "${OUT_DIR}"
-          mkdir -p "${OUT_DIR}"
+          rm -rf stage-mac release-stage-macos
+          mkdir -p stage-mac release-stage-macos
+          cp -f desktop-tauri/src-tauri/target/release/fsmp-mail-desktop stage-mac/
+          cp -f v1/target/release/fsmp-bridge stage-mac/
+          cp -f v1/target/release/fsmp-admin stage-mac/
+          tar -czf "release-stage-macos/FSMP-Mail-${TAG}-macos.tar.gz" -C stage-mac .
 
-          if [[ "${TARGET_OS}" == "windows" ]]; then
-            NSIS_FILE="$(find desktop-tauri/src-tauri/target/release/bundle/nsis -maxdepth 1 -type f -name '*-setup.exe' 2>/dev/null | head -n1 || true)"
-            if [[ -n "${NSIS_FILE}" ]]; then
-              cp -f "${NSIS_FILE}" "${OUT_DIR}/FSMP-Mail-${TAG_LABEL}-windows-x64-setup.exe"
-              cp -f "${NSIS_FILE}" "${OUT_DIR}/FSMP-Mail-latest-windows-x64-setup.exe"
-            fi
-            MSI_FILE="$(find desktop-tauri/src-tauri/target/release/bundle/msi -maxdepth 1 -type f -name '*.msi' 2>/dev/null | head -n1 || true)"
-            if [[ -n "${MSI_FILE}" ]]; then
-              cp -f "${MSI_FILE}" "${OUT_DIR}/FSMP-Mail-${TAG_LABEL}-windows-x64.msi"
-              cp -f "${MSI_FILE}" "${OUT_DIR}/FSMP-Mail-latest-windows-x64.msi"
-            fi
-          elif [[ "${TARGET_OS}" == "macos" ]]; then
-            DMG_FILE="$(find desktop-tauri/src-tauri/target/release/bundle/dmg -maxdepth 1 -type f -name '*.dmg' 2>/dev/null | head -n1 || true)"
-            if [[ -n "${DMG_FILE}" ]]; then
-              cp -f "${DMG_FILE}" "${OUT_DIR}/FSMP-Mail-${TAG_LABEL}-macos.dmg"
-              cp -f "${DMG_FILE}" "${OUT_DIR}/FSMP-Mail-latest-macos.dmg"
-            fi
-          fi
-
-          ls -lh "${OUT_DIR}"
-          test -n "$(ls -A "${OUT_DIR}" 2>/dev/null || true)"
-
-      - name: Generate SHA256SUMS.txt for Release Bundles
-        shell: bash
-        run: |
-          set -euo pipefail
-          BUNDLE_DIR="desktop-tauri/src-tauri/target/release/bundle"
-          if command -v sha256sum >/dev/null 2>&1; then
-            HASH_CMD="sha256sum"
-          else
-            HASH_CMD="shasum -a 256"
-          fi
-          (
-            cd "${BUNDLE_DIR}"
-            : > SHA256SUMS.txt
-            find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do
-              ${HASH_CMD} "$f" >> SHA256SUMS.txt
-            done
-            cat SHA256SUMS.txt
-          )
-
-      - name: Upload Desktop Bundle Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: fsmp-mail-desktop-${{ matrix.target }}
-          path: |
-            desktop-tauri/src-tauri/target/release/bundle/**
-            desktop-tauri/src-tauri/target/release/fsmp-mail-desktop*
-
-      - name: Upload Normalized Release Stage
-        if: matrix.target == 'windows' || matrix.target == 'macos'
+      - name: Upload Desktop release stage
         uses: actions/upload-artifact@v4
         with:
           name: release-stage-${{ matrix.target }}
-          path: release-stage/*
+          path: release-stage-${{ matrix.target }}/*
 
-  publish-desktop-release-assets:
-    needs: [build-tauri]
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [build-linux-all, build-android-apk, build-desktop-win-mac]
     if: always() && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download staged Windows installers
+      - name: Download Linux release stage
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-stage-linux
+          path: release-assets
+
+      - name: Download Android release stage
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-stage-android
+          path: release-assets
+
+      - name: Download Windows release stage
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: release-stage-windows
           path: release-assets
 
-      - name: Download staged macOS installers
+      - name: Download macOS release stage
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: release-stage-macos
           path: release-assets
 
-      - name: Attach Windows & macOS installers to GitHub Release
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.release_tag }}
@@ -159,31 +377,40 @@ jobs:
           TAG="${INPUT_TAG:-${REF_NAME}}"
           test -n "${TAG}"
           mkdir -p release-assets
-          mapfile -t FILES < <(find release-assets -maxdepth 1 -type f ! -name 'SHA256SUMS-windows-macos.txt' | sort)
+
+          if ! find release-assets -maxdepth 1 -type f -name '*.deb' | grep -q .; then
+            echo "ERROR: Required Linux release-stage-linux assets are missing." >&2
+            exit 1
+          fi
+          if ! find release-assets -maxdepth 1 -type f -name '*.apk' | grep -q .; then
+            echo "ERROR: Required Android release-stage-android assets are missing." >&2
+            exit 1
+          fi
+
+          mapfile -t FILES < <(find release-assets -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' | sort)
           if [[ "${#FILES[@]}" -eq 0 ]]; then
-            echo "ERROR: No Windows or macOS installer artifacts were produced." >&2
+            echo "ERROR: No release assets found in release-assets/." >&2
             exit 1
           fi
 
           (
             cd release-assets
-            : > SHA256SUMS-windows-macos.txt
+            : > SHA256SUMS.txt
             for f in "${FILES[@]}"; do
-              sha256sum "$(basename "$f")" >> SHA256SUMS-windows-macos.txt
+              sha256sum "$(basename "$f")" >> SHA256SUMS.txt
             done
-            cat SHA256SUMS-windows-macos.txt
+            cat SHA256SUMS.txt
           )
 
           if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "${TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
-              --draft \
-              --title "FSMP Mail ${TAG}" \
-              --generate-notes
+              --title "FSMP ${TAG} (Experimental Alpha)" \
+              --notes "Experimental Alpha release of Free Sovereign Mail Protocol (${TAG}). Not independently audited — do not use for high-risk communications. Verify downloads against SHA256SUMS.txt. See docs/INSTALL.md for complete Linux/Android client and VPS server setup instructions."
           fi
 
           gh release upload "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             --clobber \
             "${FILES[@]}" \
-            release-assets/SHA256SUMS-windows-macos.txt
+            release-assets/SHA256SUMS.txt

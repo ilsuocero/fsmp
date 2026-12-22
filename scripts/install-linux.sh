@@ -65,7 +65,18 @@ if (( USE_DOCKER == 0 )) && command -v cargo >/dev/null 2>&1; then
   (cd "${ROOT_DIR}/v1" && cargo build --release "${PKGS[@]}")
   BIN_SRC="${ROOT_DIR}/v1/target/release"
 elif command -v docker >/dev/null 2>&1; then
-  echo "=== Compiling inside Docker rust:1-bookworm (${BINS[*]}) ==="
+  ARCH="$(uname -m)"
+  case "${ARCH}" in
+    x86_64|aarch64)
+      MUSL_TARGET="${ARCH}-unknown-linux-musl"
+      CC_VAR="CC_${ARCH}_unknown_linux_musl"
+      ;;
+    *)
+      echo "ERROR: Unsupported architecture for static musl Docker build: ${ARCH}" >&2
+      exit 1
+      ;;
+  esac
+  echo "=== Compiling static musl binaries inside Docker rust:1-bookworm (${MUSL_TARGET}: ${BINS[*]}) ==="
   CARGO_CACHE="${HOME}/.cache/fsmp-cargo"
   mkdir -p "${CARGO_CACHE}"
   docker run --rm \
@@ -74,13 +85,20 @@ elif command -v docker >/dev/null 2>&1; then
     -e CARGO_HOME=/cargo \
     -e HOST_UID="$(id -u)" \
     -e HOST_GID="$(id -g)" \
+    -e MUSL_TARGET="${MUSL_TARGET}" \
+    -e CC_VAR="${CC_VAR}" \
     rust:1-bookworm \
     bash -euo pipefail -c "
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y -qq --no-install-recommends musl-tools >/dev/null
+      rustup target add \"\${MUSL_TARGET}\"
+      export \"\${CC_VAR}=musl-gcc\"
       cd /work/v1
-      cargo build --release ${PKGS[*]}
-      chown -R \"\${HOST_UID}:\${HOST_GID}\" /work/v1/target/release
+      cargo build --release --target \"\${MUSL_TARGET}\" ${PKGS[*]}
+      chown -R \"\${HOST_UID}:\${HOST_GID}\" \"/work/v1/target/\${MUSL_TARGET}/release\"
     "
-  BIN_SRC="${ROOT_DIR}/v1/target/release"
+  BIN_SRC="${ROOT_DIR}/v1/target/${MUSL_TARGET}/release"
 else
   echo "ERROR: Neither 'cargo' nor 'docker' found." >&2
   echo "Install Rust via https://rustup.rs and re-run this script:" >&2

@@ -10,11 +10,15 @@ A complete, stranger-proof guide to installing FSMP clients, setting up Thunderb
 
 ## 1.1 Desktop Linux
 
-### Option A — Debian / Ubuntu (`.deb`)
+### Option A — Debian / Ubuntu (`.deb` from GitHub Releases)
 ```bash
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/fsmp-mail_0.11.0_amd64.deb
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/fsmp-admin_0.11.0_amd64.deb
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt
 sudo apt install -y \
-  ./dist/fsmp-mail_0.11.0_amd64.deb \
-  ./dist/fsmp-admin_0.11.0_amd64.deb
+  ./fsmp-mail_0.11.0_amd64.deb \
+  ./fsmp-admin_0.11.0_amd64.deb
 ```
 - Launch **FSMP Mail** from your application menu (or run `fsmp-mail`).
 - Launch **FSMP Domain Admin** (only needed by domain/server operators) from your menu or `fsmp-admin ui --open-browser`.
@@ -22,6 +26,7 @@ sudo apt install -y \
 ### Option B — Any Linux Distribution (Self-Compiling, No Root Required)
 Works on Ubuntu, Debian, Fedora, Arch, openSUSE, Void, Alpine, etc. Requires either `cargo` (Rust) or `docker`:
 ```bash
+git clone https://github.com/ilsuocero/fsmp.git && cd fsmp
 bash scripts/install-linux.sh --all      # installs fsmp-bridge + fsmp-admin into ~/.local/bin
 # Or individually:
 bash scripts/install-linux.sh --mail
@@ -29,11 +34,14 @@ bash scripts/install-linux.sh --admin
 ```
 
 ## 1.2 Android APK
-Install `dist/FSMP-Mail-v0.11.0.apk` directly on your phone (sideload) or via USB:
+Download **`FSMP-Mail-v0.11.0.apk`** directly on your phone from [GitHub Releases (`v0.11.0`)](https://github.com/ilsuocero/fsmp/releases/latest), or install via USB:
 ```bash
-adb install -r ./dist/FSMP-Mail-v0.11.0.apk
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/FSMP-Mail-v0.11.0.apk
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/FSMP-Mail-v0.11.0.apk.sha256
+sha256sum -c FSMP-Mail-v0.11.0.apk.sha256
+adb install -r ./FSMP-Mail-v0.11.0.apk
 ```
-Verify integrity against `dist/FSMP-Mail-v0.11.0.apk.sha256` before distributing.
+*(The APK is also verified against `SHA256SUMS.txt` on the release page.)*
 
 ## 1.3 Connecting Thunderbird, Apple Mail, K-9 Mail, or Evolution
 You can use the built-in **FSMP Mail** UI **or** connect any standard IMAP/SMTP mail app to the local loopback bridge (while **FSMP Mail** is running on the same device):
@@ -112,16 +120,17 @@ chmod 700 ~/fsmp-v1/data ~/fsmp-v1/env ~/fsmp-v1/vaults
 
 Install the 4 daemons using **one** of these methods:
 
-- **Method A — Self-compile on the VPS (no root needed):**
+- **Method A — Prebuilt Static Linux x86_64 Binaries (Fastest, no compiler needed on VPS):**
+  ```bash
+  curl -fsSL https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/fsmp-server-v0.11.0-linux-x86_64.tar.gz \
+    | tar -xz -C ~/fsmp-v1/bin
+  chmod 0755 ~/fsmp-v1/bin/{fsmp-directory,fsmp-witness,fsmp-dropbox,fsmp-ohttp}
+  ```
+- **Method B — Self-compile on the VPS (no root needed; Docker builds static `musl` binaries):**
   ```bash
   git clone https://github.com/ilsuocero/fsmp.git ~/fsmp-src
   cd ~/fsmp-src
   bash scripts/install-linux.sh --server --prefix ~/fsmp-v1
-  ```
-- **Method B — Upload prebuilt static `x86_64-unknown-linux-musl` binaries from your workstation:**
-  ```bash
-  scp ~/.fsmp-deploy/bin/{fsmp-directory,fsmp-witness,fsmp-dropbox,fsmp-ohttp} \
-    USER@VPS_HOST:~/fsmp-v1/bin/
   ```
 - **Method C — Docker Compose:** see [Section 2.9](#optional-docker-compose-deployment) below.
 
@@ -179,7 +188,8 @@ Choose **either** Nginx or Apache 2.4 (do not enable both on ports `80`/`443`).
 
 ### Option A — Nginx
 ```bash
-sudo cp ~/fsmp-src/v1/docker/nginx-zero-log.conf /etc/nginx/sites-available/fsmp-example.org.conf
+curl -fsSL https://raw.githubusercontent.com/ilsuocero/fsmp/main/v1/docker/nginx-zero-log.conf \
+  | sudo tee /etc/nginx/sites-available/fsmp-example.org.conf >/dev/null
 sudo sed -i 's/example\.org/YOUR_DOMAIN/g' /etc/nginx/sites-available/fsmp-example.org.conf
 sudo ln -sf /etc/nginx/sites-available/fsmp-example.org.conf /etc/nginx/sites-enabled/
 sudo nginx -t && sudo systemctl reload nginx
@@ -190,7 +200,8 @@ sudo certbot --nginx \
 ### Option B — Apache 2.4
 ```bash
 sudo a2enmod proxy proxy_http headers ssl rewrite
-sudo cp ~/fsmp-src/v1/docker/apache-zero-log.conf /etc/apache2/sites-available/fsmp-example.org.conf
+curl -fsSL https://raw.githubusercontent.com/ilsuocero/fsmp/main/v1/docker/apache-zero-log.conf \
+  | sudo tee /etc/apache2/sites-available/fsmp-example.org.conf >/dev/null
 sudo sed -i 's/example\.org/YOUR_DOMAIN/g' /etc/apache2/sites-available/fsmp-example.org.conf
 sudo a2ensite fsmp-example.org.conf
 sudo apache2ctl configtest && sudo systemctl reload apache2
