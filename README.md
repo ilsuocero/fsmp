@@ -66,10 +66,24 @@ curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/FSMP-Mai
 adb install -r ./FSMP-Mail-v0.11.0.apk
 ```
 
-### Server Operators (Public `open_provider` Node or Organization `org_only` Server)
-1. Launch **FSMP Domain Admin** (`fsmp-admin ui --open-browser`) and open **New Domain Setup Wizard (Offline)**.
+### Server Operators (Linux VPS — Public `open_provider` Node or Organization `org_only` Server)
+**Requirements:** A **Linux** server or VPS (Ubuntu, Debian, Fedora, Arch, etc. — prebuilt static `x86_64` binaries run on any Linux distro with zero compiler; `arm64` / other Linux via self-compile or Docker Compose), a public IP, a domain you control, and **Nginx** or **Apache 2.4** + Certbot.
+
+```bash
+# On the Linux VPS: download prebuilt static x86_64 server binaries (no compiler needed)
+mkdir -p ~/fsmp-v1/bin
+curl -fsSL https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/fsmp-server-v0.11.0-linux-x86_64.tar.gz \
+  | tar -xz -C ~/fsmp-v1/bin
+chmod 0755 ~/fsmp-v1/bin/{fsmp-directory,fsmp-witness,fsmp-dropbox,fsmp-ohttp}
+
+# Or self-compile on any Linux VPS (x86_64 or arm64; zero root needed)
+git clone https://github.com/ilsuocero/fsmp.git ~/fsmp-src && cd ~/fsmp-src
+bash scripts/install-linux.sh --server --prefix ~/fsmp-v1
+```
+
+1. On your workstation, launch **FSMP Domain Admin** (`fsmp-admin ui --open-browser`) and open **New Domain Setup Wizard (Offline)**.
 2. Choose **`open_provider`** (blind public node) or **`org_only`** (invite-only company/org), generate your offline vault, Witness key, TOTP QR, DNS records, and `.env` files.
-3. Follow **[docs/INSTALL.md](docs/INSTALL.md)** Part 2 to publish DNS (`A` + `_fsmp.<fqdn>` `TXT`), install the 4 server binaries (prebuilt static `fsmp-server-v0.11.0-linux-x86_64.tar.gz` from GitHub Releases, `scripts/install-linux.sh --server --prefix ~/fsmp-v1`, or Docker Compose), enable the 4 `systemd` units, configure **Nginx** ([v1/docker/nginx-zero-log.conf](v1/docker/nginx-zero-log.conf)) or **Apache 2.4** ([v1/docker/apache-zero-log.conf](v1/docker/apache-zero-log.conf)) with Certbot TLS, and connect the node inside **FSMP Domain Admin**.
+3. Follow **[docs/INSTALL.md](docs/INSTALL.md)** Part 2 to publish DNS (`A` + `_fsmp.<fqdn>` `TXT`), upload your vault and `.env` files, enable the 4 `systemd` units, configure **Nginx** ([v1/docker/nginx-zero-log.conf](v1/docker/nginx-zero-log.conf)) or **Apache 2.4** ([v1/docker/apache-zero-log.conf](v1/docker/apache-zero-log.conf)) with Certbot TLS, and connect the node inside **FSMP Domain Admin**.
 
 ---
 
