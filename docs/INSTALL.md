@@ -252,7 +252,15 @@ Then put Nginx or Apache 2.4 in front using Step 7 above.
 ---
 
 ## Updating Binaries Later (Zero Data Loss)
-Always upload to a temporary name and atomically `mv` so Linux never raises `ETXTBSY`:
+Use **`scripts/upgrade-server.sh`** on your Linux `x86_64` VPS — it fetches the latest release from GitHub Releases, verifies `SHA256SUMS.txt` fail-closed, backs up previous binaries to `~/fsmp-v1/bin/.prev/`, swaps atomically (zero `ETXTBSY`), restarts `systemd`, and leaves `data/`, `env/`, and `vaults/` untouched:
+```bash
+# Check running daemon versions vs. latest GitHub Release (read-only)
+curl -fsSL https://raw.githubusercontent.com/ilsuocero/fsmp/main/scripts/upgrade-server.sh | bash -s -- --check
+
+# Upgrade to the latest release (or pass --version v0.11.1)
+curl -fsSL https://raw.githubusercontent.com/ilsuocero/fsmp/main/scripts/upgrade-server.sh | bash
+```
+For custom/air-gapped builds uploaded from your workstation, copy to a temporary name and atomically `mv`:
 ```bash
 scp ~/.fsmp-deploy/bin/fsmp-directory USER@VPS_HOST:~/fsmp-v1/bin/fsmp-directory.new
 ssh -t USER@VPS_HOST 'mv -f ~/fsmp-v1/bin/fsmp-directory.new ~/fsmp-v1/bin/fsmp-directory && sudo systemctl restart fsmp-directory && sleep 2 && curl -fsS https://dir.YOUR_DOMAIN/v1/health && echo'

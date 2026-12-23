@@ -72,6 +72,7 @@ jobs:
         run: |
           bash -n \
             scripts/install-linux.sh \
+            scripts/upgrade-server.sh \
             v1/scripts/check-rules.sh \
             desktop-tauri/build-desktop.sh \
             desktop-tauri/build-admin-deb.sh \
