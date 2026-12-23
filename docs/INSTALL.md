@@ -80,7 +80,7 @@ fsmp-admin ui --open-browser
 1. Open **1. New Domain Setup Wizard (Offline)**.
 2. Enter your **New domain FQDN** (e.g., `example.org`).
 3. Select **Node Policy**: `open_provider` (blind public node) or `org_only` (invite-only organization).
-4. Enter an **Offline vault passphrase** (min 8 chars — store this safely!).
+4. **Choose a new strong password** for **Offline vault passphrase** (you invent this yourself, min 8 chars — e.g., from your password manager). The wizard uses it to encrypt the new `<fqdn>.fsmp-vault` file it is about to create, and you will paste the exact same passphrase into `directory.env` in Step 5 so `fsmp-directory` can unlock the vault on startup.
 5. Leave **Existing Witness PKs** empty to auto-generate a fresh Witness keypair (`W1`).
 6. Click **Generate Offline Vault + DNS Records**.
 7. **Scan the displayed TOTP 2FA QR code** immediately into Aegis, FreeOTP, Ente Auth, KeePassXC, or Google Authenticator.
@@ -137,7 +137,7 @@ Install the 4 daemons using **one** of these methods:
 ## Step 5 — Upload Vault & `.env` Files
 From your **local workstation**, edit the 4 generated `.env` files inside `~/.local/share/org.fsmp.admin/admin-domains/example.org/`:
 - Replace `/home/USER` with the actual VPS user home path (e.g., `/home/ubuntu`).
-- In `directory.env`, replace `<your-vault-passphrase>` with your vault passphrase.
+- In `directory.env`, replace `<your-vault-passphrase>` with the passphrase you chose in Step 2.
 - *(Confirm `witness.env` contains `FSMP_WITNESS_SEED_HEX=...` — the wizard inserts it automatically.)*
 
 Upload them to the VPS and lock permissions:
