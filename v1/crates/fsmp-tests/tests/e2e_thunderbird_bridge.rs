@@ -333,7 +333,7 @@ async fn e2e_thunderbird_smtp_ohttp_archive_poller_imap() {
     line.clear();
     reader.read_line(&mut line).await.unwrap();
     w.write_all(
-        b"To: alice@fsmpmail.me.fsmp.alt\r\nSubject: Thunderbird E2E\r\nIn-Reply-To: <prev@fsmp.alt>\r\n\r\nHello from Thunderbird via FSMP 0.11.0!\r\n.\r\nQUIT\r\n",
+        b"To: alice@fsmpmail.me.fsmp.alt\r\nSubject: Thunderbird E2E\r\nIn-Reply-To: <prev@fsmp.alt>\r\n\r\nHello from Thunderbird via FSMP 0.11.1!\r\n.\r\nQUIT\r\n",
     )
     .await
     .unwrap();
@@ -443,7 +443,7 @@ async fn e2e_thunderbird_smtp_ohttp_archive_poller_imap() {
         }
     }
     assert!(fetch_out.contains("Thunderbird E2E"));
-    assert!(fetch_out.contains("Hello from Thunderbird via FSMP 0.11.0!"));
+    assert!(fetch_out.contains("Hello from Thunderbird via FSMP 0.11.1!"));
     assert!(fetch_out.contains("X-FSMP-Trust-Status: verified-open-provider; domain=fsmpmail.me"));
     assert!(fetch_out.contains("In-Reply-To: <prev@fsmp.alt>"));
 

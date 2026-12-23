@@ -1,4 +1,4 @@
-# FSMP Mailbox Workflows (`v0.11.0`)
+# FSMP Mailbox Workflows (`v0.11.1`)
 
 Lifecycle across **FSMP Mail** (Desktop Tauri v2 + Android APK) and external mail clients connected to the local multi-account loopback bridge (**Thunderbird**, **Apple Mail**, **K-9 Mail**, **Evolution**).
 

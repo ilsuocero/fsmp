@@ -1,6 +1,6 @@
-# FSMP Security Invariants Matrix (`v0.11.0`)
+# FSMP Security Invariants Matrix (`v0.11.1`)
 
-Every security property claimed by FSMP `v0.11.0` is verified automatically on every run of `./v1/scripts/check-rules.sh`.
+Every security property claimed by FSMP `v0.11.1` is verified automatically on every run of `./v1/scripts/check-rules.sh`.
 
 | Test Suite | Invariants / Guarantees Covered |
 | :--- | :--- |

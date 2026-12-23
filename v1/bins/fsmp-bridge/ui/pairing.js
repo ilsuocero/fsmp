@@ -1,4 +1,4 @@
-// FSMP Mail 0.11.0 — Bidirectional QR Device Pairing & Sovereign Backup/Recovery UI.
+// FSMP Mail 0.11.1 — Bidirectional QR Device Pairing & Sovereign Backup/Recovery UI.
 // ZERO cryptography in JavaScript: all Argon2id, XChaCha20-Poly1305, VSS, Ed25519,
 // X-Wing, OHTTP, and QR SVG generation execute strictly in Rust.
 (function () {

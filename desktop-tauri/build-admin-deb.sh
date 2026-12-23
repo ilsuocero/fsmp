@@ -40,7 +40,7 @@ EOF
 
 cat > "${STAGE}/DEBIAN/control" <<'EOF'
 Package: fsmp-admin
-Version: 0.11.0
+Version: 0.11.1
 Section: admin
 Priority: optional
 Architecture: amd64
@@ -52,6 +52,6 @@ Description: FSMP Domain Admin - Organization & Zero-PII Public Node Ops Console
  and zero-PII resource/log telemetry & live tuning for open_provider nodes.
 EOF
 
-dpkg-deb --build --root-owner-group "${STAGE}" "${DIST_DIR}/fsmp-admin_0.11.0_amd64.deb"
-cp -f "${DIST_DIR}/fsmp-admin_0.11.0_amd64.deb" "${DIST_DIR}/fsmp-admin-latest_amd64.deb"
-ls -lh "${DIST_DIR}/fsmp-admin_0.11.0_amd64.deb" "${DIST_DIR}/fsmp-admin-latest_amd64.deb"
+dpkg-deb --build --root-owner-group "${STAGE}" "${DIST_DIR}/fsmp-admin_0.11.1_amd64.deb"
+cp -f "${DIST_DIR}/fsmp-admin_0.11.1_amd64.deb" "${DIST_DIR}/fsmp-admin-latest_amd64.deb"
+ls -lh "${DIST_DIR}/fsmp-admin_0.11.1_amd64.deb" "${DIST_DIR}/fsmp-admin-latest_amd64.deb"

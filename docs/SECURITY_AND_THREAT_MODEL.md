@@ -1,6 +1,6 @@
-# FSMP Security & Threat Model (`v0.11.0`)
+# FSMP Security & Threat Model (`v0.11.1`)
 
-> **Experimental Alpha:** FSMP `v0.11.0` has not yet undergone an independent external cryptographic security audit. All claims below map directly to implemented code in `v1/` and automated tests in [docs/SECURITY_INVARIANTS.md](SECURITY_INVARIANTS.md).
+> **Experimental Alpha:** FSMP `v0.11.1` has not yet undergone an independent external cryptographic security audit. All claims below map directly to implemented code in `v1/` and automated tests in [docs/SECURITY_INVARIANTS.md](SECURITY_INVARIANTS.md).
 
 ---
 
@@ -20,7 +20,7 @@
 
 ## 2. Honest Residual Limits & Threat Matrix
 
-| Threat Actor | Implemented Defenses (`v0.11.0`) | Residual Limits / Future Work |
+| Threat Actor | Implemented Defenses (`v0.11.1`) | Residual Limits / Future Work |
 | :--- | :--- | :--- |
 | **Passive Wire Eavesdropper / HNDL** | `X-Wing` PQ KEM, PQXDH OTKs, `4096 B` frames, PADMÉ chunks | Signatures use classical `Ed25519` until hybrid `ML-DSA-65` lands |
 | **Curious Public Node Operator** | `open_provider` stores zero plaintext emails, returns `403` on user admin routes, blind dropbox + OHTTP | Single-operator domain metadata still visible in aggregate counts |

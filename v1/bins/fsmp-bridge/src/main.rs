@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 #[derive(Parser)]
 #[command(
     name = "fsmp-bridge",
-    about = "Local FSMP 0.11.0 MUA Bridge for Thunderbird"
+    about = "Local FSMP 0.11.1 MUA Bridge for Thunderbird"
 )]
 struct Cli {
     #[command(subcommand)]

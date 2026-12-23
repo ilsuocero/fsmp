@@ -1,4 +1,4 @@
-# FSMP Enterprise & Domain Administration Guide (`v0.11.0`)
+# FSMP Enterprise & Domain Administration Guide (`v0.11.1`)
 
 Deploying and operating an **`org_only`** organization server (`acme.com.fsmp.alt`), managing offline `K_domain` custody with 3-of-5 Feldman VSS, enforcing server-verified **RFC 6238 TOTP 2FA**, issuing single-use QR invites, and optionally enabling **Model B WORM Archive Compliance**.
 

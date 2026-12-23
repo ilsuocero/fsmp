@@ -107,7 +107,7 @@ where
                     .await?;
             }
             "ID" => {
-                w.write_all(b"* ID (\"name\" \"fsmp-bridge\" \"version\" \"0.11.0\")\r\n")
+                w.write_all(b"* ID (\"name\" \"fsmp-bridge\" \"version\" \"0.11.1\")\r\n")
                     .await?;
                 w.write_all(format!("{tag} OK ID completed\r\n").as_bytes())
                     .await?;

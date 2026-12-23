@@ -1,8 +1,8 @@
-# FSMP `v0.11.0` Installation Guide
+# FSMP `v0.11.1` Installation Guide
 
 A complete, stranger-proof guide to installing FSMP clients, setting up Thunderbird/K-9/Apple Mail, and deploying a **Public Community Node (`open_provider`)** or an **Organization Server (`org_only`)** on a Linux VPS from scratch.
 
-> **Experimental Alpha (`v0.11.0`):** FSMP has not yet undergone an independent cryptographic audit. Do not use it for high-risk, legal, medical, or life-safety communications.
+> **Experimental Alpha (`v0.11.1`):** FSMP has not yet undergone an independent cryptographic audit. Do not use it for high-risk, legal, medical, or life-safety communications.
 
 ---
 
@@ -12,13 +12,13 @@ A complete, stranger-proof guide to installing FSMP clients, setting up Thunderb
 
 ### Option A — Debian / Ubuntu (`.deb` from GitHub Releases)
 ```bash
-curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/fsmp-mail_0.11.0_amd64.deb
-curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/fsmp-admin_0.11.0_amd64.deb
-curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/SHA256SUMS.txt
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.1/fsmp-mail_0.11.1_amd64.deb
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.1/fsmp-admin_0.11.1_amd64.deb
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.1/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
 sudo apt install -y \
-  ./fsmp-mail_0.11.0_amd64.deb \
-  ./fsmp-admin_0.11.0_amd64.deb
+  ./fsmp-mail_0.11.1_amd64.deb \
+  ./fsmp-admin_0.11.1_amd64.deb
 ```
 - Launch **FSMP Mail** from your application menu (or run `fsmp-mail`).
 - Launch **FSMP Domain Admin** (only needed by domain/server operators) from your menu or `fsmp-admin ui --open-browser`.
@@ -34,12 +34,12 @@ bash scripts/install-linux.sh --admin
 ```
 
 ## 1.2 Android APK
-Download **`FSMP-Mail-v0.11.0.apk`** directly on your phone from [GitHub Releases (`v0.11.0`)](https://github.com/ilsuocero/fsmp/releases/latest), or install via USB:
+Download **`FSMP-Mail-v0.11.1.apk`** directly on your phone from [GitHub Releases (`v0.11.1`)](https://github.com/ilsuocero/fsmp/releases/latest), or install via USB:
 ```bash
-curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/FSMP-Mail-v0.11.0.apk
-curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/FSMP-Mail-v0.11.0.apk.sha256
-sha256sum -c FSMP-Mail-v0.11.0.apk.sha256
-adb install -r ./FSMP-Mail-v0.11.0.apk
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.1/FSMP-Mail-v0.11.1.apk
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.1/FSMP-Mail-v0.11.1.apk.sha256
+sha256sum -c FSMP-Mail-v0.11.1.apk.sha256
+adb install -r ./FSMP-Mail-v0.11.1.apk
 ```
 *(The APK is also verified against `SHA256SUMS.txt` on the release page.)*
 
@@ -122,7 +122,7 @@ Install the 4 daemons using **one** of these methods:
 
 - **Method A — Prebuilt Static Linux x86_64 Binaries (Fastest, no compiler needed on VPS):**
   ```bash
-  curl -fsSL https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/fsmp-server-v0.11.0-linux-x86_64.tar.gz \
+  curl -fsSL https://github.com/ilsuocero/fsmp/releases/download/v0.11.1/fsmp-server-v0.11.1-linux-x86_64.tar.gz \
     | tar -xz -C ~/fsmp-v1/bin
   chmod 0755 ~/fsmp-v1/bin/{fsmp-directory,fsmp-witness,fsmp-dropbox,fsmp-ohttp}
   ```
@@ -156,7 +156,7 @@ VPS_USER="$(whoami)"
 for SVC in directory witness dropbox ohttp; do
   sudo tee "/etc/systemd/system/fsmp-${SVC}.service" >/dev/null <<EOF
 [Unit]
-Description=FSMP 0.11.0 ${SVC} service
+Description=FSMP 0.11.1 ${SVC} service
 After=network-online.target
 Wants=network-online.target
 
@@ -221,15 +221,15 @@ done
 curl -fsS "https://dir.YOUR_DOMAIN/v1/kt/sth" && echo
 ```
 Confirm:
-- `dir`: `"ok":true`, `"policy":"open_provider"` or `"org_only"`, `"totp_required":true`, `"version":"0.11.0"`.
+- `dir`: `"ok":true`, `"policy":"open_provider"` or `"org_only"`, `"totp_required":true`, `"version":"0.11.1"`.
 - `dbx`: `"ok":true`, `"pow":{"m_cost_kib":4096,"t_cost":1,"difficulty_bits":6}`.
-- `w` and `ohttp`: `"ok":true`, `"version":"0.11.0"`.
+- `w` and `ohttp`: `"ok":true`, `"version":"0.11.1"`.
 
 > **Tip:** After restarting `fsmp-directory`, always wait `sleep 2` before running `curl` — Argon2id vault decryption takes ~1 second before port `127.0.0.1:8101` opens.
 
 ## Step 9 — Connect in `FSMP Domain Admin`
 1. Open **FSMP Domain Admin** → **Setup & Connect** tab (or the initial setup view).
-2. Under **2. Connect Domain**, enter your **Domain FQDN** and the `FSMP_ADMIN_TOKEN` from `directory.env` (plus your initial 6-digit TOTP code under *Advanced* if `totp_required` is `true`).
+2. Under **2. Connect Domain**, enter your **Domain FQDN**, **Admin Token** (`FSMP_ADMIN_TOKEN` from `directory.env`), and a fresh **6-digit TOTP code** from your authenticator app (required whenever `totp_required` is `true`).
 3. Click **Connect Domain** — the app switches automatically to **Managed Domains**.
 4. Enter a fresh 6-digit TOTP code and click **Refresh Telemetry & Logs** to confirm all 4 services show **`ONLINE`** with RAM, SQLite DB size, disk free %, and zero-PII logs.
    - On **`open_provider`**: you can monitor telemetry, run **Dropbox GC + Vacuum**, and tune PoW / rate limits live. User listings/invites remain blocked (`403`).

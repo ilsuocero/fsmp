@@ -1,6 +1,6 @@
-# Live DNS & Cross-Domain Federation Test Guide (`v0.11.0`)
+# Live DNS & Cross-Domain Federation Test Guide (`v0.11.1`)
 
-Opt-in runbook for verifying two live FSMP `v0.11.0` domains end-to-end:
+Opt-in runbook for verifying two live FSMP `v0.11.1` domains end-to-end:
 - **Public Community Node (`open_provider`):** `example.org`
 - **Organization Server (`org_only`):** `acme.com`
 
@@ -23,8 +23,8 @@ for d in example.org acme.com; do
 done
 ```
 Expected:
-- `dir.example.org` reports `"policy":"open_provider"`, `"version":"0.11.0"`.
-- `dir.acme.com` reports `"policy":"org_only"`, `"version":"0.11.0"`.
+- `dir.example.org` reports `"policy":"open_provider"`, `"version":"0.11.1"`.
+- `dir.acme.com` reports `"policy":"org_only"`, `"version":"0.11.1"`.
 
 ## 3. Verify Blind `open_provider` Lockdown
 Confirm operator user-control routes are permanently blocked on `example.org`:

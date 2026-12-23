@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional existing release tag (e.g. v0.11.0) to attach built assets to'
+        description: 'Optional existing release tag (e.g. v0.11.1) to attach built assets to'
         required: false
         default: ''
         type: string

@@ -35,7 +35,7 @@ struct ClientAccountsStore {
     self_card_uris: std::collections::HashMap<String, String>,
 }
 
-/// Thread-safe high-level FSMP 0.11.0 client backed by an encrypted local vault.
+/// Thread-safe high-level FSMP 0.11.1 client backed by an encrypted local vault.
 #[derive(Clone)]
 pub struct FsmpClient {
     data_dir: PathBuf,

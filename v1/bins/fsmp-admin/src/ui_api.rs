@@ -188,42 +188,38 @@ pub async fn connect_org(
         _ => "org_only".to_string(),
     };
     let totp_required = h["totp_required"].as_bool().unwrap_or(false);
-
-    // Probe /v1/ops/metrics to verify token immediately when TOTP isn't required.
-    let probe = apply_totp(
-        client
-            .get(format!("{dir_url}/v1/ops/metrics"))
-            .bearer_auth(req.admin_token.trim()),
-        req.totp_code.as_deref(),
-    )
-    .send()
-    .await;
-    let ops_metrics_supported = match probe {
-        Ok(r) if r.status().is_success() => true,
-        Ok(r) if r.status() == StatusCode::UNAUTHORIZED => {
-            if !totp_required {
-                return Err(err_json(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid FSMP_ADMIN_TOKEN rejected by server",
-                ));
-            }
-            true
-        }
-        Ok(r) if r.status() == StatusCode::NOT_FOUND => false,
-        _ => false,
-    };
-
+    let totp_clean = req
+        .totp_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let bearer = req.admin_token.trim();
     let dbx_tok = req
         .dropbox_admin_token
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let (ops_metrics_supported, initial_ops) = crate::ui_api_ops::verify_connect_and_fetch_ops(
+        &client,
+        &fqdn,
+        &policy,
+        totp_required,
+        &dir_url,
+        &dbx_url,
+        &ohttp_url,
+        &witness_url,
+        bearer,
+        dbx_tok.as_deref(),
+        totp_clean,
+    )
+    .await?;
+
     let org = ManagedOrg {
         fqdn: fqdn.clone(),
         dir_url,
         dbx_url,
         ohttp_url,
         witness_url,
-        admin_token: req.admin_token.trim().to_string(),
+        admin_token: bearer.to_string(),
         dropbox_admin_token: dbx_tok,
         policy: policy.clone(),
         totp_required,
@@ -242,6 +238,7 @@ pub async fn connect_org(
         "policy": policy,
         "totp_required": totp_required,
         "ops_metrics_supported": ops_metrics_supported,
+        "initial_ops": initial_ops,
     })))
 }
 

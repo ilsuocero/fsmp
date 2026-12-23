@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 > **Experimental Alpha:** FSMP has not yet undergone an independent third-party cryptographic audit. Do not use it for high-risk, legal, medical, or life-safety communications.
 
+## [0.11.1] - 2026-12-23
+
+### Fixed
+- **Fail-Closed 2FA TOTP Verification on Domain Connect (`fsmp-admin`):** `/api/orgs/connect` now rejects missing, invalid, or mismatched `FSMP_ADMIN_TOKEN` / 6-digit TOTP codes with `HTTP 401` instead of silently saving unverified credentials when `totp_required` is `true`. On legacy `0.10.0` `org_only` servers without `/v1/ops/metrics`, it probes `/v1/invites/list` fail-closed.
+- **Immediate Initial Telemetry & Clean Domain Switching (`FSMP Domain Admin`):** Connecting a domain now probes the remaining 3 daemons (`dropbox`, `ohttp`, `witness`) and displays live 4/4 `ONLINE` cards immediately. Switching domains resets stale telemetry cards, logs, and user/invite lists before loading the next domain.
+- **Visible TOTP Input & Passphrase Clarity:** Moved the 6-digit TOTP field out of the collapsed `Advanced` section in **Connect Domain**, auto-focuses it when the server requires 2FA, and clarified that the **Offline vault passphrase** in the setup wizard is a new password chosen by the operator.
+
 ## [0.11.0] - 2026-12-22
 
 ### Added

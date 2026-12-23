@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>FSMP Domain Admin 0.11.0</title>
+  <title>FSMP Domain Admin 0.11.1</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -11,7 +11,7 @@
     <div class="brand">
       <div class="logo">A</div>
       <div>
-        <div class="brand-name">FSMP Domain Admin <span class="pill accent">v0.11.0</span></div>
+        <div class="brand-name">FSMP Domain Admin <span class="pill accent">v0.11.1</span></div>
         <div class="hdr-sub">Infrastructure console for <code>org_only</code> &amp; blind <code>open_provider</code> nodes • RFC 6238 TOTP 2FA</div>
       </div>
     </div>
@@ -193,8 +193,8 @@
             </select>
           </div>
           <div>
-            <label for="newPass">Offline vault passphrase (min 8 chars)</label>
-            <input id="newPass" class="input" type="password" autocomplete="new-password" />
+            <label for="newPass">Offline vault passphrase (choose new, min 8 chars)</label>
+            <input id="newPass" class="input" type="password" autocomplete="new-password" placeholder="Choose a new strong password to encrypt the vault" />
           </div>
           <div>
             <label for="newWitnesses">Existing Witness PKs (optional CSV)</label>
@@ -223,16 +223,19 @@
             <label for="connTok">Admin Token (<code>FSMP_ADMIN_TOKEN</code>)</label>
             <input id="connTok" class="input" type="password" autocomplete="off" placeholder="Secret bearer token from directory.env" />
           </div>
+          <div>
+            <label for="connTotp">6-digit TOTP code (required if 2FA active)</label>
+            <input id="connTotp" class="input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456 (leave empty if 2FA off)" />
+          </div>
         </div>
         <details class="adv-details">
-          <summary>Advanced: custom service URLs / separate Dropbox token / initial TOTP</summary>
+          <summary>Advanced: custom service URLs / separate Dropbox token</summary>
           <div class="grid-2" style="margin-top:8px">
             <div><label for="connDirUrl">Directory URL</label><input id="connDirUrl" class="input" type="url" placeholder="https://dir.acme.com" /></div>
             <div><label for="connDbxUrl">Dropbox URL</label><input id="connDbxUrl" class="input" type="url" placeholder="https://dbx.acme.com" /></div>
             <div><label for="connOhttpUrl">OHTTP URL</label><input id="connOhttpUrl" class="input" type="url" placeholder="https://ohttp.acme.com" /></div>
             <div><label for="connWitUrl">Witness URL</label><input id="connWitUrl" class="input" type="url" placeholder="https://w.acme.com" /></div>
             <div><label for="connDbxTok">Dropbox Admin Token (optional)</label><input id="connDbxTok" class="input" type="password" placeholder="defaults to Admin Token" /></div>
-            <div><label for="connTotp">Initial 6-digit TOTP (if 2FA active)</label><input id="connTotp" class="input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" /></div>
           </div>
         </details>
         <button class="btn btn-primary" id="btnConnect" type="button">Connect Domain</button>

@@ -300,7 +300,8 @@ async fn inv_23_open_provider_blind_sovereignty_and_org_totp_separation() {
         .unwrap();
     assert_eq!(bad_tok.status(), 401);
 
-    let accept_org = client
+    // Org with 2FA TOTP enabled MUST fail-closed on connect without a valid fresh OTP
+    let org_missing_totp = client
         .post(format!("{adm_ui}/api/orgs/connect"))
         .bearer_auth(&adm_tok)
         .json(&serde_json::json!({
@@ -311,10 +312,57 @@ async fn inv_23_open_provider_blind_sovereignty_and_org_totp_separation() {
         .send()
         .await
         .unwrap();
+    assert_eq!(org_missing_totp.status(), 401);
+    let miss_json: serde_json::Value = org_missing_totp.json().await.unwrap();
+    assert_eq!(miss_json["totp_required"], true);
+
+    let next_totp = totp_code_at(&totp_secret, now_s() + 30).unwrap();
+    let org_bad_tok = client
+        .post(format!("{adm_ui}/api/orgs/connect"))
+        .bearer_auth(&adm_tok)
+        .json(&serde_json::json!({
+            "fqdn": org_fqdn,
+            "dir_url": org_url,
+            "admin_token": "wrong-token",
+            "totp_code": next_totp
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(org_bad_tok.status(), 401);
+
+    let org_bad_totp = client
+        .post(format!("{adm_ui}/api/orgs/connect"))
+        .bearer_auth(&adm_tok)
+        .json(&serde_json::json!({
+            "fqdn": org_fqdn,
+            "dir_url": org_url,
+            "admin_token": org_admin,
+            "totp_code": "000000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(org_bad_totp.status(), 401);
+
+    let accept_org = client
+        .post(format!("{adm_ui}/api/orgs/connect"))
+        .bearer_auth(&adm_tok)
+        .json(&serde_json::json!({
+            "fqdn": org_fqdn,
+            "dir_url": org_url,
+            "admin_token": org_admin,
+            "totp_code": next_totp
+        }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(accept_org.status(), 200);
     let org_json: serde_json::Value = accept_org.json().await.unwrap();
     assert_eq!(org_json["totp_required"], true);
     assert_eq!(org_json["policy"], "org_only");
+    assert_eq!(org_json["ops_metrics_supported"], true);
+    assert_eq!(org_json["initial_ops"]["services"]["directory"]["ok"], true);
 
     let _ = std::fs::remove_dir_all(mail_dir);
     let _ = std::fs::remove_dir_all(adm_dir);

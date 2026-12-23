@@ -159,7 +159,7 @@ fn main() {
         .setup(move |app| {
             let nav_base = allowed_url.clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url.clone()))
-                .title("FSMP Mail 0.11.0")
+                .title("FSMP Mail 0.11.1")
                 .theme(Some(Theme::Dark))
                 .inner_size(1200.0, 820.0)
                 .min_inner_size(380.0, 600.0)

@@ -1,4 +1,4 @@
-// FSMP Domain Admin 0.11.0 — 2-tab console for org_only & blind open_provider nodes.
+// FSMP Domain Admin 0.11.1 — 2-tab console for org_only & blind open_provider nodes.
 // ZERO cryptography in JavaScript.
 (function () {
   let token = "";
@@ -44,7 +44,11 @@
     }
     const res = await fetch(path, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    if (!res.ok) {
+      const err = new Error(data.error || "HTTP " + res.status);
+      err.data = data;
+      throw err;
+    }
     return data;
   }
 
@@ -68,13 +72,35 @@
     $("panelSetup").classList.toggle("hidden", hasOrgs && tab !== "setup");
   }
 
+  function clearDomainView(o) {
+    $("healthOut").classList.add("hidden");
+    $("inviteOut").classList.add("hidden");
+    $("opsGcOut").classList.add("hidden");
+    $("opsTuneOut").classList.add("hidden");
+    const pill = $("opsStatusPill");
+    if (o && o.totp_required) {
+      pill.textContent = "2FA REQUIRED";
+      pill.className = "pill accent";
+      $("opsGrid").innerHTML = `<p class="muted">2FA TOTP is active on <strong>${esc(o.fqdn)}</strong>. Enter a fresh 6-digit code above and click <strong>Refresh Telemetry &amp; Logs</strong>.</p>`;
+    } else {
+      pill.textContent = "IDLE";
+      pill.className = "pill";
+      $("opsGrid").innerHTML = `<p class="muted">Click <strong>Refresh Telemetry &amp; Logs</strong> to load zero-PII metrics from your VPS services.</p>`;
+    }
+    $("opsLogs").innerHTML = "";
+    $("usersList").innerHTML = "";
+    $("invitesList").innerHTML = "";
+  }
+
   function applyPolicyLayout() {
     const o = selectedOrg();
     if (!o) {
       $("hdrPolicyPill").textContent = "SETUP";
       $("hdrPolicyPill").className = "pill accent";
+      clearDomainView(null);
       return;
     }
+    clearDomainView(o);
     const isOpen = o.policy === "open_provider";
     $("hdrPolicyPill").textContent = isOpen ? "PUBLIC NODE • OPS ONLY" : "ORG ONLY";
     $("hdrPolicyPill").className = "pill " + (isOpen ? "ok" : "accent");
@@ -200,18 +226,16 @@
       window.FsmpOps.setStatus("connectStatus", msg, false);
       toast(msg);
       await loadOrgs(r.fqdn, "managed");
+      if (r.initial_ops) window.FsmpOps.renderOps(r.initial_ops);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) {
       window.FsmpOps.setStatus("connectStatus", "Connection failed: " + e.message, true);
       toast("Connect rejected: " + e.message, true);
+      if (e.data && e.data.totp_required) $("connTotp").focus();
     }
   });
 
   $("orgSelect").onchange = () => {
-    $("healthOut").classList.add("hidden");
-    $("inviteOut").classList.add("hidden");
-    $("opsGcOut").classList.add("hidden");
-    $("opsTuneOut").classList.add("hidden");
     applyPolicyLayout();
     const o = selectedOrg();
     if (o && !o.totp_required) {

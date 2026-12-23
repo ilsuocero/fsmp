@@ -20,7 +20,7 @@ pub struct OpsMetricsReq {
     pub totp_code: Option<String>,
 }
 
-async fn fetch_service_ops(
+pub(crate) async fn fetch_service_ops(
     client: &reqwest::Client,
     url_base: &str,
     bearer: &str,
@@ -90,6 +90,136 @@ async fn fetch_service_ops(
             "error": e.to_string()
         }),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_connect_and_fetch_ops(
+    client: &reqwest::Client,
+    fqdn: &str,
+    policy: &str,
+    totp_required: bool,
+    dir_url: &str,
+    dbx_url: &str,
+    ohttp_url: &str,
+    witness_url: &str,
+    bearer: &str,
+    dbx_tok: Option<&str>,
+    totp_clean: Option<&str>,
+) -> Result<(bool, Option<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    if totp_required && totp_clean.is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "ok": false,
+                "totp_required": true,
+                "fqdn": fqdn,
+                "policy": policy,
+                "error": "2FA TOTP required by server: enter a fresh 6-digit code from your authenticator app to verify and connect this domain"
+            })),
+        ));
+    }
+    let auth_err = || {
+        let msg = if totp_required {
+            "invalid FSMP_ADMIN_TOKEN or 6-digit TOTP code rejected by server"
+        } else {
+            "invalid FSMP_ADMIN_TOKEN rejected by server"
+        };
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "ok": false,
+                "totp_required": totp_required,
+                "error": msg
+            })),
+        )
+    };
+
+    // Fail-closed live auth probe against /v1/ops/metrics (or /v1/invites/list on legacy 0.10.0).
+    let probe = apply_totp(
+        client
+            .get(format!("{dir_url}/v1/ops/metrics"))
+            .bearer_auth(bearer),
+        totp_clean,
+    )
+    .send()
+    .await;
+    let (ops_metrics_supported, dir_metrics) = match probe {
+        Ok(r) if r.status().is_success() => {
+            let mut v = r
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|e| err_json(StatusCode::BAD_GATEWAY, &e.to_string()))?;
+            v["reachable"] = serde_json::Value::Bool(true);
+            v["ops_supported"] = serde_json::Value::Bool(true);
+            v["auth_ok"] = serde_json::Value::Bool(true);
+            (true, Some(v))
+        }
+        Ok(r) if r.status() == StatusCode::UNAUTHORIZED => return Err(auth_err()),
+        Ok(r) if r.status() == StatusCode::FORBIDDEN => {
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                "admin endpoint rejected credentials (HTTP 403)",
+            ));
+        }
+        Ok(r) if r.status() == StatusCode::NOT_FOUND => {
+            if policy == "org_only" {
+                let legacy = apply_totp(
+                    client
+                        .get(format!("{dir_url}/v1/invites/list"))
+                        .bearer_auth(bearer),
+                    totp_clean,
+                )
+                .send()
+                .await
+                .map_err(|e| err_json(StatusCode::BAD_GATEWAY, &e.to_string()))?;
+                if legacy.status() == StatusCode::UNAUTHORIZED {
+                    return Err(auth_err());
+                }
+                if !legacy.status().is_success() {
+                    return Err(err_json(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("legacy auth check returned HTTP {}", legacy.status()),
+                    ));
+                }
+            }
+            (false, None)
+        }
+        Ok(r) => {
+            return Err(err_json(
+                StatusCode::BAD_GATEWAY,
+                &format!("directory auth probe returned HTTP {}", r.status()),
+            ));
+        }
+        Err(e) => {
+            return Err(err_json(
+                StatusCode::BAD_GATEWAY,
+                &format!("directory auth probe failed: {e}"),
+            ));
+        }
+    };
+
+    let initial_ops = if let Some(dir_v) = dir_metrics {
+        let dbx_auth = dbx_tok.filter(|s| !s.is_empty()).unwrap_or(bearer);
+        let (dbx_v, ohttp_v, wit_v) = tokio::join!(
+            fetch_service_ops(client, dbx_url, dbx_auth, totp_clean),
+            fetch_service_ops(client, ohttp_url, bearer, totp_clean),
+            fetch_service_ops(client, witness_url, bearer, totp_clean),
+        );
+        Some(serde_json::json!({
+            "ok": true,
+            "fqdn": fqdn,
+            "policy": policy,
+            "services": {
+                "directory": dir_v,
+                "dropbox": dbx_v,
+                "ohttp": ohttp_v,
+                "witness": wit_v,
+            }
+        }))
+    } else {
+        None
+    };
+    Ok((ops_metrics_supported, initial_ops))
 }
 
 pub async fn ops_metrics(

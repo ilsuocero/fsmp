@@ -9,7 +9,7 @@ use fsmp_identity::{ComplianceMode, DomainPolicy};
 #[derive(Parser)]
 #[command(
     name = "fsmp-admin",
-    about = "Dedicated FSMP v0.11.0 organization domain admin CLI & isolated loopback UI"
+    about = "Dedicated FSMP v0.11.1 organization domain admin CLI & isolated loopback UI"
 )]
 struct Cli {
     #[command(subcommand)]

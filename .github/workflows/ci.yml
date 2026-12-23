@@ -8,7 +8,7 @@ on:
 
 jobs:
   fsmp-v1-gates:
-    name: FSMP v0.11.0 Rules, Fmt, Clippy & Tests
+    name: FSMP v0.11.1 Rules, Fmt, Clippy & Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

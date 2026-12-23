@@ -1,4 +1,4 @@
-// FSMP Mail 0.11.0 local WebUI core — ZERO cryptography in JavaScript.
+// FSMP Mail 0.11.1 local WebUI core — ZERO cryptography in JavaScript.
 // All crypto, DNS, OHTTP, KT, Outbox, and Vault operations run strictly in Rust.
 (function () {
   let token =

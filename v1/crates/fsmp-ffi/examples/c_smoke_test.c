@@ -22,7 +22,7 @@ int main(void) {
     printf("PASS [abi_version=1]\n");
 
     char *ver = fsmp_version();
-    assert(ver != NULL && strstr(ver, "0.11.0") != NULL);
+    assert(ver != NULL && strstr(ver, "0.11.1") != NULL);
     printf("PASS [version=%s]\n", ver);
     fsmp_string_free(ver);
 

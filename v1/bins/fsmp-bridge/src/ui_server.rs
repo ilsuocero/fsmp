@@ -200,7 +200,7 @@ pub async fn start_app_daemon(
         imap = %cfg.imap_addr,
         smtp = %cfg.smtp_addr,
         shell = %rt.shell_kind,
-        "FSMP 0.11.0 local app daemon ready"
+        "FSMP 0.11.1 local app daemon ready"
     );
     Ok(AppDaemonHandle {
         http_addr: bound_http,

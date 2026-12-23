@@ -1,6 +1,6 @@
 # Free Sovereign Mail Protocol (`FSMP`)
 
-> **Experimental Alpha (`v0.11.0`) — Not Independently Audited**
+> **Experimental Alpha (`v0.11.1`) — Not Independently Audited**
 > The FSMP protocol specifications and this Rust reference implementation have **not** yet undergone an independent cryptographic security audit. Do not use FSMP for high-risk, legal, medical, or life-safety communications.
 
 [![Specs: CC0-1.0](https://img.shields.io/badge/specs-CC0%201.0-blue.svg)](LICENSE-SPEC-CC0)
@@ -8,7 +8,7 @@
 
 ---
 
-## 1. What Is FSMP `v0.11.0`?
+## 1. What Is FSMP `v0.11.1`?
 
 FSMP is an open, post-quantum hybrid encrypted mail protocol and **pure-Rust** reference implementation (`v1/`) designed as a sovereign alternative to plaintext `SMTP / IMAP / DNS-MX`. It uses the **RFC 9476 Special-Use suffix `.fsmp.alt`** so encrypted FSMP mail never collides with legacy SMTP email.
 
@@ -48,22 +48,22 @@ FSMP is an open, post-quantum hybrid encrypted mail protocol and **pure-Rust** r
 
 ## 4. Quick Start
 
-Full step-by-step instructions live in **[docs/INSTALL.md](docs/INSTALL.md)**, and prebuilt binaries are published on **[GitHub Releases (`v0.11.0`)](https://github.com/ilsuocero/fsmp/releases/latest)**.
+Full step-by-step instructions live in **[docs/INSTALL.md](docs/INSTALL.md)**, and prebuilt binaries are published on **[GitHub Releases (`v0.11.1`)](https://github.com/ilsuocero/fsmp/releases/latest)**.
 
 ### Users (Desktop Linux & Android)
 ```bash
 # Ubuntu / Debian (.deb from GitHub Releases)
-curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/fsmp-mail_0.11.0_amd64.deb
-curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/fsmp-admin_0.11.0_amd64.deb
-sudo apt install -y ./fsmp-mail_0.11.0_amd64.deb ./fsmp-admin_0.11.0_amd64.deb
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.1/fsmp-mail_0.11.1_amd64.deb
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.1/fsmp-admin_0.11.1_amd64.deb
+sudo apt install -y ./fsmp-mail_0.11.1_amd64.deb ./fsmp-admin_0.11.1_amd64.deb
 
 # Any Linux distro (self-compiling, zero root needed)
 git clone https://github.com/ilsuocero/fsmp.git && cd fsmp
 bash scripts/install-linux.sh --all
 
 # Android (download on phone from GitHub Releases or sideload via adb)
-curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/FSMP-Mail-v0.11.0.apk
-adb install -r ./FSMP-Mail-v0.11.0.apk
+curl -fsSLO https://github.com/ilsuocero/fsmp/releases/download/v0.11.1/FSMP-Mail-v0.11.1.apk
+adb install -r ./FSMP-Mail-v0.11.1.apk
 ```
 
 ### Server Operators (Linux VPS — Public `open_provider` Node or Organization `org_only` Server)
@@ -72,7 +72,7 @@ adb install -r ./FSMP-Mail-v0.11.0.apk
 ```bash
 # On the Linux VPS: download prebuilt static x86_64 server binaries (no compiler needed)
 mkdir -p ~/fsmp-v1/bin
-curl -fsSL https://github.com/ilsuocero/fsmp/releases/download/v0.11.0/fsmp-server-v0.11.0-linux-x86_64.tar.gz \
+curl -fsSL https://github.com/ilsuocero/fsmp/releases/download/v0.11.1/fsmp-server-v0.11.1-linux-x86_64.tar.gz \
   | tar -xz -C ~/fsmp-v1/bin
 chmod 0755 ~/fsmp-v1/bin/{fsmp-directory,fsmp-witness,fsmp-dropbox,fsmp-ohttp}
 

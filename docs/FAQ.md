@@ -1,4 +1,4 @@
-# Frequently Asked Questions (`FSMP v0.11.0`)
+# Frequently Asked Questions (`FSMP v0.11.1`)
 
 ### 1. Why `.fsmp.alt` instead of `.fsmp`?
 Under **IETF RFC 9476**, the `.alt` top-level domain is explicitly reserved for non-DNS alternate naming systems. Using `.fsmp.alt` guarantees zero future collision with ICANN gTLDs and ensures legacy SMTP clients fail closed instead of accidentally sending plaintext mail to an external server.
