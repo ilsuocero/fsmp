@@ -341,28 +341,28 @@ jobs:
     steps:
       - name: Download Linux release stage
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-stage-linux
           path: release-assets
 
       - name: Download Android release stage
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-stage-android
           path: release-assets
 
       - name: Download Windows release stage
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-stage-windows
           path: release-assets
 
       - name: Download macOS release stage
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-stage-macos
           path: release-assets
